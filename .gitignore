@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pcap
+perf.data*
+flamegraph*.svg
+*.swp
+*~
+# Local scratch configs (nvmetcli, spdk, ...) stay out of the tree.
+*.conf
+# VM images and host<->guest markers (see testing/common/vmtest.sh).
+/testing/vmtest/data/
+# Local override pointing the iotgt dependency at a checkout beside this one.
+/.cargo/config.toml

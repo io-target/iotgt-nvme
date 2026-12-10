@@ -1,15 +1,15 @@
 [package]
 name = "iotgt-nvme"
 description = "NVMe target: sans-IO codec, command execution, and the NVMe/TCP and NVMe/RDMA transports with a single binary"
-version.workspace = true
-publish.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-keywords.workspace = true
-categories.workspace = true
+version = "0.1.0"
+publish = false
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/io-target/iotgt-nvme"
+authors = ["Ming Lei <tom.leiming@gmail.com>"]
+keywords = ["nvme", "nvme-tcp", "io-uring", "storage", "target"]
+categories = ["network-programming", "asynchronous", "os::linux-apis"]
 
 [features]
 default = ["rdma"]
@@ -30,29 +30,52 @@ path = "src/main.rs"
 # lifetime, backends, and the queue-thread pool / control API both transports
 # plug into as `Transport` impls. Its `rdma` layer comes in through our `rdma`
 # feature only, so a TCP-only build needs no rdma-core.
-iotgt = { path = "../iotgt", version = "0.1.0", default-features = false, features = ["control", "harness"] }
-clap = { workspace = true }
-crc32c = { workspace = true }
-libc = { workspace = true }
+# To work on both at once, point this at a local checkout from an
+# uncommitted `.cargo/config.toml`:
+#   [patch."https://github.com/io-target/iotgt"]
+#   iotgt = { path = "../iotgt" }
+iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", version = "0.1.0", default-features = false, features = ["control", "harness"] }
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+libc = "0.2"
 # The nvmetcli config loader and the control ops parse JSON.
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # `rt`/`macros`/`sync` serve both transports (the RDMA reap loop's `select!`,
 # stop `Notify`, and the CM-thread mpsc/oneshot bridge); `net`/`io-util`/`time`
 # are the TCP control-thread handshake.
-tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-zerocopy = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zerocopy = { version = "0.8", features = ["derive"] }
 # The RDMA queue (`rdma::target`) builds its CQ/PD/QP/MRs on sideway and
 # posts RECVs and modifies its QP through the raw FFI (see `iotgt::rdma`).
-sideway = { workspace = true, optional = true }
-rdma-mummy-sys = { workspace = true, optional = true }
+# Same versions as the library pins, so the verbs types unify.
+sideway = { version = "=0.4.3", optional = true }
+rdma-mummy-sys = { version = "0.2.4", optional = true }
 
 [dev-dependencies]
-iotgt = { path = "../iotgt", default-features = false, features = ["test-helpers"] }
+iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", default-features = false, features = ["test-helpers"] }
 # The nvmetcli-config test spawns a target from a written config file.
-tempfile = { workspace = true }
+tempfile = "3"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+cast_possible_truncation = "warn"
+must_use_candidate = "allow"
+
+# Performance-sensitive project: keep debug info in release builds for
+# perf/flamegraph work; thin LTO is close to fat LTO here at a fraction
+# of the link time.
+[profile.release]
+lto = "thin"
+debug = true
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"
