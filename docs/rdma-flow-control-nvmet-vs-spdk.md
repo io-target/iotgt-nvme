@@ -2,7 +2,7 @@
 
 Read from source: Linux `drivers/nvme/target/rdma.c` (tree
 `v7.4-rc2-717`) and SPDK `lib/nvmf/rdma.c` (tree `v23.05-pre-636`).
-Line numbers are for those trees. iotgt: `iotgt-nvme/src/rdma/flow.rs`
+Line numbers are for those trees. iotgt: `src/rdma/flow.rs`
 (`CommandFlow`, the decisions) and `target.rs` (the verbs shell).
 See also [`rdma-64k-congestion-wedge.md`](rdma-64k-congestion-wedge.md).
 
@@ -96,7 +96,8 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 - **Buffers** (`5cdf71e`): write data must land in the registered pool
   (it is the RDMA READ target), so writes use `try_lease` +
   `pool_wait`, like SPDK's `pending_buf_queue`. Reads use the shared
-  `lease_await` (`iotgt/src/engine/slotq.rs`).
+  `lease_await`
+  ([`iotgt/src/engine/slotq.rs`](https://github.com/io-target/iotgt/blob/main/src/engine/slotq.rs)).
 - **Send WRs**: no runtime credit. `build_conn_resources` sizes the SQ
   for the worst case: `sq_wrs = clamp(2 × pool_grains + sqsize + 16,
   2 × sqsize + 8, 16384)`. Each data WR covers at least one 4 KiB

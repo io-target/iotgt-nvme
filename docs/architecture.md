@@ -5,9 +5,9 @@ what `iotgt-nvme` adds on the protocol-neutral `iotgt` library: the
 NVMe model, command execution, and the NVMe/TCP and NVMe/RDMA
 transports. The engine, reactor, queue lifetime, harness, control plane
 and transport contract are specified in
-[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md)
+[`iotgt/docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md)
 ("library spec" below). Per-transport detail: [`nvme-tcp.md`](nvme-tcp.md),
-[`nvme-rdma.md`](nvme-rdma.md). Next steps: [`roadmap.md`](../../docs/roadmap.md).
+[`nvme-rdma.md`](nvme-rdma.md). Next steps: [`roadmap.md`](roadmap.md).
 
 ## 1. Bounded concurrency, NVMe-shaped
 
@@ -53,7 +53,7 @@ needs neither rdma-core nor libclang.
 
 - The codec modules are **sans-IO**: no sockets, no async. They share a
   package with the transports, so no crate boundary enforces this;
-  `iotgt-nvme/tests/layering.rs` scans them for IO and transport
+  `tests/layering.rs` scans them for IO and transport
   imports (`tokio`, `iotgt::uring`, `iotgt::stream`, …) instead.
 - The structural model (subsystems, namespaces, registry, `CtrlEvent`)
   is reached by the harness only through the `Transport` associated
@@ -290,10 +290,10 @@ target cores.
 
 | Layer | What |
 |-------|------|
-| Unit | per module; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`iotgt-nvme/tests/codec.rs`) |
-| Fuzz | seeded decoder torture (`iotgt-nvme/tests/decoder_fuzz.rs`) |
-| Layering | sans-IO NVMe codec (`iotgt-nvme/tests/layering.rs`) |
-| Integration | `iotgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
+| Unit | per module; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`tests/codec.rs`) |
+| Fuzz | seeded decoder torture (`tests/decoder_fuzz.rs`) |
+| Layering | sans-IO NVMe codec (`tests/layering.rs`) |
+| Integration | `tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
 | VM interop (primary) | `testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
 | Performance | real-wire A/B vs nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 

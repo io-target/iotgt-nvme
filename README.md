@@ -1,26 +1,75 @@
 # iotgt-nvme
 
-A userspace NVMe target on the [`iotgt`](../iotgt/) storage-target
-library: the sans-IO NVMe codec, the target model (subsystems,
-namespaces, controller registry), NVMe command execution, and the
-NVMe/TCP and NVMe/RDMA transports, shipped as one binary,
-`iotgt-nvme --transport tcp|rdma`. Protocol behavior mirrors the Linux
-kernel target (nvmet); interop is validated against the kernel NVMe/TCP
-and NVMe/RDMA host drivers.
+A userspace NVMe target for Linux, written in Rust on io_uring. One
+binary, `iotgt-nvme --transport tcp|rdma`, serves NVMe/TCP or NVMe/RDMA
+to stock Linux hosts. It is built on the
+[`iotgt`](https://github.com/io-target/iotgt) storage-target library
+(queue engine, io_uring reactor, queue-thread harness, backends,
+control plane, RDMA verbs/CM layer); this repository adds the sans-IO
+NVMe codec, the target model (subsystems, namespaces, controller
+registry), NVMe command execution, and the NVMe/TCP and NVMe/RDMA
+transports. Protocol behavior mirrors the Linux kernel target (nvmet);
+interop is validated against the kernel NVMe/TCP and NVMe/RDMA host
+drivers.
 
-## Building
+One process, one queue thread per NVMe IO queue, no locks in the data
+path:
 
-```sh
-cargo build --release -p iotgt-nvme                         # ./target/release/iotgt-nvme
-cargo build --release -p iotgt-nvme --no-default-features   # NVMe/TCP only
+```text
+   host (nvme-cli / fio)                    iotgt-nvme target
+   ┌───────────────┐    NVMe/TCP or      ┌──────────────────────────┐
+   │ kernel nvme   │    NVMe/RDMA        │ queue thread (pinned)    │
+   │ host driver   │ ◄════ wire ═══════► │  transport ⇄ slot engine │
+   └───────────────┘                     │  ⇄ backend (io_uring)    │
+                                         └────────────┬─────────────┘
+                                                      ▼
+                                              NVMe SSD (O_DIRECT)
 ```
 
-The `rdma` feature (default-on) builds the NVMe/RDMA transport and turns
-on `iotgt/rdma`; it needs the rdma-core headers (`libibverbs-dev`,
-`librdmacm-dev`) and clang libs ≤ 19 (set `LIBCLANG_PATH` when the
-system clang is newer; see
-[rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24)).
-`--no-default-features` needs neither. Linux ≥ 6.11, Rust ≥ 1.88.
+## Requirements
+
+- Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era)
+- Rust ≥ 1.88 stable
+- for the `rdma` feature (default-on; the NVMe/RDMA transport, which
+  turns on `iotgt/rdma`): the rdma-core headers (`libibverbs-dev`,
+  `librdmacm-dev`) and clang libs ≤ 19. `rdma-mummy-sys` runs bindgen
+  at build time, which fails against clang-libs-22 (see
+  [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24));
+  point `LIBCLANG_PATH` at a clang-19 install when the system clang is
+  newer. `--no-default-features` builds NVMe/TCP only and needs
+  neither.
+
+## Quick start
+
+```sh
+cargo build --release                 # ./target/release/iotgt-nvme
+# NVMe/TCP on 0.0.0.0:4420, one subsystem with a 1 GiB memory namespace
+./target/release/iotgt-nvme --backend memory --mem-size-mb 1024
+# from a Linux host
+sudo modprobe nvme-tcp
+sudo nvme connect -t tcp -a <target-ip> -s 4420 -n nqn.2026-06.io.iotgt:test
+```
+
+For NVMe/RDMA, start the target with `--transport rdma --listen
+<rdma-ip>:4420` and connect with `modprobe nvme-rdma` and `nvme connect
+-t rdma`.
+
+## Building and installing
+
+```sh
+cargo build --release                          # ./target/release/iotgt-nvme
+cargo build --release --no-default-features    # NVMe/TCP only, no rdma-core
+```
+
+To install the binary without a checkout:
+
+```sh
+cargo install --git https://github.com/io-target/iotgt-nvme
+```
+
+(add `--no-default-features` for a TCP-only build). The package is not
+published to crates.io. It depends on the `iotgt` library through a git
+tag (see `Cargo.toml`).
 
 ## Running
 
@@ -83,7 +132,7 @@ default RSS. To reproduce:
 export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
 export IOTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
 export NR_QUEUES=16 QUEUE_SIZE=128 FIO_JOBS=1 FIO_QD=128 FIO_SECS=15
-W=testing/two_nic/realwire_tcp.sh   # or realwire_rdma.sh
+W=testing/two_nic/realwire_tcp.sh      # or realwire_rdma.sh
 $W up
 $W start && $W connect
 taskset -c <cpu> $W fio_perf
@@ -94,14 +143,14 @@ $W down
 ## Testing
 
 ```sh
-cargo test -p iotgt-nvme                # codec, fuzz, in-process integration suites
-testing/run_interop.sh       # VM: discover/connect, fio --verify, fs stage
-testing/run_interop.sh iotgt_fio   # only the fio data-integrity stage
-testing/run_vmtest.sh testing/vmtest/   # every guest test
-testing/run_affinity.sh      # multi-NUMA guest: spread_cpus placement
-testing/run_rdma_loopback.sh # rxe: verbs/CM + NVMe/RDMA loopback tests
-testing/run_rdma_connect.sh  # rxe: kernel nvme-rdma host bring-up
-testing/iotgt_xfstests.sh   # xfstests -g quick over TCP and RDMA
+cargo test                                  # codec, fuzz, in-process integration suites
+testing/run_interop.sh                      # VM: discover/connect, fio --verify, fs stage
+testing/run_interop.sh iotgt_fio            # only the fio data-integrity stage
+testing/run_vmtest.sh testing/vmtest/       # every guest test
+testing/run_affinity.sh                     # multi-NUMA guest: spread_cpus placement
+testing/run_rdma_loopback.sh                # rxe: CM + NVMe/RDMA loopback tests
+testing/run_rdma_connect.sh                 # rxe: kernel nvme-rdma host bring-up
+testing/iotgt_xfstests.sh                   # xfstests -g quick over TCP and RDMA
 ```
 
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)
@@ -115,7 +164,8 @@ nvmet need two cabled NIC ports: `testing/run_fio_perf.sh` and
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md) — as-built spec of the
-  NVMe side (the engine underneath: [`iotgt/docs/architecture.md`](../iotgt/docs/architecture.md)).
+  NVMe side. The engine underneath is specified in the library's
+  [`docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md).
 - [`docs/usage.md`](docs/usage.md) — command line, config file, control
   API, host connection, test harnesses.
 - [`docs/nvme-tcp.md`](docs/nvme-tcp.md) — the NVMe/TCP transport: PDU
@@ -129,6 +179,17 @@ nvmet need two cabled NIC ports: `testing/run_fio_perf.sh` and
   [`docs/benchmark-plan.md`](docs/benchmark-plan.md),
   [`docs/nic-tuning.md`](docs/nic-tuning.md) — measurements, method,
   NIC placement.
+- [`docs/roadmap.md`](docs/roadmap.md) — what comes next for the target.
+
+## Status
+
+Early development. Milestones and progress are tracked in
+[`docs/architecture.md`](docs/architecture.md); interoperability is
+validated against the Linux kernel NVMe/TCP and NVMe/RDMA host drivers
+(VM gates over loopback and soft-RoCE, plus data-integrity and
+performance runs on 100 GbE RDMA hardware). The history before this
+repository is in the archived
+[`io-target/ioutgt`](https://github.com/io-target/ioutgt) repository.
 
 ## License
 

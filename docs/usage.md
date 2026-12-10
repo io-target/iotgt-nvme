@@ -1,6 +1,6 @@
 # iotgt command-line usage
 
-One binary, `iotgt-nvme`. Build with `cargo build --release -p iotgt-nvme`
+One binary, `iotgt-nvme`. Build with `cargo build --release`
 (`--no-default-features` drops the RDMA transport and its rdma-core /
 libclang build requirement); it lands in
 `target/release/`. `--transport` picks the fabric; examples use the default,
@@ -220,10 +220,10 @@ test VM is not a useful target benchmark.
 ## Test harnesses
 
 ```sh
-cargo test --workspace             # unit + in-process tests (incl. io_verify)
-testing/run_interop.sh             # VM: discover/connect, fio --verify, fsck
-testing/run_interop.sh iotgt_fio  # only the fio data-integrity stage
-sudo testing/capture-nvmet-fixtures.sh   # optional: kernel-nvmet pcap fixtures
+cargo test                              # unit + in-process tests (incl. io_verify)
+testing/run_interop.sh                  # VM: discover/connect, fio --verify, fsck
+testing/run_interop.sh iotgt_fio        # only the fio data-integrity stage
+sudo testing/capture-nvmet-fixtures.sh  # optional: kernel-nvmet pcap fixtures
 ```
 
 `run_interop.sh` runs the target on the host and the initiator in a

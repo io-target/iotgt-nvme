@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # (a) Formatting and lints, RDMA transport included.
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rdma-mummy-sys generates its bindings against the system rdma-core
+      # headers at build time, and its bindgen (0.66) mis-generates the
+      # pthread-embedding ibv_* structs against libclang >= 22 (opaque
+      # `_address`-only fields, E0609 "no field" — see README Requirements
+      # and RDMA-Rust/rdma-mummy-sys#24). Pin libclang 19 explicitly; the
+      # runner image's default libclang is newer.
+      - name: install rdma-core headers + libclang 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libibverbs-dev librdmacm-dev
+          sudo apt-get install -y libclang-19-dev || {
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            sudo bash /tmp/llvm.sh 19
+          }
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  # (b) The declared MSRV builds everything.
+  msrv:
+    name: MSRV (1.88) check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install rdma-core headers + libclang 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libibverbs-dev librdmacm-dev
+          sudo apt-get install -y libclang-19-dev || {
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            sudo bash /tmp/llvm.sh 19
+          }
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets
+
+  # (c) The TCP-only target: no rdma-core headers or libclang are
+  # installed here on purpose, so a build that still pulls in sideway or
+  # rdma-mummy-sys fails. Same image as `test`.
+  no-rdma:
+    name: TCP-only without rdma-core
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --no-default-features
+      # The TCP-only binary rejects `--transport rdma` with a clear error.
+      - run: cargo test --no-default-features --test cli
+      # The tree goes into a variable first: a failing `cargo tree` then
+      # fails the step, where `! cargo tree | grep` would pass on empty
+      # output.
+      - name: no RDMA crate in the rdma-free dependency tree
+        run: |
+          tree="$(cargo tree --no-default-features)"
+          if grep 'sideway\|rdma-mummy-sys' <<<"$tree"; then
+            echo "cargo tree --no-default-features reaches an RDMA crate" >&2
+            exit 1
+          fi
+
+  # (d) The full suite, RDMA included.
+  test:
+    name: tests
+    # The suite's io_uring floor includes incremental provided-buffer rings
+    # (IOU_PBUF_RING_INC, kernel >= 6.12); the 24.04 runner image tops out at
+    # kernel 6.11, so ride the newest image for its kernel. If this label ever
+    # disappears, move to the newest available Ubuntu image with a >= 6.12
+    # kernel.
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: uname -r
+      - name: install rdma-core + libclang 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libibverbs-dev librdmacm-dev rdma-core
+          sudo apt-get install -y libclang-19-dev || {
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            sudo bash /tmp/llvm.sh 19
+          }
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> "$GITHUB_ENV"
+      # Best effort: a soft-RoCE device makes the rxe gates run for real;
+      # without it (module absent on most cloud kernels) they skip cleanly —
+      # the suite treats "no RDMA device with an active port" as an
+      # environment condition, not a failure.
+      - name: soft-RoCE (best effort)
+        run: |
+          if sudo modprobe rdma_rxe 2>/dev/null; then
+            dev="$(ip -o -4 route show to default | awk '{print $5; exit}')"
+            sudo rdma link add rxe0 type rxe netdev "$dev" && rdma link show
+          else
+            echo "rdma_rxe unavailable; rxe gates will skip"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test

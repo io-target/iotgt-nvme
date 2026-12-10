@@ -1,50 +1,81 @@
-# CLAUDE.md — iotgt-nvme (the NVMe target)
+# CLAUDE.md
 
-Guidance for Claude Code when working in `iotgt-nvme/`. Workspace-wide
-notes (lints, early-stage policy) are in the root `CLAUDE.md`; the
-library underneath has its own `iotgt/CLAUDE.md`, whose invariants
-hold here too.
+This file provides guidance to Claude Code (claude.ai/code) when working
+with code in this repository.
 
 ## Project
 
-`iotgt-nvme` is the userspace NVMe target on the `iotgt` library: one
-package with `src/lib.rs` and one binary, `iotgt-nvme --transport
-tcp|rdma`. `docs/architecture.md` is the authoritative as-built spec for
-this side — NVMe model, how the two transports fill in the library's
-transport contract, milestone status; the engine, reactor, harness and
-the contract itself are in `iotgt/docs/architecture.md`. Keep both
-updated when behavior changes.
+`iotgt-nvme` is a userspace NVMe target on io_uring, in Rust (edition
+2024, MSRV 1.88, Linux ≥ 6.11), built on the
+[`iotgt`](https://github.com/io-target/iotgt) library: one package with
+`src/lib.rs` and one binary, `iotgt-nvme --transport tcp|rdma`.
+`docs/architecture.md` is the authoritative as-built spec for this side
+— NVMe model, how the two transports fill in the library's transport
+contract, milestone status; keep it updated when behavior changes. The
+engine, reactor, harness and the contract itself are specified in the
+library's
+[`docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md).
+`docs/roadmap.md` lists what comes next.
+
+The project is still early-stage, with a public GitHub repo:
+refactoring and public-API changes are fine when they improve the
+design — no deprecation shims or backward-compatibility layers needed.
 
 ## Commands
 
-Run from the workspace root.
+Run from the repository root.
 
 ```sh
-cargo build --release -p iotgt-nvme                 # the target binary
-cargo build -p iotgt-nvme --no-default-features     # NVMe/TCP only, no rdma-core
-cargo test -p iotgt-nvme                            # codec, fuzz, integration suites
-cargo test -p iotgt-nvme --test io_verify           # one integration test file
-cargo test -p iotgt-nvme --test layering            # the sans-IO codec scan
+cargo build --release                  # the target binary
+cargo build --no-default-features      # NVMe/TCP only, no rdma-core
+cargo test                             # codec, fuzz, integration suites
+cargo test --test io_verify            # one integration test file
+cargo test --test layering             # the sans-IO codec scan
+cargo clippy --all-targets
+cargo fmt
+testing/run_interop.sh                 # VM interop, the primary acceptance test
 ```
+
+Lints are set in `Cargo.toml` (`[lints]`): `unsafe_op_in_unsafe_fn` is
+deny; `missing_docs`, `undocumented_unsafe_blocks`, and
+`clippy::cast_possible_truncation` are warn — new public items need doc
+comments, new `unsafe` blocks need `// SAFETY:` comments. The release
+profile (also `Cargo.toml`) keeps `debug = true` for perf/flamegraph
+work.
+
+### Working with a local library checkout
+
+`iotgt` is a git dependency on a tag (`tag = "v0.1.0"` in `Cargo.toml`,
+for both the dependency and the dev-dependency). To work on both at
+once, clone `iotgt` beside this repository and create an uncommitted
+(git-ignored) `.cargo/config.toml`, as the comment in `Cargo.toml`
+shows:
+
+```toml
+[patch."https://github.com/io-target/iotgt"]
+iotgt = { path = "../iotgt" }
+```
+
+Library API changes land in the `iotgt` repository first and get a new
+tag there; this repository then bumps the tag in `Cargo.toml`.
 
 ### VM interop (primary acceptance test)
 
 ```sh
-testing/run_interop.sh            # full matrix: discover/connect, fio --verify, fs stage
-testing/run_interop.sh iotgt_fio # only the fio data-integrity stage
-testing/run_affinity.sh           # multi-NUMA guest: spread_cpus placement (default-on)
-testing/run_rdma_loopback.sh      # rxe: verbs/CM + NVMe/RDMA loopback tests
-testing/run_rdma_connect.sh       # rxe: kernel nvme-rdma host bring-up
+testing/run_interop.sh                 # full matrix: discover/connect, fio --verify, fs stage
+testing/run_interop.sh iotgt_fio       # only the fio data-integrity stage
+testing/run_affinity.sh                # multi-NUMA guest: spread_cpus placement (default-on)
+testing/run_rdma_loopback.sh           # rxe: CM + NVMe/RDMA loopback tests
+testing/run_rdma_connect.sh            # rxe: kernel nvme-rdma host bring-up
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
-`PATH`. `testing/common/runner.sh` boots the VM,
-`testing/common/vt.sh` is the in-guest helper library every
-guest test sources, and `testing/common/vmtest.sh` is this
-project's config (`VMTEST_KERNEL`, `VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to
-share an extra directory into the guest). The scripts find the
-repository root (`Cargo.toml`, `target/`) themselves, through
-`testing/common/root.sh`.
+`PATH`. `testing/common/runner.sh` boots the VM, `testing/common/vt.sh`
+is the in-guest helper library every guest test sources, and
+`testing/common/vmtest.sh` is this project's config (`VMTEST_KERNEL`,
+`VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to share an extra directory into the
+guest). The scripts find the repository root (`Cargo.toml`, `target/`)
+themselves, through `testing/common/root.sh`.
 Knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
 (kill/recovery), `IOTGT_SOAK_ONLY=N` (reconnect-leak gate),
 `IOTGT_SEND_ZC=1` (zero-copy send path), `IOTGT_IO_QUEUE_SIZE=N`
@@ -57,7 +88,7 @@ directory, not env vars.
 ### Loopback load generator
 
 ```sh
-cargo run --release -p iotgt-nvme --example loadgen -- \
+cargo run --release --example loadgen -- \
     --addr 127.0.0.1:14420 --conns 4 --qd 32 --bs 4096 --secs 10 --rw randread
 ```
 
@@ -93,4 +124,6 @@ same `Queue`, with one reap loop in place of the recv and send loops.
   / NVMe status codes, never panics or silent closes.
 - The library's invariants (zero steady-state allocation/locks/atomic
   RMW on the IO path, mailbox-only entry to a queue thread, reactor
-  cancellation safety) bind this package's IO paths too.
+  cancellation safety; see the library's
+  [`CLAUDE.md`](https://github.com/io-target/iotgt/blob/main/CLAUDE.md))
+  bind this package's IO paths too.

@@ -4,7 +4,9 @@ A standalone binary on the shared `iotgt::harness` queue-thread pool.
 Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.
 
 The transport is two layers. The protocol-neutral verbs/CM layer is
-`iotgt::rdma` (`iotgt/src/rdma/`, feature `rdma` of `iotgt`): `cm`
+`iotgt::rdma`
+([`iotgt/src/rdma/`](https://github.com/io-target/iotgt/tree/main/src/rdma),
+feature `rdma` of `iotgt`): `cm`
 (CM channel, identifiers, events), `listener` (`RdmaListener<A:
 CmAdmit>`), `cq` (reactor-driven CQ reaping), `wr` (wr_id encoding, WR
 posting helpers), `stats` (WR counters and batch histograms), and the
@@ -14,7 +16,7 @@ posting helpers), `stats` (WR counters and batch histograms), and the
 `target` (the queue) and `transport` (the harness plug-in).
 
 This doc covers only the RDMA layer. Shared parts: the library spec
-[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md) §2,
+[`iotgt/docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md) §2,
 §4, §5, §7 (threads, reactor, slots, transport contract, backends);
 this package's [`architecture.md`](architecture.md) §4.1 (how RDMA plugs
 in) and §5 (NVMe model, same as TCP);
@@ -61,7 +63,7 @@ descriptor type → `SGL_INVALID_TYPE|DNR`; zero length or past 4 KiB →
 The verbs/CM bindings and their raw seams are the library's: why
 `sideway` (pinned `=0.4.3`) for verbs and `rdma-mummy-sys` for
 librdmacm and the CQ-event calls, instead of `ibverbs-sys` / `rdma-sys`,
-is in [`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md)
+is in [`iotgt/docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md)
 §6. The NVMe use of the private-data seam: sideway's CM API cannot read
 the CONNECT_REQUEST private data (`nvme_rdma_cm_req`, which carries the
 qid), reply with private data, or reject, so `iotgt::rdma::cm` does it
@@ -245,7 +247,7 @@ not tied to the cm_id: `rdma_disconnect` does not flush it.
 see it only at the next backstop (≤ 1 s).
 
 **Liveness.** The backstop runs the transport-neutral liveness tick
-(`iotgt-nvme/src/liveness.rs`, shared with TCP) once
+(`src/liveness.rs`, shared with TCP) once
 `ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s; 5 s at KATO 0)
 has passed since the last one, so at most once per backstop. The KATO
 is granted in whole seconds, as nvmet does, which keeps the admin

@@ -84,7 +84,7 @@ adaptive busy-poll mode (`--poll`).
 | VS / VER | `NVMET_DEFAULT_VS` = 2.1.0 | 1.3.0 |
 | CC write | `nvmet_update_cc`; enable checks IOSQES/IOCQES/MPS/AMS/CSS (`nvmet_start_ctrl`) and sets CFS on bad values | `write_cc`: EN/SHN state only, no field checks |
 | CC.SHN | `nvmet_clear_ctrl` clears RDY and CC, sets SHST_CMPLT; queues stay ("XXX: tear down queues?") | sets SHST_COMPLETE; RDY and queues stay |
-| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | the admin queue's liveness tick (`iotgt-nvme/src/liveness.rs`, run from a ring timer on TCP and the reap-loop backstop on RDMA) closes it after 2 × KATO + one tick of silence; the KATO is granted in whole seconds, rounded up, as nvmet does (`DIV_ROUND_UP` at Connect and Set Features); after Set Features KATO, silence counts only from 5 s (one maximum tick) after the change, so IO ticks asleep on the old interval can report first |
+| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | the admin queue's liveness tick (`src/liveness.rs`, run from a ring timer on TCP and the reap-loop backstop on RDMA) closes it after 2 × KATO + one tick of silence; the KATO is granted in whole seconds, rounded up, as nvmet does (`DIV_ROUND_UP` at Connect and Set Features); after Set Features KATO, silence counts only from 5 s (one maximum tick) after the change, so IO ticks asleep on the old interval can report first |
 | TBKAS | `ctrl->reset_tbkas` set by any command on any queue (`nvmet_req_init`) | every IO queue's liveness tick publishes "saw traffic" to the controller's shared `Liveness` once per tick, never per command; advertised on every NVM controller, TCP and RDMA, as nvmet does |
 | KAS | `NVMET_KAS` = 10 (1 s) | 100 (10 s) |
 
@@ -200,7 +200,7 @@ backstop against missed wakeups (`reactor.rs`).
 
 | Aspect | nvmet | iotgt |
 |---|---|---|
-| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`iotgt-nvme/src/nvmet.rs`); validated before any thread starts |
+| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`src/nvmet.rs`); validated before any thread starts |
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
 | Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
 | Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
@@ -258,10 +258,10 @@ controller -----------+
   +- IoState x N       NsCache                (one per IO connection)
 ```
 
-The `Registry` (`iotgt-nvme/src/registry.rs`) is the cross-thread
+The `Registry` (`src/registry.rs`) is the cross-thread
 record. It runs at control-plane rate, so a mutex is fine, and it names
 the subsystem by NQN string to stay protocol-neutral. `AdminState` and
-`IoState` live in `ConnCtx` (`iotgt-nvme/src/dispatch.rs`) as plain
+`IoState` live in `ConnCtx` (`src/dispatch.rs`) as plain
 `Cell`/`RefCell` state on their own thread, plus a clone of the
 controller's `Liveness` (relaxed atomics, touched on the control and
 timer paths only, never per command). No cross-thread teardown command

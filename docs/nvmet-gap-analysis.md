@@ -8,11 +8,11 @@ does not repeat that.
 - **Snapshot:** iotgt `main` @ `e12c64b` (2026-08-30) vs Linux
   `drivers/nvme/target/` @ v7.4-rc2-717-g8f4b24882877.
 - **Method:** every row below was checked by hand against both trees.
-- **Path shorthand:** N = `iotgt-nvme/src`,
-  T = `iotgt-nvme/src/tcp`, R = `iotgt-nvme/src/rdma`,
+- **Path shorthand:** N = `src`,
+  T = `src/tcp`, R = `src/rdma`,
   K = `drivers/nvme/target`.
 - **Effort:** S = days, M = one to two weeks, L = a month or more.
-- Planned work lives in [`roadmap.md`](../../docs/roadmap.md).
+- Planned work lives in [`roadmap.md`](roadmap.md).
 
 ---
 

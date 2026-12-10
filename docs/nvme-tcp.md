@@ -1,11 +1,11 @@
 # NVMe/TCP transport (`iotgt-nvme::tcp`)
 
 This doc covers only the TCP layer. Shared parts: the library spec
-[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md) §2,
+[`iotgt/docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md) §2,
 §4, §5 (threads, reactor, slots, transport contract), this package's
 [`architecture.md`](architecture.md) §4 (how the NVMe transports fill
-in the contract), [`stream-sender.md`](../../iotgt/docs/stream-sender.md)
-(gather send), [`stream-reader.md`](../../iotgt/docs/stream-reader.md)
+in the contract), [`stream-sender.md`](https://github.com/io-target/iotgt/blob/main/docs/stream-sender.md)
+(gather send), [`stream-reader.md`](https://github.com/io-target/iotgt/blob/main/docs/stream-reader.md)
 (recv byte source), [`usage.md`](usage.md) (flags). The protocol mirrors kernel
 nvmet (`drivers/nvme/target/tcp.c`); see
 [`nvmet-comparison.md`](nvmet-comparison.md). After the handshake,
@@ -121,7 +121,7 @@ Rules:
 ### Recv wiring (`recv.rs`)
 
 How this transport drives `iotgt::stream::StreamReader`
-([`stream-reader.md`](../../iotgt/docs/stream-reader.md)).
+([`stream-reader.md`](https://github.com/io-target/iotgt/blob/main/docs/stream-reader.md)).
 
 `drive_recv` builds one reader per connection:
 
@@ -209,7 +209,7 @@ strips `MSG_SPLICE_PAGES` from user `msg_flags`.)
 ### Send wiring (`send.rs`)
 
 How this transport drives `iotgt::stream::StreamSender`
-([`stream-sender.md`](../../iotgt/docs/stream-sender.md)):
+([`stream-sender.md`](https://github.com/io-target/iotgt/blob/main/docs/stream-sender.md)):
 
 | Constant | Value | Covers |
 |---|---|---|
@@ -287,7 +287,9 @@ fixed buffer; best effort). `BackendError` maps to NVMe status in
 ## Zero-copy receive (`--recv-buf-mb`, off by default)
 
 Each IO connection gets its own provided-buffer ring with multishot
-RECV (`iotgt/src/uring/bufring.rs`). The backend can `WRITE_FIXED` a
+RECV
+([`iotgt/src/uring/bufring.rs`](https://github.com/io-target/iotgt/blob/main/src/uring/bufring.rs)).
+The backend can `WRITE_FIXED` a
 payload straight from ring memory. A connection uses ring mode or
 classic mode, never both.
 
@@ -334,7 +336,7 @@ on `iotgt::uring`).
 ## Keep-alive and teardown
 
 Every queue runs one liveness task (`spawn_liveness_task`) around the
-transport-neutral tick in `iotgt-nvme/src/liveness.rs`, shared with
+transport-neutral tick in `src/liveness.rs`, shared with
 RDMA: sleep `ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s;
 5 s at KATO 0; 250 ms before Connect and on an IO queue without a
 controller; 5 s on an admin queue whose Connect failed), then
