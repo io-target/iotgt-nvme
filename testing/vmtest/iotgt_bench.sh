@@ -7,7 +7,7 @@
 #
 #   T_IO_URING=/path/to/fio/t/io_uring \
 #   IOTGT_BACKEND=null IOTGT_IO_THREADS=16 \
-#       iotgt-nvme/testing/run_interop.sh iotgt_bench
+#       testing/run_interop.sh iotgt_bench
 #
 # env does not cross into the guest, so the host runner publishes the
 # listen port and the t/io_uring path through the 9p marker dir; this
@@ -26,11 +26,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 
 # The probe is an out-of-tree fio build, so it is optional: SKIP rather
 # than FAIL when it is absent, or a box without a fio source tree turns a
-# whole-directory sweep (iotgt-nvme/testing/run_vmtest.sh
-# iotgt-nvme/testing/vmtest/) red.
+# whole-directory sweep (testing/run_vmtest.sh testing/vmtest/) red.
 TIOU="${T_IO_URING:-$(cat "$VMTEST_DATA_DIR/tmp/iotgt_tiou" 2>/dev/null || true)}"
 [ -n "$TIOU" ] ||
-    vt_skip "t/io_uring path unset: pass T_IO_URING to iotgt-nvme/testing/run_interop.sh"
+    vt_skip "t/io_uring path unset: pass T_IO_URING to testing/run_interop.sh"
 [ -x "$TIOU" ] ||
     vt_skip "t/io_uring not executable at '$TIOU' (build it: make -C <fio> t/io_uring)"
 

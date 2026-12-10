@@ -6,7 +6,7 @@
 # Guest-side traffic-based keep-alive (CTRATT.TBKAS) check against an
 # iotgt target on the host. Self-contained: run it by path, e.g.
 #
-#   iotgt-nvme/testing/run_interop.sh "$PWD/iotgt-nvme/testing/vmtest/iotgt_tbkas.sh"
+#   testing/run_interop.sh "$PWD/testing/vmtest/iotgt_tbkas.sh"
 #
 # Connects with a deliberately short KATO so the target's expiry window
 # (2*KATO + one liveness tick) is far shorter than the IO phase: if IO

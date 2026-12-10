@@ -3,7 +3,7 @@
 # against an iotgt target running on the host (slirp: 10.0.2.2).
 #
 # A sourced library, not a runnable test: expects lib/common.sh helpers
-# and config already loaded. Entry points live in iotgt-nvme/testing/vmtest/
+# and config already loaded. Entry points live in testing/vmtest/
 # (iotgt_nvme_tcp.sh, iotgt_fio.sh).
 set -eu
 

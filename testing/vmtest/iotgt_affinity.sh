@@ -5,7 +5,7 @@
 #
 # Guest-side CPU-affinity test: run iotgt (pinning is default-on) in a
 # multi-NUMA guest (VMTEST_NUMA_NODES > 1, set in
-# iotgt-nvme/testing/common/vmtest.sh) and verify the userspace spread_cpus
+# testing/common/vmtest.sh) and verify the userspace spread_cpus
 # placement against the guest's /sys topology:
 #   - one affinity group per IO thread, each group inside ONE NUMA node
 #   - groups pairwise disjoint and covering every possible CPU
@@ -14,11 +14,14 @@
 #
 # Self-contained: run it by path, e.g.
 #
-#   iotgt-nvme/testing/run_affinity.sh
-#   iotgt-nvme/testing/common/runner.sh iotgt-nvme/testing/vmtest/iotgt_affinity.sh
+#   testing/run_affinity.sh
+#   testing/common/runner.sh testing/vmtest/iotgt_affinity.sh
 set -eu
 
 . "$(dirname "$0")/../common/vt.sh"
+# BASH_SOURCE, not $0: it names this file whether it is executed by path
+# or sourced.
+. "$(dirname "${BASH_SOURCE[0]}")/../common/root.sh"
 vt_require_root
 vt_install_trap
 
@@ -37,16 +40,14 @@ iotgt_expand_cpulist() {
 
 iotgt_run_affinity() {
     local top
-    # BASH_SOURCE, not $0: this file is iotgt-nvme/testing/vmtest/<me>
-    # whether it is executed by path or sourced, so the workspace root is
-    # three levels up either way. The marker published by the host runner
-    # is the fallback.
-    top="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)"
-    [ -n "$top" ] && [ -d "$top/iotgt-nvme/testing/vmtest" ] ||
+    # root.sh (sourced above) walks up from this checkout's testing dir to
+    # the repository root. The marker published by the host runner is the
+    # fallback.
+    top="$(iotgt_top 2>/dev/null)" ||
         top=$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/iotgt_top" 2>/dev/null || true)
     [ -n "$top" ] || vt_die "no iotgt checkout (missing iotgt_top marker)"
     local bin="$top/target/release/iotgt-nvme"
-    [ -x "$bin" ] || vt_die "no iotgt binary at $bin (run iotgt-nvme/testing/run_affinity.sh)"
+    [ -x "$bin" ] || vt_die "no iotgt binary at $bin (run testing/run_affinity.sh)"
 
     # NUMA layout of this guest.
     local -a node_cpus=()
@@ -58,7 +59,7 @@ iotgt_run_affinity() {
     local nodes=${#node_cpus[@]}
     [ "$nodes" -ge 2 ] ||
         vt_skip "guest has $nodes NUMA node(s); set VMTEST_NUMA_NODES>=2 in" \
-            "iotgt-nvme/testing/common/vmtest.sh"
+            "testing/common/vmtest.sh"
     local ncpus
     ncpus=$(nproc)
     vt_log "guest: $ncpus CPUs, $nodes nodes (${node_cpus[*]})"

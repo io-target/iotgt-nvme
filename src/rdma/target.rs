@@ -2075,7 +2075,7 @@ mod tests {
     /// the host has no room for. The first parks for a tag; the second
     /// overflows the parking lot, a fatal error that ends the reap loop.
     /// Skips without an RDMA device or `IOTGT_RXE_IP` (the VM gate,
-    /// `iotgt-nvme/testing/run_rdma_loopback.sh`, sets both).
+    /// `testing/run_rdma_loopback.sh`, sets both).
     #[test]
     fn rxe_admin_reap_error_after_connect_leaves_no_controller() -> io::Result<()> {
         if iotgt::rdma::verbs::rdma_devices().is_empty() {

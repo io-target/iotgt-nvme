@@ -1,9 +1,9 @@
 # rxe.sh — shared soft-RoCE (rdma_rxe) bring-up for the vmtest GUEST scripts.
-# Sourced, not executed. GUEST scripts under iotgt-nvme/testing/vmtest/ run
-# by path source it via $(dirname "$0")/../common/rxe.sh; scripts run by name
+# Sourced, not executed. GUEST scripts under testing/vmtest/ run by path
+# source it via $(dirname "$0")/../common/rxe.sh; scripts run by name
 # (copied into vmtest's tests dir) receive the repo TOP as a positional arg
-# and source "$TOP/iotgt-nvme/testing/common/rxe.sh" (the host tree is
-# visible over 9p at its real path).
+# and source "$TOP/testing/common/rxe.sh" (the host tree is visible over
+# 9p at its real path).
 #
 # rxe_setup: modprobe rdma_rxe, pick the guest netdev (prefer one with a global
 # IPv4), add rxe0, wait for PORT_ACTIVE, then seat the RoCEv2 GID: rxe's GID

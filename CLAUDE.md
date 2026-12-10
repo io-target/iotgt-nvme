@@ -30,21 +30,21 @@ cargo test -p iotgt-nvme --test layering            # the sans-IO codec scan
 ### VM interop (primary acceptance test)
 
 ```sh
-iotgt-nvme/testing/run_interop.sh            # full matrix: discover/connect, fio --verify, fs stage
-iotgt-nvme/testing/run_interop.sh iotgt_fio # only the fio data-integrity stage
-iotgt-nvme/testing/run_affinity.sh           # multi-NUMA guest: spread_cpus placement (default-on)
-iotgt-nvme/testing/run_rdma_loopback.sh      # rxe: verbs/CM + NVMe/RDMA loopback tests
-iotgt-nvme/testing/run_rdma_connect.sh       # rxe: kernel nvme-rdma host bring-up
+testing/run_interop.sh            # full matrix: discover/connect, fio --verify, fs stage
+testing/run_interop.sh iotgt_fio # only the fio data-integrity stage
+testing/run_affinity.sh           # multi-NUMA guest: spread_cpus placement (default-on)
+testing/run_rdma_loopback.sh      # rxe: verbs/CM + NVMe/RDMA loopback tests
+testing/run_rdma_connect.sh       # rxe: kernel nvme-rdma host bring-up
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
-`PATH`. `iotgt-nvme/testing/common/runner.sh` boots the VM,
-`iotgt-nvme/testing/common/vt.sh` is the in-guest helper library every
-guest test sources, and `iotgt-nvme/testing/common/vmtest.sh` is this
+`PATH`. `testing/common/runner.sh` boots the VM,
+`testing/common/vt.sh` is the in-guest helper library every
+guest test sources, and `testing/common/vmtest.sh` is this
 project's config (`VMTEST_KERNEL`, `VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to
-share an extra directory into the guest). The scripts derive the
-workspace root (`Cargo.toml`, `target/`) two levels above
-`iotgt-nvme/testing/`.
+share an extra directory into the guest). The scripts find the
+repository root (`Cargo.toml`, `target/`) themselves, through
+`testing/common/root.sh`.
 Knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
 (kill/recovery), `IOTGT_SOAK_ONLY=N` (reconnect-leak gate),
 `IOTGT_SEND_ZC=1` (zero-copy send path), `IOTGT_IO_QUEUE_SIZE=N`

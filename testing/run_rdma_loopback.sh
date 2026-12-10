@@ -1,13 +1,14 @@
 #!/bin/bash
-# Build the iotgt (neutral verbs/CM layer) and iotgt-nvme (NVMe/RDMA) lib
-# test binaries on the host and run their rxe_ loopback functional tests
-# inside the vmtest guest, which provides a soft-RoCE (rdma_rxe) device. The
-# guest entrypoint (iotgt-nvme/testing/vmtest/iotgt_rdma_loopback.sh) loads rdma_rxe,
-# adds an rxe device on the guest NIC, and runs the prebuilt test binaries.
+# Build the iotgt-nvme (NVMe/RDMA) lib test binary on the host and run its
+# rxe_ loopback functional tests inside the vmtest guest, which provides a
+# soft-RoCE (rdma_rxe) device. The guest entrypoint
+# (testing/vmtest/iotgt_rdma_loopback.sh) loads rdma_rxe, adds an rxe
+# device on the guest NIC, and runs the prebuilt test binaries.
 set -euo pipefail
 
-TESTING="$(cd "$(dirname "$0")" && pwd)"   # this package's testing dir
-TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target/
+. "$(dirname "$0")/common/root.sh"
+TESTING="$(iotgt_testing)"
+TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 

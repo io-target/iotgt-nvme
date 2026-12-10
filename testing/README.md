@@ -3,8 +3,9 @@
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)
 (`vng`) on `PATH`; everything else ships with this checkout, so a fresh
 clone runs the acceptance matrix with nothing else to install or set up.
-The commands below run from the workspace root; the scripts find the
-workspace (`Cargo.toml`, `target/`) two levels above this directory.
+The commands below run from the repository root; the scripts find it
+(`Cargo.toml`, `target/`) themselves, from their own location, through
+`common/root.sh`.
 
 The idea: no disk image. The guest boots a kernel — by default the one
 the host is running — and mounts the host filesystem over 9p, so the
@@ -18,23 +19,23 @@ theirs inside the guest.
 
 ```sh
 # the M4-M8 interop matrix (discover/connect, fio --verify, filesystem)
-iotgt-nvme/testing/run_interop.sh
-iotgt-nvme/testing/run_interop.sh iotgt_fio      # just one stage
+testing/run_interop.sh
+testing/run_interop.sh iotgt_fio      # just one stage
 
 # one guest test: build iotgt, start it on the host, boot the guest, tear down
-iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_tbkas.sh
+testing/run_vmtest.sh testing/vmtest/iotgt_tbkas.sh
 
 # every test in a directory, each in its own VM, with a pass/fail summary
-iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/
+testing/run_vmtest.sh testing/vmtest/
 
 # multi-NUMA guest: spread_cpus IO-thread placement
-iotgt-nvme/testing/run_affinity.sh
+testing/run_affinity.sh
 
 # xfstests (./check -g quick) over both transports, iotgt or nvmet
-iotgt-nvme/testing/iotgt_xfstests.sh
+testing/iotgt_xfstests.sh
 
 # a root shell in the guest instead of a test, for post-mortem poking
-iotgt-nvme/testing/common/runner.sh --shell
+testing/common/runner.sh --shell
 ```
 
 A test exits **0** for pass, **4** for skip (a prerequisite the guest
@@ -49,6 +50,7 @@ as broken.
 | `common/runner.sh` | host side: boots the VM under `vng` and runs one guest script in it |
 | `common/vt.sh` | guest side: the library every test sources — logging, cleanup stack, requirement checks, the exit-code contract |
 | `common/vmtest.sh` | this project's config — what iotgt overrides in the runner's defaults |
+| `common/root.sh` | `iotgt_testing` / `iotgt_top`: the testing dir and the repository root, for host and guest scripts |
 | `vmtest/*.sh` | the guest tests |
 | `run_*.sh` | host-side runners: build, start a target, publish markers, launch |
 
@@ -76,8 +78,8 @@ development, name it — a built tree, a kernel image, an installed
 release, or an upstream tag `vng` downloads:
 
 ```sh
-VMTEST_KERNEL=~/git/linux-next iotgt-nvme/testing/run_interop.sh
-VMTEST_KERNEL=v6.6.17 iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_fio.sh
+VMTEST_KERNEL=~/git/linux-next testing/run_interop.sh
+VMTEST_KERNEL=v6.6.17 testing/run_vmtest.sh testing/vmtest/iotgt_fio.sh
 ```
 
 The runner logs which kernel it booted and how it resolved it, so a run's
@@ -87,7 +89,7 @@ kernel never has to be guessed from its output.
 `guestpath=hostpath`), which is how you keep backing images off 9p:
 
 ```sh
-VMTEST_RWDIR=/mnt/nvme iotgt-nvme/testing/iotgt_xfstests.sh
+VMTEST_RWDIR=/mnt/nvme testing/iotgt_xfstests.sh
 ```
 
 The guest rootfs is your host filesystem, so `$HOME/.ssh` is masked out

@@ -18,13 +18,14 @@
 # command-substitution subshell never reaches the parent, so a hook
 # registered there is silently lost.
 
-# The checkout is 9p-visible at its host path: relative to this library
-# (iotgt-nvme/testing/common/, so the workspace root is three levels up),
-# else through the marker run_vmtest.sh/run_interop.sh publish.
+# The checkout is 9p-visible at its host path: found from this library's
+# own location (root.sh, beside it, walks up from the testing dir to the
+# repository root), else through the marker run_vmtest.sh/run_interop.sh
+# publish.
+. "$(dirname "${BASH_SOURCE[0]}")/root.sh"
 iotgt_guest_top() {
     local top
-    top="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)"
-    [ -n "$top" ] && [ -d "$top/iotgt-nvme/testing/vmtest" ] ||
+    top="$(iotgt_top 2>/dev/null)" ||
         top=$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/iotgt_top" 2>/dev/null || true)
     [ -n "$top" ] || vt_die "no iotgt checkout (missing iotgt_top marker)"
     echo "$top"

@@ -8,17 +8,17 @@
 # discover -> connect -> identify -> a namespace read -> disconnect. The
 # write-data path is not implemented yet (RD4), so IO here is read-only.
 set -u
-# Run by path from the iotgt tree, so we can locate ourselves: this file
-# is iotgt-nvme/testing/vmtest/<me>, making the testing dir one level up
-# and the workspace root two more. The target binary is built on the host
-# by iotgt-nvme/testing/run_rdma_connect.sh and reached over 9p at its
-# host path.
-TESTING="$(cd "$(dirname "$0")/.." && pwd)"
-REPO_TOP="$(cd "$TESTING/../.." && pwd)"
+# Run by path from the checkout, so we can locate ourselves: this file
+# is testing/vmtest/<me>, and root.sh walks up from the testing dir to the
+# repository root. The target binary is built on the host by
+# testing/run_rdma_connect.sh and reached over 9p at its host path.
+. "$(dirname "$0")/../common/root.sh"
+TESTING="$(iotgt_testing)"
+REPO_TOP="$(iotgt_top)" || { echo "[rdma] RESULT: FAIL (no checkout root)"; exit 1; }
 BIN="$REPO_TOP/target/debug/iotgt-nvme"
 [ -x "$BIN" ] || {
     echo "[rdma] RESULT: FAIL (no target binary at $BIN)"
-    echo "       run iotgt-nvme/testing/run_rdma_connect.sh, which builds it"
+    echo "       run testing/run_rdma_connect.sh, which builds it"
     exit 1
 }
 NQN="nqn.2025-01.io.iotgt:rdma"

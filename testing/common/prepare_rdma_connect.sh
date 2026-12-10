@@ -1,10 +1,11 @@
 #!/bin/bash
-# Host-side preparation for iotgt-nvme/testing/vmtest/iotgt_rdma_connect.sh: build
+# Host-side preparation for testing/vmtest/iotgt_rdma_connect.sh: build
 # the target binary the guest launches. The guest finds it by path
 # (target/debug/iotgt-nvme, relative to the tree the test locates),
 # so nothing needs publishing -- it just has to exist.
 set -eu
-TOP="$(cd "$(dirname "$0")/../../.." && pwd)"   # workspace root: Cargo.toml, target/
+. "$(dirname "$0")/root.sh"
+TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 cargo build -p iotgt-nvme
 [ -x "$TOP/target/debug/iotgt-nvme" ] || {

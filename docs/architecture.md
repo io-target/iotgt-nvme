@@ -294,8 +294,8 @@ target cores.
 | Fuzz | seeded decoder torture (`iotgt-nvme/tests/decoder_fuzz.rs`) |
 | Layering | sans-IO NVMe codec (`iotgt-nvme/tests/layering.rs`) |
 | Integration | `iotgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
-| VM interop (primary) | `iotgt-nvme/testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
-| Performance | real-wire A/B vs nvmet: `iotgt-nvme/testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
+| VM interop (primary) | `testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
+| Performance | real-wire A/B vs nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
 The library's own layers (layering of `iotgt`, reactor, queue, the
 `blk` frontend) are in library spec §11.

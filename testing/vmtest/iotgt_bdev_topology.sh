@@ -12,9 +12,9 @@
 # target that leaves those fields zero makes the host believe physical ==
 # logical == 512 B and issue RMW-inducing sub-page writes.
 #
-#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh
-#   iotgt-nvme/testing/run_vmtest.sh \
-#       iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh --partition
+#   testing/run_vmtest.sh testing/vmtest/iotgt_bdev_topology.sh
+#   testing/run_vmtest.sh \
+#       testing/vmtest/iotgt_bdev_topology.sh --partition
 #
 # --partition serves a partition of the scsi_debug disk instead of the
 # whole disk: the topology ioctls answer for a partition too, but its sysfs

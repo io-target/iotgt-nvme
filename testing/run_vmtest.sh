@@ -1,9 +1,9 @@
 #!/bin/bash
-# Generic runner for the guest tests in iotgt-nvme/testing/vmtest/.
+# Generic runner for the guest tests in testing/vmtest/.
 #
-#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_tbkas.sh
-#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_fio.sh
-#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/  # every test
+#   testing/run_vmtest.sh testing/vmtest/iotgt_tbkas.sh
+#   testing/run_vmtest.sh testing/vmtest/iotgt_fio.sh
+#   testing/run_vmtest.sh testing/vmtest/  # every test
 #
 # Takes a script's path, and anything after it is passed to that test; or
 # a directory, in which case every runnable script under it is run in
@@ -12,7 +12,7 @@
 # to every test.
 #
 # "Runnable" means the file carries a `# vmtest-desc:` header: the
-# libraries under iotgt-nvme/testing/common/ are sourced by an entry
+# libraries under testing/common/ are sourced by an entry
 # script, and a directory sweep must not try to execute one.
 #
 # Like run_interop.sh, this stands up a host-side iotgt target for the
@@ -27,12 +27,13 @@
 # Knobs: IOTGT_BACKEND=memory|null|file, IOTGT_FILE_MB, IOTGT_PORT,
 #   IOTGT_IO_THREADS, IOTGT_SEND_ZC=1, IOTGT_IO_QUEUE_SIZE,
 #   IOTGT_RECV_BUF_MB, IOTGT_ENABLE_KILL=1; VM config in
-#   iotgt-nvme/testing/common/vmtest.sh (VMTEST_KERNEL, VMTEST_RWDIR,
+#   testing/common/vmtest.sh (VMTEST_KERNEL, VMTEST_RWDIR,
 #   VMTEST_NUMA_NODES).
 set -eu
 
-TESTING="$(cd "$(dirname "$0")" && pwd)"   # this package's testing dir
-TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target/
+. "$(dirname "$0")/common/root.sh"
+TESTING="$(iotgt_testing)"
+TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
 # A file carries the vmtest-desc header iff it is meant to be executed
@@ -40,11 +41,11 @@ TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target
 runnable() { grep -q '^# vmtest-desc:' "$1" 2>/dev/null; }
 
 [ $# -ge 1 ] || {
-    echo "usage: $0 iotgt-nvme/testing/vmtest/<test>.sh [args...]" >&2
-    echo "       $0 iotgt-nvme/testing/vmtest/            # run them all" >&2
+    echo "usage: $0 testing/vmtest/<test>.sh [args...]" >&2
+    echo "       $0 testing/vmtest/            # run them all" >&2
     echo "runnable tests:" >&2
     for f in "$TESTING"/vmtest/*.sh; do
-        runnable "$f" && echo "  iotgt-nvme/testing/vmtest/$(basename "$f")" >&2
+        runnable "$f" && echo "  testing/vmtest/$(basename "$f")" >&2
     done
     exit 2
 }
@@ -68,7 +69,7 @@ else
     runnable "$TARGET_ARG" || {
         echo "not a runnable test (no '# vmtest-desc:' header): $TARGET_ARG" >&2
         echo "sourced libraries are run through an entry script in" \
-            "iotgt-nvme/testing/vmtest/" >&2
+            "testing/vmtest/" >&2
         exit 2
     }
     TESTS=("$TARGET_ARG")
@@ -213,7 +214,7 @@ for t in "${TESTS[@]}"; do
     # dir. Run it here rather than teaching this script about any
     # particular test. The header names it relative to this testing dir
     # (`# vmtest-prepare: common/prepare_<x>.sh`); it runs from the
-    # workspace root.
+    # repository root.
     prep="$(sed -n 's/^# vmtest-prepare:[[:space:]]*//p' "$t" | head -1)"
     if [ -n "$prep" ]; then
         set +e

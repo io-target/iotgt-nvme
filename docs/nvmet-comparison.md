@@ -172,8 +172,8 @@ a use-after-free.
 
 **Tests.** The bdev path (LBA probe, discard, write zeroes) is gated in
 the VM on a loop device at 512 B and 4096 B sectors
-(`iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh`); topology on a scsi_debug 512e
-disk (`iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh`).
+(`testing/vmtest/iotgt_bdev_discard.sh`); topology on a scsi_debug 512e
+disk (`testing/vmtest/iotgt_bdev_topology.sh`).
 
 ## 6. Threading and synchronization
 

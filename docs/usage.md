@@ -56,7 +56,7 @@ The discovery subsystem is always served: `nvme discover -t tcp -a <ip>
 
 The schema is kernel nvmet's (`nvmetcli save` / `restore`), so an
 existing `/etc/nvmet/config.json` works unchanged.
-`iotgt-nvme/testing/example-config.json` is a working example:
+`testing/example-config.json` is a working example:
 
 ```json
 {
@@ -221,9 +221,9 @@ test VM is not a useful target benchmark.
 
 ```sh
 cargo test --workspace             # unit + in-process tests (incl. io_verify)
-iotgt-nvme/testing/run_interop.sh             # VM: discover/connect, fio --verify, fsck
-iotgt-nvme/testing/run_interop.sh iotgt_fio  # only the fio data-integrity stage
-sudo iotgt-nvme/testing/capture-nvmet-fixtures.sh   # optional: kernel-nvmet pcap fixtures
+testing/run_interop.sh             # VM: discover/connect, fio --verify, fsck
+testing/run_interop.sh iotgt_fio  # only the fio data-integrity stage
+sudo testing/capture-nvmet-fixtures.sh   # optional: kernel-nvmet pcap fixtures
 ```
 
 `run_interop.sh` runs the target on the host and the initiator in a
@@ -234,7 +234,7 @@ flat), `IOTGT_SEND_ZC=1`, `IOTGT_IO_QUEUE_SIZE=N`,
 `IOTGT_RECV_BUF_MB=N`, `IOTGT_IO_THREADS=N`, `IOTGT_PORT=N`.
 
 Env vars do not reach the guest. The port goes through the 9p marker
-directory `iotgt-nvme/testing/vmtest/data/tmp/`, where guest results also land
+directory `testing/vmtest/data/tmp/`, where guest results also land
 (`iotgt_result`). Guest-side knobs such as `IOTGT_SOAK_CYCLES`
 (connect-matrix soak length, default 100) need
 `VMTEST_GUEST_ENV="IOTGT_SOAK_CYCLES=N"`.

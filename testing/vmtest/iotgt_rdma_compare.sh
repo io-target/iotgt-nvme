@@ -1,6 +1,6 @@
 #!/bin/bash
 # vmtest-desc: NVMe/RDMA A/B — iotgt-nvme (rdma) vs in-kernel nvmet-rdma over
-#              soft-RoCE, both driven through iotgt-nvme/testing/
+#              soft-RoCE, both driven through testing/local_tgt.sh
 #              (common.sh TRANSPORT=rdma)
 # vmtest-requires: root nvme-cli fio
 # vmtest-prepare: common/prepare_rdma_compare.sh
@@ -20,7 +20,9 @@
 # sees the repo read-only).
 set -euo pipefail
 
-REPO="${IOTGT_REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"
+. "$(dirname "$0")/../common/root.sh"
+TESTING="$(iotgt_testing)"
+REPO="${IOTGT_REPO:-$(iotgt_top)}"
 cd "$REPO"
 BIN=./target/release/iotgt-nvme
 [ -x "$BIN" ] || { echo "FAIL: $BIN missing (build on host: cargo build --release -p iotgt-nvme)"; exit 1; }
@@ -57,8 +59,8 @@ export IOTGT_BACKEND="$LOOP_IO" NVMET_BACKEND="$LOOP_NV"
 export IOTGT_LOG=/tmp/cmp-iotgt.log
 
 cleanup() {
-	./iotgt-nvme/testing/local_tgt.sh disconnect >/dev/null 2>&1 || true
-	./iotgt-nvme/testing/local_tgt.sh stop       >/dev/null 2>&1 || true
+	"$TESTING/local_tgt.sh" disconnect >/dev/null 2>&1 || true
+	"$TESTING/local_tgt.sh" stop       >/dev/null 2>&1 || true
 	losetup -d "$LOOP_IO" "$LOOP_NV" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -81,7 +83,7 @@ nvme_ns_list() {
 verify_one() {
 	local tgt="$1" before after dev ftmp
 	log "== [$tgt] start =="
-	./iotgt-nvme/testing/local_tgt.sh start "$tgt"
+	"$TESTING/local_tgt.sh" start "$tgt"
 	# iotgt's rxe bind retries until the GID is live; wait for the listener
 	# before connecting (nvmet's listener is up synchronously on enable).
 	if [ "$tgt" = iotgt ]; then
@@ -90,7 +92,7 @@ verify_one() {
 	fi
 	before=$(nvme_ns_list)
 	log "== [$tgt] connect =="
-	./iotgt-nvme/testing/local_tgt.sh connect "$tgt"
+	"$TESTING/local_tgt.sh" connect "$tgt"
 	udevadm settle 2>/dev/null || sleep 1
 	after=$(nvme_ns_list)
 	dev=$(comm -13 <(echo "$before") <(echo "$after") | head -1)
@@ -106,7 +108,7 @@ verify_one() {
 		rm -f "$ftmp"; fail "$tgt fio verify"
 	fi
 	rm -f "$ftmp"
-	./iotgt-nvme/testing/local_tgt.sh disconnect "$tgt"
+	"$TESTING/local_tgt.sh" disconnect "$tgt"
 }
 
 verify_one iotgt

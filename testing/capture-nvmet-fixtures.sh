@@ -1,9 +1,9 @@
 #!/bin/bash
 # Capture a real kernel-host <-> kernel-nvmet NVMe/TCP session on loopback
-# for byte-exact codec fixtures (iotgt-nvme/docs/fixtures/). Run as root:
+# for byte-exact codec fixtures (docs/fixtures/). Run as root:
 #
-#   sudo iotgt-nvme/testing/capture-nvmet-fixtures.sh
-#   sudo BACKING=/dev/nvme0n1 NR_QUEUES=8 iotgt-nvme/testing/capture-nvmet-fixtures.sh
+#   sudo testing/capture-nvmet-fixtures.sh
+#   sudo BACKING=/dev/nvme0n1 NR_QUEUES=8 testing/capture-nvmet-fixtures.sh
 #
 # Knobs are env vars (set them before the command; sudo passes them on):
 #   BACKING     backing file/bdev; default a fresh /tmp temp file we own
@@ -21,7 +21,7 @@
 # claims a free configfs port id (never touches an existing port) and
 # tears down its own :fixture subsystem left by a prior aborted run. The
 # file backend is opened O_DIRECT. Produces
-# iotgt-nvme/docs/fixtures/nvmet-session.pcap.
+# docs/fixtures/nvmet-session.pcap.
 # Requires: nvmet-tcp and nvme-tcp modules, nvme-cli, tcpdump.
 set -euo pipefail
 

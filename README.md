@@ -83,7 +83,7 @@ default RSS. To reproduce:
 export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
 export IOTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
 export NR_QUEUES=16 QUEUE_SIZE=128 FIO_JOBS=1 FIO_QD=128 FIO_SECS=15
-W=iotgt-nvme/testing/two_nic/realwire_tcp.sh   # or realwire_rdma.sh
+W=testing/two_nic/realwire_tcp.sh   # or realwire_rdma.sh
 $W up
 $W start && $W connect
 taskset -c <cpu> $W fio_perf
@@ -95,13 +95,13 @@ $W down
 
 ```sh
 cargo test -p iotgt-nvme                # codec, fuzz, in-process integration suites
-iotgt-nvme/testing/run_interop.sh       # VM: discover/connect, fio --verify, fs stage
-iotgt-nvme/testing/run_interop.sh iotgt_fio   # only the fio data-integrity stage
-iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/   # every guest test
-iotgt-nvme/testing/run_affinity.sh      # multi-NUMA guest: spread_cpus placement
-iotgt-nvme/testing/run_rdma_loopback.sh # rxe: verbs/CM + NVMe/RDMA loopback tests
-iotgt-nvme/testing/run_rdma_connect.sh  # rxe: kernel nvme-rdma host bring-up
-iotgt-nvme/testing/iotgt_xfstests.sh   # xfstests -g quick over TCP and RDMA
+testing/run_interop.sh       # VM: discover/connect, fio --verify, fs stage
+testing/run_interop.sh iotgt_fio   # only the fio data-integrity stage
+testing/run_vmtest.sh testing/vmtest/   # every guest test
+testing/run_affinity.sh      # multi-NUMA guest: spread_cpus placement
+testing/run_rdma_loopback.sh # rxe: verbs/CM + NVMe/RDMA loopback tests
+testing/run_rdma_connect.sh  # rxe: kernel nvme-rdma host bring-up
+testing/iotgt_xfstests.sh   # xfstests -g quick over TCP and RDMA
 ```
 
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)

@@ -3,7 +3,7 @@
 # vmtest-desc: iotgt NVMe/TCP fio data-integrity verify (target on host)
 # vmtest-requires: root nvme-cli fio
 #
-#   iotgt-nvme/testing/run_interop.sh "$PWD/iotgt-nvme/testing/vmtest/iotgt_fio.sh"
+#   testing/run_interop.sh "$PWD/testing/vmtest/iotgt_fio.sh"
 set -eu
 
 . "$(dirname "$0")/../common/vt.sh"

@@ -1,6 +1,6 @@
 #!/bin/bash
 # spdk_connect.sh (vmtest guest entrypoint) — verify the SPDK nvmf target
-# integration end to end inside the guest, using iotgt-nvme/testing/local_tgt.sh's SPDK
+# integration end to end inside the guest, using testing/local_tgt.sh's SPDK
 # path (the same common.sh spdk_start the two_nic/realwire_spdk.sh driver uses).
 #
 #   TCP  : loopback (127.0.0.1)
@@ -9,9 +9,11 @@
 # Runs: start spdk -> connect spdk -> short fio -> disconnect -> stop, on a
 # small aio bdev over an auto-created /tmp backing file. Marks PASS/FAIL.
 #
-# Arg 1: transport (tcp|rdma, default tcp). Run by path from the repo worktree
-# (guest cwd), so it finds ./iotgt-nvme/testing/local_tgt.sh over the 9p mount.
+# Arg 1: transport (tcp|rdma, default tcp). Run by path, so it finds
+# local_tgt.sh in its own testing dir over the 9p mount.
 set -u
+. "$(dirname "$0")/../common/root.sh"
+TESTING="$(iotgt_testing)"
 TRANSPORT="${1:-tcp}"
 export TRANSPORT
 # SPDK binary/dir: the host runner passes an absolute path as arg 2 because the
@@ -25,7 +27,7 @@ if [ -n "${2:-}" ]; then
     SPDK_DIR="$(dirname "$(dirname "$(dirname "$SPDK_BIN")")")"
 fi
 # shellcheck source=../common/spdk.sh
-source ./iotgt-nvme/testing/common/spdk.sh
+source "$TESTING/common/spdk.sh"
 export SPDK_BIN SPDK_DIR
 
 log() { echo "[spdk] $*"; }
@@ -36,7 +38,7 @@ diag() { echo "$*" >>"$DIAG"; }
 fail() {
     log "RESULT: FAIL ($*)"; mark "FAIL $*"
     { echo "=== FAIL: $* ==="; echo "--- spdk log ---"; tail -40 "${SPDK_LOG:-/tmp/spdk-realwire.log}" 2>/dev/null; } >>"$DIAG"
-    ./iotgt-nvme/testing/local_tgt.sh stop spdk 2>/dev/null || true; exit 1
+    "$TESTING/local_tgt.sh" stop spdk 2>/dev/null || true; exit 1
 }
 
 [ -x "$SPDK_BIN" ] || fail "SPDK not built ($SPDK_BIN)"
@@ -64,7 +66,7 @@ export TARGET_KINDS=spdk SPDK_BDEV=aio SPDK_BACKEND=/tmp/spdk-test.img BACKEND_G
 # On bare metal (the 102 box) SPDK's setup.sh binds the NVMe device to VFIO
 # and this is a non-issue.
 export SPDK_EAL_EXTRA="${SPDK_EAL_EXTRA:---iova-mode=va -s 256}"
-LT=./iotgt-nvme/testing/local_tgt.sh
+LT="$TESTING/local_tgt.sh"
 echo 256 > /proc/sys/vm/nr_hugepages 2>/dev/null || true
 HP_TOTAL="$(awk '/HugePages_Total/{print $2}' /proc/meminfo 2>/dev/null)"
 log "hugepages: ${HP_TOTAL:-0} total x2M ($(awk '/HugePages_Free/{print $2}' /proc/meminfo 2>/dev/null) free), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo)kB"
@@ -80,15 +82,15 @@ diag "iommu-enabled-count: $(dmesg 2>/dev/null | grep -c 'IOMMU enabled') ; vfio
 [ "${HP_TOTAL:-0}" -ge 64 ] || fail "VM reserved only ${HP_TOTAL:-0} hugepages — the SPDK harness is otherwise ready"
 
 log "=== start SPDK nvmf target ($TRANSPORT, aio bdev) ==="
-$LT start spdk || fail "spdk start"
+"$LT" start spdk || fail "spdk start"
 log "=== connect ==="
-$LT connect spdk || { cat "${SPDK_LOG:-/tmp/spdk-realwire.log}" 2>/dev/null | tail -20; fail "connect"; }
-DEV="$(TARGET_KINDS=spdk $LT status 2>/dev/null | awk '/spdk .*nvme/{print $NF}')"
+"$LT" connect spdk || { cat "${SPDK_LOG:-/tmp/spdk-realwire.log}" 2>/dev/null | tail -20; fail "connect"; }
+DEV="$(TARGET_KINDS=spdk "$LT" status 2>/dev/null | awk '/spdk .*nvme/{print $NF}')"
 log "connected device: ${DEV:-?}"
 log "=== fio (${FIO_SECS}s) ==="
-$LT fio spdk || fail "fio"
+"$LT" fio spdk || fail "fio"
 log "=== disconnect + stop ==="
-$LT disconnect spdk 2>/dev/null || true
-$LT stop spdk 2>/dev/null || true
+"$LT" disconnect spdk 2>/dev/null || true
+"$LT" stop spdk 2>/dev/null || true
 log "RESULT: PASS"
 mark "PASS spdk-$TRANSPORT"

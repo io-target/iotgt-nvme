@@ -1,18 +1,19 @@
 #!/bin/bash
 # Host-side interop runner: build iotgt, start it on 127.0.0.1:4420,
 # run the vmtest VM test against it (guest reaches us at 10.0.2.2:4420),
-# tear down. Usage: iotgt-nvme/testing/run_interop.sh [test-name]
+# tear down. Usage: testing/run_interop.sh [test-name]
 set -eu
 
-TESTING="$(cd "$(dirname "$0")" && pwd)"   # this package's testing dir
-TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target/
+. "$(dirname "$0")/common/root.sh"
+TESTING="$(iotgt_testing)"
+TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 # t/io_uring throughput probe for the iotgt_bench guest test; published to
 # the guest via the 9p marker dir below (env does not cross into the VM).
 # Other tests ignore it; override for a different fio build.
 T_IO_URING="${T_IO_URING:-$HOME/git/fio/t/io_uring}"
 # The guest test to run. A bare name resolves against vmtest/ beside this
-# script, so the short forms stay -- `iotgt-nvme/testing/run_interop.sh
+# script, so the short forms stay -- `testing/run_interop.sh
 # iotgt_fio`. A path is
 # taken as given, for a test living elsewhere. Resolved here rather than
 # handed to the harness as a registered name: the tests are ours and live

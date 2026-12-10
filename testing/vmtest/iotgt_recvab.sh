@@ -9,9 +9,9 @@
 # ON vs OFF distinction by restarting the target between boots (the
 # --recv-ring-mb knob); this guest test is identical across both arms:
 #
-#   iotgt-nvme/testing/run_interop.sh iotgt_recvab                    # ring off
-#   IOTGT_RECV_BUF_MB=64 iotgt-nvme/testing/run_vmtest.sh \
-#       iotgt-nvme/testing/vmtest/iotgt_recvab.sh                     # ring on
+#   testing/run_interop.sh iotgt_recvab                    # ring off
+#   IOTGT_RECV_BUF_MB=64 testing/run_vmtest.sh \
+#       testing/vmtest/iotgt_recvab.sh                     # ring on
 #
 # Tunables: RECVAB_RUNTIME (15s), RECVAB_RAMP (3s), RECVAB_RUNS (2).
 set -eu

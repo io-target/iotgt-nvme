@@ -25,12 +25,12 @@
 # other isolates the target implementation (the generic/794 baseline).
 # All remaining arguments pass through verbatim to xfstests `./check`
 # (default `-g quick` when none are given), e.g.:
-#   iotgt-nvme/testing/iotgt_xfstests.sh                 # iotgt, ./check -g quick
-#   iotgt-nvme/testing/iotgt_xfstests.sh nvmet           # nvmet baseline, -g quick
-#   iotgt-nvme/testing/iotgt_xfstests.sh nvmet generic/794
-#   iotgt-nvme/testing/iotgt_xfstests.sh -g auto         # a different group
-#   iotgt-nvme/testing/iotgt_xfstests.sh generic/013 generic/020
-#   iotgt-nvme/testing/iotgt_xfstests.sh -x dio -g quick # exclude a group
+#   testing/iotgt_xfstests.sh                 # iotgt, ./check -g quick
+#   testing/iotgt_xfstests.sh nvmet           # nvmet baseline, -g quick
+#   testing/iotgt_xfstests.sh nvmet generic/794
+#   testing/iotgt_xfstests.sh -g auto         # a different group
+#   testing/iotgt_xfstests.sh generic/013 generic/020
+#   testing/iotgt_xfstests.sh -x dio -g quick # exclude a group
 #
 # Host knobs (env): VMTEST_KERNEL (kernel to boot), VMTEST_RWDIR (share a
 #   real filesystem into the guest, so the 8G images need not sit on 9p),
@@ -66,8 +66,9 @@ if [ "${1:-}" != "--guest" ]; then
 	# (default -g quick). Captured before we touch the positionals below.
 	CHECK_ARGS=("$@")
 	[ ${#CHECK_ARGS[@]} -eq 0 ] && CHECK_ARGS=(-g quick)
-	TESTING="$(cd "$(dirname "$0")" && pwd)"   # this package's testing dir
-	TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target/
+	. "$(dirname "$0")/common/root.sh"
+	TESTING="$(iotgt_testing)"
+	TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 	cd "$TOP"
 	. "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 	PROFILE="${IOTGT_PROFILE:-release}"

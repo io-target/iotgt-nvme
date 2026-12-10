@@ -1,8 +1,8 @@
 #!/bin/bash
 # run_fio_perf.sh — one-shot two-NIC fio perf run for a chosen target+transport.
 #
-# Drives the full lifecycle of an iotgt-nvme/testing/two_nic/realwire_*.sh driver in one
-# command instead of typing the seven phases by hand:
+# Drives the full lifecycle of a testing/two_nic/realwire_*.sh driver in
+# one command instead of typing the seven phases by hand:
 #
 #   up -> start -> connect -> fio_perf -> disconnect -> stop -> down
 #
@@ -21,10 +21,10 @@
 # run); any other variable you export wins. Run under sudo -E so env reaches the
 # driver:
 #
-#   sudo -E ./iotgt-nvme/testing/run_fio_perf.sh iotgt rdma
-#   sudo -E ./iotgt-nvme/testing/run_fio_perf.sh iotgt_nvmet rdma  # iotgt + nvmet A/B
+#   sudo -E ./testing/run_fio_perf.sh iotgt rdma
+#   sudo -E ./testing/run_fio_perf.sh iotgt_nvmet rdma  # iotgt + nvmet A/B
 #   FIO_RW=randwrite FIO_BS=4k NIC_T=mlx5p1 NIC_I=mlx5p2 \
-#       sudo -E ./iotgt-nvme/testing/run_fio_perf.sh spdk rdma
+#       sudo -E ./testing/run_fio_perf.sh spdk rdma
 #
 # On a mid-sequence failure or Ctrl-C, a best-effort teardown
 # (disconnect -> stop -> down) runs so the box is not left with a dangling

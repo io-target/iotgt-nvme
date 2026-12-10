@@ -3,16 +3,15 @@
 # vmtest-requires: root
 # vmtest-prepare: common/prepare_rdma_loopback.sh
 set -u
-# Run by path from the iotgt tree: this file is
-# iotgt-nvme/testing/vmtest/<me>, so the testing dir is one level up.
+# Run by path from the checkout: this file is testing/vmtest/<me>, so
+# the testing dir is one level up.
 TESTING="$(cd "$(dirname "$0")/.." && pwd)"
-# The lib test harnesses (`iotgt`'s for the neutral verbs/CM layer,
-# `iotgt-nvme`'s for the NVMe/RDMA transport) cannot be picked out in
-# here: cargo drops several <crate>-<hash> executables into
-# target/debug/deps and they all answer --list, so only cargo's own
-# metadata distinguishes them. The host side selects them and publishes
-# the paths, one per line, through the marker dir, the same channel
-# run_interop.sh uses for the t/io_uring probe.
+# The lib test harness (`iotgt-nvme`'s, for the NVMe/RDMA transport)
+# cannot be picked out in here: cargo drops several <crate>-<hash>
+# executables into target/debug/deps and they all answer --list, so only
+# cargo's own metadata distinguishes them. The host side selects them and
+# publishes the paths, one per line, through the marker dir, the same
+# channel run_interop.sh uses for the t/io_uring probe.
 # Read it from the marker, not from the environment: only a fixed set of
 # variables crosses into the guest (the runner's GUEST_ENV), so an IOTGT_*
 # override set here would never arrive. The launcher honours
@@ -22,7 +21,7 @@ for BIN in ${BINS:-<none>}; do
     [ -x "$BIN" ] && continue
     echo "[rdma] RESULT: FAIL (no test binary published at"
     echo "       \$VMTEST_DATA_DIR/tmp/iotgt_rdma_test_bin, or $BIN missing)"
-    echo "       run iotgt-nvme/testing/run_rdma_loopback.sh -- it selects the lib test"
+    echo "       run testing/run_rdma_loopback.sh -- it selects the lib test"
     echo "       harnesses with cargo and publishes them; IOTGT_RDMA_TEST_BIN"
     echo "       overrides that choice, set on the HOST."
     exit 1

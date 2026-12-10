@@ -16,9 +16,9 @@
 # Either verb silently succeeding without touching the store is exactly the
 # bug this test pins, so both effects are asserted, not just exit status.
 #
-#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh
-#   iotgt-nvme/testing/run_vmtest.sh \
-#       iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh --sector-size 4096
+#   testing/run_vmtest.sh testing/vmtest/iotgt_bdev_discard.sh
+#   testing/run_vmtest.sh \
+#       testing/vmtest/iotgt_bdev_discard.sh --sector-size 4096
 #
 # --sector-size N formats the loop device with an N-byte logical sector (a
 # 4Kn drive stand-in) and additionally asserts the host sees an N-byte LBA:
