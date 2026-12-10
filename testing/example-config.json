@@ -1,0 +1,29 @@
+{
+  "hosts": [],
+  "ports": [
+    {
+      "addr": {
+        "adrfam": "ipv4",
+        "traddr": "0.0.0.0",
+        "trsvcid": "4420",
+        "trtype": "tcp"
+      },
+      "portid": 1,
+      "subsystems": [ "nqn.2026-06.io.ioutgt:test" ]
+    }
+  ],
+  "subsystems": [
+    {
+      "attr": { "allow_any_host": "1", "serial": "IOUTGT0001" },
+      "allowed_hosts": [],
+      "namespaces": [
+        {
+          "nsid": 1,
+          "enable": 1,
+          "device": { "path": "/var/lib/ioutgt/ns1.img" }
+        }
+      ],
+      "nqn": "nqn.2026-06.io.ioutgt:test"
+    }
+  ]
+}
