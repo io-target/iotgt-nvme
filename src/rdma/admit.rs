@@ -1,8 +1,8 @@
 //! NVMe/RDMA admission of RDMA-CM connect requests: the [`CmAdmit`] rule the
-//! CM listener ([`ioutgt::rdma::listener`]) applies to each CONNECT_REQUEST's
+//! CM listener ([`iotgt::rdma::listener`]) applies to each CONNECT_REQUEST's
 //! private data (`nvme_rdma_cm_req`, [`crate::rdma::cmproto`]).
 
-use ioutgt::rdma::listener::CmAdmit;
+use iotgt::rdma::listener::CmAdmit;
 
 use crate::rdma::cmproto::{CM_FMT_1_0, CmRej, CmReq, reject_status};
 

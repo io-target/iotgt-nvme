@@ -10,8 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
 use common::{Client, NQN, pattern, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 fn ctl(socket: &std::path::Path, request: &str) -> serde_json::Value {
     let mut stream = UnixStream::connect(socket).expect("control socket");
@@ -34,14 +34,14 @@ fn active_nsids(payload: &[u8]) -> Vec<u32> {
 
 #[test]
 fn runtime_namespace_add_remove_with_aer() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-ctl-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-ctl-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // Admin connection with a parked AER.
     let mut admin = Client::handshake(addr, false, false);
@@ -153,14 +153,14 @@ fn runtime_namespace_add_remove_with_aer() {
 
 #[test]
 fn list_controller_reports_queues_and_namespaces() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-lsctrl-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-lsctrl-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // Empty registry: ok, pid present, no controllers.
     let resp = ctl(&socket, r#"{"op":"LIST_CONTROLLER"}"#);
@@ -250,14 +250,14 @@ fn list_controller_reports_queues_and_namespaces() {
 /// wire format: the VM scripts and external tooling parse it.
 #[test]
 fn get_stats_top_level_keys_are_stable() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-statskeys-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-statskeys-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     admin.connect(0, 32, 0xFFFF, 1);
@@ -294,14 +294,14 @@ fn get_stats_top_level_keys_are_stable() {
 /// value granted at Connect.
 #[test]
 fn list_controller_reports_updated_kato() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-kato-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-kato-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect_with_kato(0, 32, 0xFFFF, 1, 60_000);
@@ -327,14 +327,14 @@ fn list_controller_reports_updated_kato() {
 /// torn-down queue's counts fold into the thread's retired totals.
 #[test]
 fn get_stats_counts_ios_and_folds_retired() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-stat-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-stat-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);
@@ -497,16 +497,16 @@ fn get_stats_counts_ios_and_folds_retired() {
 /// thread pool is not torn down by idle teardown.
 #[test]
 fn get_stats_fixed_bufs_free_returns_to_baseline() {
-    let socket = std::env::temp_dir().join(format!("ioutgt-fixb-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-fixb-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 5;
     // IO pools default to zero bytes (nothing to register); give them an arena.
     config.queue_buf_bytes = 1 << 20;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);
@@ -560,21 +560,21 @@ fn get_stats_fixed_bufs_free_returns_to_baseline() {
     let _ = std::fs::remove_file(&socket);
 }
 
-const NQN_A: &str = "nqn.2026-06.io.ioutgt:scope-a";
-const NQN_B: &str = "nqn.2026-06.io.ioutgt:scope-b";
+const NQN_A: &str = "nqn.2026-06.io.iotgt:scope-a";
+const NQN_B: &str = "nqn.2026-06.io.iotgt:scope-b";
 
 /// Two memory subsystems on one port; returns the control socket and addr.
 fn two_subsystem_target(tag: &str) -> (std::path::PathBuf, std::net::SocketAddr) {
-    let socket = std::env::temp_dir().join(format!("ioutgt-{tag}-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("iotgt-{tag}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
-    let mut config = ioutgt_nvme::config::single_memory(NQN_A, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN_A, 16);
     let mut second = config.proto.subsystems[0].clone();
     second.nqn = NQN_B.into();
     config.proto.subsystems.push(second);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
     (socket, addr)
 }
 
@@ -639,7 +639,7 @@ fn ns_change_skips_discovery_and_other_subsystems() {
     let (socket, addr) = two_subsystem_target("disc");
 
     let mut disc = Client::handshake(addr, false, false);
-    disc.connect_nqn(ioutgt_nvme::fabrics::DISCOVERY_NQN, 0, 32, 0xFFFF, 1);
+    disc.connect_nqn(iotgt_nvme::fabrics::DISCOVERY_NQN, 0, 32, 0xFFFF, 1);
     disc.enable_controller(8);
     disc.post_aer(9);
 

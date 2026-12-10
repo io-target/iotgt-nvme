@@ -1,10 +1,10 @@
-//! NVMe/RDMA transport for the ioutgt target (RoCE / InfiniBand via ibverbs):
+//! NVMe/RDMA transport for the iotgt target (RoCE / InfiniBand via ibverbs):
 //! discovery + connect + read/write over RC queue pairs, with the host's keyed
 //! SGL driving target-issued RDMA READ (write data) / RDMA WRITE (read data),
-//! running on the shared [`ioutgt::harness`] queue-thread pool. The
+//! running on the shared [`iotgt::harness`] queue-thread pool. The
 //! protocol-neutral verbs/CM layer (CM channel, identifiers and listener,
 //! reactor-driven CQ reaping, work-request helpers and stats) is
-//! [`ioutgt::rdma`]; this module owns the NVMe-specific pieces — the CM
+//! [`iotgt::rdma`]; this module owns the NVMe-specific pieces — the CM
 //! private data (`cmproto`) and the admission rule over it (`admit`), the
 //! keyed SGL (`sgl`), the command flow (`flow`), the per-queue verbs resources
 //! and reap loop (`target`) — and plugs them into the harness (`transport`).
@@ -16,7 +16,7 @@ mod flow;
 pub mod sgl;
 pub mod target;
 pub mod transport;
-// The NVMe-flavored RDMA-CM loopback gate for `ioutgt::rdma::cm`.
+// The NVMe-flavored RDMA-CM loopback gate for `iotgt::rdma::cm`.
 #[cfg(test)]
 mod cm_tests;
 
@@ -32,5 +32,5 @@ use crate::TargetConfig;
 /// value would also flip file backends to O_DIRECT).
 pub fn spawn_target(mut config: TargetConfig) -> io::Result<SocketAddr> {
     config.proto.recv_buf_bytes = 0;
-    ioutgt::harness::spawn::<transport::RdmaTransport>(config)
+    iotgt::harness::spawn::<transport::RdmaTransport>(config)
 }

@@ -5,12 +5,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use ioutgt_nvme::fabrics::{ConnectCommand, ConnectData, fctype};
-use ioutgt_nvme::pdu::{self, DecodedPdu, PduDecoder, PduKind};
-use ioutgt_nvme::{digest, spec, status};
+use iotgt_nvme::fabrics::{ConnectCommand, ConnectData, fctype};
+use iotgt_nvme::pdu::{self, DecodedPdu, PduDecoder, PduKind};
+use iotgt_nvme::{digest, spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
-pub const NQN: &str = "nqn.2026-06.io.ioutgt:test";
+pub const NQN: &str = "nqn.2026-06.io.iotgt:test";
 pub const HOSTNQN: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-444444444444";
 
 pub struct Client {
@@ -310,7 +310,7 @@ impl Client {
 
     /// Property Set CC and return the (unshifted) status code.
     pub fn set_property_cc(&mut self, value: u32, cid: u16) -> u16 {
-        use ioutgt_nvme::fabrics::{PropertyCommand, fctype as fct, prop};
+        use iotgt_nvme::fabrics::{PropertyCommand, fctype as fct, prop};
         let mut cmd: PropertyCommand = FromZeros::new_zeroed();
         cmd.opcode = spec::admin_opcode::FABRICS;
         cmd.fctype = fct::PROPERTY_SET;
@@ -429,7 +429,7 @@ impl Client {
     /// Enable the controller (Property Set CC.EN, as the host driver
     /// does before any admin command).
     pub fn enable_controller(&mut self, cid: u16) {
-        use ioutgt_nvme::fabrics::{PropertyCommand, cc, prop};
+        use iotgt_nvme::fabrics::{PropertyCommand, cc, prop};
         let mut cmd: PropertyCommand = FromZeros::new_zeroed();
         cmd.opcode = spec::admin_opcode::FABRICS;
         cmd.fctype = fctype::PROPERTY_SET;

@@ -1,8 +1,8 @@
 //! PDU codec round-trips, fragmentation torture, and digest vectors.
 
-use ioutgt_nvme::digest;
-use ioutgt_nvme::pdu::{self, PduDecoder, PduKind};
-use ioutgt_nvme::spec::{Cqe, Sqe};
+use iotgt_nvme::digest;
+use iotgt_nvme::pdu::{self, PduDecoder, PduKind};
+use iotgt_nvme::spec::{Cqe, Sqe};
 
 /// Drive a decoder over `wire` in fragments of `chunk` bytes; collect all
 /// decoded PDUs, skipping payload bytes the way a transport would.
@@ -251,7 +251,7 @@ fn term_pdu_roundtrip() {
 
 #[test]
 fn connect_capsule_layout_matches_spec_offsets() {
-    use ioutgt_nvme::fabrics::{ConnectCommand, ConnectData};
+    use iotgt_nvme::fabrics::{ConnectCommand, ConnectData};
     use zerocopy::IntoBytes;
 
     let mut cmd: ConnectCommand = zerocopy::FromZeros::new_zeroed();

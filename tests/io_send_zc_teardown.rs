@@ -21,14 +21,14 @@ use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::spec;
+use iotgt_nvme::spec;
 
 const BLOCK: u64 = 512;
 /// 128 KiB: a full-size payload riding the ZC path.
 const BIG: u32 = 131_072;
 const DEPTH: u16 = 32;
 
-/// Number of queue-thread pool threads (`ioutgt-admin`, `ioutgt-io<N>`)
+/// Number of queue-thread pool threads (`iotgt-admin`, `iotgt-io<N>`)
 /// in this process.
 fn pool_threads() -> usize {
     let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
@@ -39,7 +39,7 @@ fn pool_threads() -> usize {
         .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
         .filter(|comm| {
             let name = comm.trim();
-            name == "ioutgt-admin" || name.starts_with("ioutgt-io")
+            name == "iotgt-admin" || name.starts_with("iotgt-io")
         })
         .count()
 }
@@ -61,7 +61,7 @@ fn wait_pool_gone(timeout: Duration) -> usize {
 /// with 128 KiB reads the host never reads back, then end the connection
 /// and require every permit back well inside the 10 s teardown budget.
 fn unacked_zc_teardown(queue_buf_bytes: usize) {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.send_zc = true;
@@ -69,7 +69,7 @@ fn unacked_zc_teardown(queue_buf_bytes: usize) {
     // The pool is reclaimed once no connection holds a permit for this
     // long: the observable for "every permit came back".
     config.idle_teardown = Some(Duration::from_millis(300));
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);
@@ -119,6 +119,6 @@ fn unacked_zc_teardown(queue_buf_bytes: usize) {
 /// at teardown are `io_pool_wait_teardown.rs`'s case.
 #[test]
 fn zc_teardown_with_unacked_sends_returns_permit() {
-    unacked_zc_teardown(ioutgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024);
+    unacked_zc_teardown(iotgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024);
     unacked_zc_teardown(6 * 1024 * 1024);
 }

@@ -1,21 +1,21 @@
 #!/bin/bash
 # Guest-side M4 interop test: nvme discover/connect/identify/disconnect
-# against an ioutgt target running on the host (slirp: 10.0.2.2).
+# against an iotgt target running on the host (slirp: 10.0.2.2).
 #
 # A sourced library, not a runnable test: expects lib/common.sh helpers
-# and config already loaded. Entry points live in ioutgt-nvme/testing/vmtest/
-# (ioutgt_nvme_tcp.sh, ioutgt_fio.sh).
+# and config already loaded. Entry points live in iotgt-nvme/testing/vmtest/
+# (iotgt_nvme_tcp.sh, iotgt_fio.sh).
 set -eu
 
-ADDR="${IOUTGT_ADDR:-10.0.2.2}"
+ADDR="${IOTGT_ADDR:-10.0.2.2}"
 # The host runner publishes its port through the 9p-shared marker.
-PORT="${IOUTGT_PORT:-$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/ioutgt_port" 2>/dev/null || echo 4420)}"
-NQN="${IOUTGT_NQN:-nqn.2026-06.io.ioutgt:test}"
+PORT="${IOTGT_PORT:-$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/iotgt_port" 2>/dev/null || echo 4420)}"
+NQN="${IOTGT_NQN:-nqn.2026-06.io.iotgt:test}"
 
 vt_require_module nvme_tcp
 vt_require_cmd nvme
 
-ioutgt_discover() {
+iotgt_discover() {
     vt_log "nvme discover $*"
     local out
     out=$(nvme discover -t tcp -a "$ADDR" -s "$PORT" "$@") ||
@@ -27,8 +27,8 @@ ioutgt_discover() {
     vt_log "discovery reports $NQN"
 }
 
-# ioutgt_connect_cycle [extra nvme connect flags...]
-ioutgt_connect_cycle() {
+# iotgt_connect_cycle [extra nvme connect flags...]
+iotgt_connect_cycle() {
     vt_log "nvme connect $*"
     nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" "$@" ||
         vt_die "nvme connect failed ($*)"
@@ -62,7 +62,7 @@ ioutgt_connect_cycle() {
 
 # Connect, run fio --verify on the namespace, disconnect.
 # Args: extra nvme connect flags.
-ioutgt_fio_verify() {
+iotgt_fio_verify() {
     vt_log "fio verify cycle (connect flags: $*)"
     nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" --nr-io-queues=2 "$@" ||
         vt_die "nvme connect for fio failed"
@@ -157,7 +157,7 @@ ioutgt_fio_verify() {
     nvme disconnect -n "$NQN" >/dev/null || vt_die "disconnect after fio failed"
 }
 
-ioutgt_reconnect_soak() {
+iotgt_reconnect_soak() {
     local n="${1:-100}" i
     vt_log "reconnect soak: $n cycles"
     for i in $(seq "$n"); do
@@ -168,28 +168,28 @@ ioutgt_reconnect_soak() {
     vt_log "reconnect soak done"
 }
 
-ioutgt_run_m4() {
-    ioutgt_discover
-    ioutgt_connect_cycle --nr-io-queues=1
-    ioutgt_connect_cycle --nr-io-queues=2
-    ioutgt_connect_cycle --nr-io-queues=2 --hdr-digest
-    ioutgt_connect_cycle --nr-io-queues=2 --hdr-digest --data-digest
-    ioutgt_reconnect_soak "${IOUTGT_SOAK_CYCLES:-100}"
-    vt_pass "ioutgt M4 discover/connect matrix"
+iotgt_run_m4() {
+    iotgt_discover
+    iotgt_connect_cycle --nr-io-queues=1
+    iotgt_connect_cycle --nr-io-queues=2
+    iotgt_connect_cycle --nr-io-queues=2 --hdr-digest
+    iotgt_connect_cycle --nr-io-queues=2 --hdr-digest --data-digest
+    iotgt_reconnect_soak "${IOTGT_SOAK_CYCLES:-100}"
+    vt_pass "iotgt M4 discover/connect matrix"
 }
 
-ioutgt_run_m5() {
+iotgt_run_m5() {
     vt_require_cmd fio
-    ioutgt_discover
-    ioutgt_fio_verify
-    ioutgt_fio_verify --hdr-digest --data-digest
-    vt_pass "ioutgt M5 fio data-integrity matrix"
+    iotgt_discover
+    iotgt_fio_verify
+    iotgt_fio_verify --hdr-digest --data-digest
+    vt_pass "iotgt M5 fio data-integrity matrix"
 }
 
 # M7: while connected, ask the host side (via 9p marker) to hot-add
 # nsid 2; the AEN must make this kernel create the namespace device
 # without any reconnect.
-ioutgt_run_m7() {
+iotgt_run_m7() {
     vt_log "runtime namespace add (AEN) test"
     nvme connect -t tcp -a "$ADDR" -s "$PORT" -n "$NQN" --nr-io-queues=2 ||
         vt_die "connect for m7 failed"
@@ -208,7 +208,7 @@ ioutgt_run_m7() {
     [ -n "$ctrl" ] || vt_die "controller for $NQN not found"
     vt_log "controller $ctrl; requesting hot-add from host side"
 
-    : > "${VMTEST_DATA_DIR:?}/tmp/ioutgt_want_ns2"
+    : > "${VMTEST_DATA_DIR:?}/tmp/iotgt_want_ns2"
 
     # Wait for nsid 2 to materialize, and resolve the block device
     # userspace uses for it. Under native multipath the per-controller
@@ -241,14 +241,14 @@ ioutgt_run_m7() {
         vt_die "read from hot-added namespace failed"
 
     nvme disconnect -n "$NQN" >/dev/null || vt_die "m7 disconnect failed"
-    vt_pass "ioutgt M7 runtime namespace add via AEN"
+    vt_pass "iotgt M7 runtime namespace add via AEN"
 }
 
 # M8: kill -9 the target mid-IO (host side restarts it). The kernel
 # host freezes the queues, reconnects (~10s), and replays — fio must
 # complete with zero errors despite the target dying underneath it.
-ioutgt_run_m8() {
-    [ -f "${VMTEST_DATA_DIR:?}/tmp/ioutgt_kill_enabled" ] || {
+iotgt_run_m8() {
+    [ -f "${VMTEST_DATA_DIR:?}/tmp/iotgt_kill_enabled" ] || {
         vt_log "m8 kill test disabled (host did not opt in); skipping"
         return 0
     }
@@ -285,7 +285,7 @@ ioutgt_run_m8() {
     local fio_pid=$!
     sleep 3
     vt_log "requesting target kill"
-    : > "$VMTEST_DATA_DIR/tmp/ioutgt_want_kill"
+    : > "$VMTEST_DATA_DIR/tmp/iotgt_want_kill"
     wait "$fio_pid" || true # errors during the outage are expected/tolerated
 
     # The controller must reconnect (the host logs it).
@@ -312,14 +312,14 @@ ioutgt_run_m8() {
     cmp "$tmp" "$tmp.back" || vt_die "data mismatch after recovery"
     rm -f "$tmp" "$tmp.back"
     nvme disconnect -n "$NQN" >/dev/null || vt_die "m8 disconnect failed"
-    vt_pass "ioutgt M8 target-kill recovery"
+    vt_pass "iotgt M8 target-kill recovery"
 }
 
 # Filesystem end-to-end: mkfs.ext4 + mount + checksummed file IO +
 # fstrim (exercises DSM discard) + fsck. This drives flush ordering,
 # sub-block RMW patterns, page-cache writeback, and discard through a
 # real filesystem rather than raw block IO.
-ioutgt_run_fs() {
+iotgt_run_fs() {
     vt_require_cmd mkfs.ext4
     vt_require_cmd fsck.ext4
     vt_log "filesystem test: mkfs/mount/verify/fstrim/fsck"
@@ -369,38 +369,38 @@ ioutgt_run_fs() {
     fsck.ext4 -f -n "$dev" >/dev/null || vt_die "fsck found errors after fstrim"
     rmdir "$mnt"
     nvme disconnect -n "$NQN" >/dev/null || vt_die "fs test disconnect failed"
-    vt_pass "ioutgt filesystem mkfs/mount/verify/fstrim/fsck"
+    vt_pass "iotgt filesystem mkfs/mount/verify/fstrim/fsck"
 }
 
 # Guest console output can be lossy under load; persist the verdict
 # through the 9p-shared data dir so the host can assert on it.
-ioutgt_mark() {
+iotgt_mark() {
     [ -n "${VMTEST_DATA_DIR:-}" ] && mkdir -p "$VMTEST_DATA_DIR/tmp" &&
-        echo "$*" >> "$VMTEST_DATA_DIR/tmp/ioutgt_result" || true
+        echo "$*" >> "$VMTEST_DATA_DIR/tmp/iotgt_result" || true
 }
 
-ioutgt_run_all() {
-    : > "${VMTEST_DATA_DIR:-/tmp}/tmp/ioutgt_result" 2>/dev/null || true
+iotgt_run_all() {
+    : > "${VMTEST_DATA_DIR:-/tmp}/tmp/iotgt_result" 2>/dev/null || true
     # Soak-only mode: the host wrote the cycle count into the marker;
     # do nothing but discover + reconnect cycles (no IO), so the host
     # can assert a flat RSS afterwards.
-    if [ -f "${VMTEST_DATA_DIR:-/tmp}/tmp/ioutgt_soak_only" ]; then
+    if [ -f "${VMTEST_DATA_DIR:-/tmp}/tmp/iotgt_soak_only" ]; then
         local cycles
-        cycles=$(cat "${VMTEST_DATA_DIR}/tmp/ioutgt_soak_only")
-        ioutgt_discover
-        ioutgt_reconnect_soak "${cycles:-1000}"
-        ioutgt_mark "PASS soak"
+        cycles=$(cat "${VMTEST_DATA_DIR}/tmp/iotgt_soak_only")
+        iotgt_discover
+        iotgt_reconnect_soak "${cycles:-1000}"
+        iotgt_mark "PASS soak"
         return 0
     fi
-    ioutgt_run_m4
-    ioutgt_mark "PASS m4"
-    ioutgt_run_m5
-    ioutgt_mark "PASS m5"
-    ioutgt_run_m7
-    ioutgt_mark "PASS m7"
-    ioutgt_run_fs
-    ioutgt_mark "PASS fs"
-    ioutgt_run_m8
-    [ -f "${VMTEST_DATA_DIR:?}/tmp/ioutgt_kill_enabled" ] && ioutgt_mark "PASS m8"
+    iotgt_run_m4
+    iotgt_mark "PASS m4"
+    iotgt_run_m5
+    iotgt_mark "PASS m5"
+    iotgt_run_m7
+    iotgt_mark "PASS m7"
+    iotgt_run_fs
+    iotgt_mark "PASS fs"
+    iotgt_run_m8
+    [ -f "${VMTEST_DATA_DIR:?}/tmp/iotgt_kill_enabled" ] && iotgt_mark "PASS m8"
     true
 }

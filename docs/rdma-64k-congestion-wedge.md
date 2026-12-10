@@ -1,14 +1,14 @@
 # The "RDMA 64k congestion wedge": postmortem
 
 Status: **resolved** 2026-07-01 (`50420f6`). Rig:
-`ioutgt-nvme/testing/two_nic/realwire_rdma.sh` on the mlx5 dev box. The old
+`iotgt-nvme/testing/two_nic/realwire_rdma.sh` on the mlx5 dev box. The old
 congestion-theory writeup is in git history (`f433dc3`).
 
 ## 1. Symptom
 
 A controller wedged ~45–90 s after `connect`. Keep-alive (admin queue)
 died first, then host IO timed out. Reconnects failed with `-104` /
-`ADDR_ERROR`. It seemed to hit only 64k fio phases, and ioutgt and
+`ADDR_ERROR`. It seemed to hit only 64k fio phases, and iotgt and
 nvmet together. Weeks went into RoCE congestion theories.
 
 ## 2. Root cause: the host's network management
@@ -51,12 +51,12 @@ It was not congestion, flow control, or a target bug.
 
 - On the box: `/etc/NetworkManager/conf.d/99-rdma-test-unmanaged.conf`
   with `[keyfile] unmanaged-devices=interface-name:<NIC_T>;interface-name:<NIC_I>`.
-- `realwire_rdma_up` (`ioutgt-nvme/testing/common/rdma_wire.sh`) also runs
+- `realwire_rdma_up` (`iotgt-nvme/testing/common/rdma_wire.sh`) also runs
   `nmcli device set <NIC> managed no` and
   `ip rule add to <IP_T>/<PREFIX> lookup main pref 5000`. `down`
   removes the rule.
 
-**ioutgt bugs found on the way** (`ioutgt-nvme::rdma`, all landed):
+**iotgt bugs found on the way** (`iotgt-nvme::rdma`, all landed):
 
 | Bug | Fix | Commit |
 |---|---|---|
@@ -73,7 +73,7 @@ background: [`rdma-flow-control-nvmet-vs-spdk.md`](rdma-flow-control-nvmet-vs-sp
 
 - Idle connect: keep-alives healthy past 3 min.
 - `fio_perf`, both targets, {4k, 64k} × {randread, randwrite}, qd 128:
-  all 8 phases complete. ioutgt ≈ 157K / 167K IOPS at 4k, 6.3 GiB/s 64k
+  all 8 phases complete. iotgt ≈ 157K / 167K IOPS at 4k, 6.3 GiB/s 64k
   randread. nvmet ≈ 156K / 171K, 7.0 / 5.8 GiB/s. This proves the wedge
   is gone; it is not a tuned perf A/B.
 
@@ -101,7 +101,7 @@ A/B is fine for target work; it says nothing about the wire.
 4. **Firmware state survives reboots.** A fresh boot is not a clean
    fabric config.
 5. **The A/B method worked.** The real target bugs were found because
-   the nvmet-vs-ioutgt A/B isolated target behavior.
+   the nvmet-vs-iotgt A/B isolated target behavior.
 
 ## Appendix: box state
 

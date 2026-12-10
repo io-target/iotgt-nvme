@@ -19,8 +19,8 @@ mod common;
 use std::time::Duration;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 const BLOCK: u64 = 512;
 const BIG: u32 = 131_072;
@@ -40,11 +40,11 @@ fn cap_memlock() {
 
 #[test]
 fn zc_mixed_batch_real_and_fallback_notifs() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.send_zc = true;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // The queue-thread pool (and its io_uring rings) spawns lazily on the
     // first connection, so open both queues first to force the rings into

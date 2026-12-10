@@ -14,7 +14,7 @@
 //! and capsule buffer.
 //!
 //! A poisoned queue (a refused slot transition, see
-//! [`ioutgt::engine::slotq::Violation`]) is final: every method then refuses
+//! [`iotgt::engine::slotq::Violation`]) is final: every method then refuses
 //! with [`FlowError::Poisoned`] and makes no further slot transition, so the
 //! shell's current CQ batch stops at the next event.
 
@@ -28,8 +28,8 @@ use crate::dispatch::Outcome;
 use crate::spec::{Cqe, Sqe};
 use crate::sqhd::SqHead;
 use crate::status;
-use ioutgt::engine::queue::QueueCore;
-use ioutgt::engine::slotq::{SendList, Violation};
+use iotgt::engine::queue::QueueCore;
+use iotgt::engine::slotq::{SendList, Violation};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::rdma::sgl::{
@@ -647,8 +647,8 @@ mod tests {
 
     use crate::MDTS_BYTES;
     use crate::spec::io_opcode;
-    use ioutgt::engine::pool::PAGE;
-    use ioutgt::engine::slotq::SlotState;
+    use iotgt::engine::pool::PAGE;
+    use iotgt::engine::slotq::SlotState;
 
     use super::*;
 
@@ -811,7 +811,7 @@ mod tests {
         (reposts.collect(), reads.collect())
     }
 
-    /// Run `tag`'s slot task up to its response, as `ioutgt::queue` does:
+    /// Run `tag`'s slot task up to its response, as `iotgt::queue` does:
     /// take the command (Ready → Executing) and step to Responding.
     fn execute(flow: &CommandFlow, tag: u16) -> Sqe {
         let mut fut = std::pin::pin!(flow.core.await_command(tag));

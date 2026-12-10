@@ -5,16 +5,16 @@
 mod common;
 
 use common::{Client, NQN};
-use ioutgt_nvme::identify::IdentifyController;
-use ioutgt_nvme::spec;
+use iotgt_nvme::identify::IdentifyController;
+use iotgt_nvme::spec;
 use zerocopy::FromBytes;
 
 fn start_target(io_queue_size: u16) -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.io_queue_size = io_queue_size;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// MAXCMD must equal the configured io_queue_size — distinct from the

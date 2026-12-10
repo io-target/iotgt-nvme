@@ -9,9 +9,9 @@ use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::identify::{IdentifyController, ctratt};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::identify::{IdentifyController, ctratt};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 use zerocopy::FromBytes;
 
 /// Short enough to make the test quick, long enough to survive a loaded
@@ -21,10 +21,10 @@ const KATO_MS: u32 = 1_000;
 
 /// A target with one 16 MiB memory namespace.
 fn start_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// Admin queue with a short KATO, controller enabled.

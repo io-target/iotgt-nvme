@@ -40,7 +40,7 @@ nvmet_setup() {
         echo $NR_QUEUES > \$sub/attr_qid_max
         mkdir -p \$sub/namespaces/1
         echo -n $backend > \$sub/namespaces/1/device_path
-        # Force O_DIRECT on a file backend (parity with ioutgt's default); must
+        # Force O_DIRECT on a file backend (parity with iotgt's default); must
         # precede enable. Ignored for a block device.
         echo 0 > \$sub/namespaces/1/buffered_io 2>/dev/null || true
         echo 1 > \$sub/namespaces/1/enable

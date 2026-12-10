@@ -6,16 +6,16 @@
 mod common;
 
 use common::{HOSTNQN, NQN, connect_status};
-use ioutgt_nvme::status;
+use iotgt_nvme::status;
 
 /// A single-subsystem target with the given host-ACL settings.
 fn start_target(allow_any_host: bool, allowed_hosts: Vec<String>) -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 8);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 8);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.subsystems[0].allow_any_host = allow_any_host;
     config.proto.subsystems[0].allowed_hosts = allowed_hosts;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 #[test]

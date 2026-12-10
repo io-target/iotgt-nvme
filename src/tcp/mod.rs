@@ -6,17 +6,17 @@
 //!   sockets — ICReq/ICResp digest negotiation plus reading the first
 //!   (Connect) capsule, whose `qid` decides which queue thread receives
 //!   the connection.
-//! - [`connection`]: runs on a queue thread over `ioutgt::uring` — the
+//! - [`connection`]: runs on a queue thread over `iotgt::uring` — the
 //!   per-connection recv state machine (PDU → payload → DDGST), the
 //!   slot-task pipeline, and the ordered send path.
 //!
-//! All parsing is the sans-io codec in `ioutgt-nvme`; the transport only
+//! All parsing is the sans-io codec in `iotgt-nvme`; the transport only
 //! moves bytes.
 //!
 //! [`transport::TcpTransport`] plugs those halves into the harness
-//! [`Transport`](ioutgt::harness::Transport) seam, and [`spawn_target`]
-//! starts a full target on the shared [`ioutgt::harness`] queue-thread
-//! pool. The `ioutgt-nvme` binary (`src/main.rs`) selects this transport with
+//! [`Transport`](iotgt::harness::Transport) seam, and [`spawn_target`]
+//! starts a full target on the shared [`iotgt::harness`] queue-thread
+//! pool. The `iotgt-nvme` binary (`src/main.rs`) selects this transport with
 //! `--transport tcp`; [`spawn_target`] is also usable from integration tests to
 //! start a target in-process on an ephemeral port. The sibling `rdma` module
 //! has the same shape for the RDMA transport.
@@ -45,14 +45,14 @@ pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {
     if config.proto.send_zc {
         // Opt-in experiment: refuse to start rather than silently
         // fall back to the copying path.
-        let features = ioutgt::uring::probe()?;
+        let features = iotgt::uring::probe()?;
         if !features.sendmsg_zc {
             return Err(io::Error::other(
                 "--send-zc requested but the kernel lacks IORING_OP_SENDMSG_ZC (need >= 6.1)",
             ));
         }
     }
-    ioutgt::harness::spawn::<TcpTransport>(config)
+    iotgt::harness::spawn::<TcpTransport>(config)
 }
 
 /// Hard ceiling (entries) on a connecting queue's depth. IO queues
@@ -61,7 +61,7 @@ pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {
 /// guard so it is never rejected when `io_queue_size` is set small.
 pub(in crate::tcp) fn sqsize_cap(qid: u16, io_queue_size: u16) -> u16 {
     if qid == 0 {
-        ioutgt::engine::MAX_QUEUE_ENTRIES
+        iotgt::engine::MAX_QUEUE_ENTRIES
     } else {
         io_queue_size
     }
@@ -83,7 +83,7 @@ mod tests {
         // …while the admin queue keeps the hard CAP.MQES guard, so it is
         // never rejected even when io_queue_size is set below the admin
         // depth (NVME_AQ_DEPTH = 32).
-        assert_eq!(sqsize_cap(0, 8), ioutgt::engine::MAX_QUEUE_ENTRIES);
-        assert_eq!(sqsize_cap(0, 256), ioutgt::engine::MAX_QUEUE_ENTRIES);
+        assert_eq!(sqsize_cap(0, 8), iotgt::engine::MAX_QUEUE_ENTRIES);
+        assert_eq!(sqsize_cap(0, 256), iotgt::engine::MAX_QUEUE_ENTRIES);
     }
 }

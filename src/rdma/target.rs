@@ -11,7 +11,7 @@
 //! staging for verbs.
 //!
 //! The queue's lifetime (pool arena install, one task per command slot,
-//! drain-or-leak teardown) is `ioutgt::queue`'s; this module adds the verbs
+//! drain-or-leak teardown) is `iotgt::queue`'s; this module adds the verbs
 //! resources ([`RdmaQueue`]) and the reap loop that owns them. The
 //! per-command decisions (capsule intake, parking, response planning, tag
 //! release) are the verbs-free `CommandFlow`'s (`flow.rs`); the reap loop
@@ -21,7 +21,7 @@
 //! pool); the harness routes connections to queue threads by the `Route`
 //! the transport derives from the qid ([`crate::rdma::transport`],
 //! [`crate::target::route_of`]). Completions are reaped reactor-driven via
-//! [`ioutgt::rdma::cq`].
+//! [`iotgt::rdma::cq`].
 
 use std::cell::RefCell;
 use std::io;
@@ -35,15 +35,15 @@ use crate::registry::Registry;
 use crate::spec::Sqe;
 use crate::sqhd::SqHead;
 use crate::subsystem::PortConfig;
-use ioutgt::backend::AnyBackend;
-use ioutgt::engine::permit::ConnPermit;
-use ioutgt::engine::pool::MAX_SEGS;
-use ioutgt::engine::queue::QueueCore;
-use ioutgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
-use ioutgt::rdma::cm::Identifier;
-use ioutgt::rdma::oerr;
-use ioutgt::rdma::stats::RdmaWrStats;
-use ioutgt::rdma::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
+use iotgt::backend::AnyBackend;
+use iotgt::engine::permit::ConnPermit;
+use iotgt::engine::pool::MAX_SEGS;
+use iotgt::engine::queue::QueueCore;
+use iotgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use iotgt::rdma::cm::Identifier;
+use iotgt::rdma::oerr;
+use iotgt::rdma::stats::RdmaWrStats;
+use iotgt::rdma::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
 use sideway::ibverbs::completion::{
@@ -160,7 +160,7 @@ impl Drop for Verbs {
         // comp-channel event is acked. A completion arriving after the last
         // `cq::wait` re-arm leaves an unacked event; consume it here so the CQ
         // destroy cannot hang this (single) reactor thread.
-        let _ = ioutgt::rdma::cq::drain_events(&self.channel, &self.cq);
+        let _ = iotgt::rdma::cq::drain_events(&self.channel, &self.cq);
     }
 }
 
@@ -587,7 +587,7 @@ impl RdmaQueue {
         // One Connect per queue, so this one-time buffer is fine.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(8);
         loop {
-            ioutgt::rdma::cq::wait(&self.verbs.channel, &self.verbs.cq).await?;
+            iotgt::rdma::cq::wait(&self.verbs.channel, &self.verbs.cq).await?;
             self.drain_into(&mut comps);
             for &(id, status) in &comps {
                 if status != WorkCompletionStatus::Success as u32 {
@@ -800,7 +800,7 @@ impl RdmaQueue {
         for idx in 0..u32::from(self.core.sqsize) {
             self.verbs.post_recv(idx, &self.wr)?;
         }
-        ioutgt::rdma::cq::arm(&self.verbs.cq)
+        iotgt::rdma::cq::arm(&self.verbs.cq)
     }
 
     /// Reactor park-probe: drain this queue's CQ at the reactor's sleep
@@ -825,7 +825,7 @@ impl RdmaQueue {
                 as Box<dyn Fn() -> bool>
         });
         let probe_core = Rc::clone(&self.core);
-        ioutgt::uring::add_park_probe(
+        iotgt::uring::add_park_probe(
             Box::new(move || {
                 let mut staged = shared.staged.borrow_mut();
                 let drain = |staged: &mut Vec<(u64, u32)>| {
@@ -854,7 +854,7 @@ impl RdmaQueue {
                     // Nothing pending: arm so a completion during the coming
                     // sleep raises an event for the multishot poll, then
                     // re-check the race window.
-                    if ioutgt::rdma::cq::arm(&cq).is_err() {
+                    if iotgt::rdma::cq::arm(&cq).is_err() {
                         return true; // never sleep on a broken CQ
                     }
                     drain(&mut staged);
@@ -887,13 +887,13 @@ impl RdmaQueue {
         &mut self,
         ctx: &Rc<ConnCtx<AnyBackend>>,
         comps: &mut Vec<(u64, u32)>,
-        mut backstop: std::pin::Pin<&mut ioutgt::uring::ops::Sleep>,
+        mut backstop: std::pin::Pin<&mut iotgt::uring::ops::Sleep>,
     ) -> io::Result<bool> {
-        ioutgt::rdma::cq::arm(&self.verbs.cq)?;
+        iotgt::rdma::cq::arm(&self.verbs.cq)?;
         let stop = self.process_cqes(comps)?;
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
-        backstop.set(ioutgt::uring::ops::sleep(BACKSTOP)?);
+        backstop.set(iotgt::uring::ops::sleep(BACKSTOP)?);
         // Piggyback the controller-liveness tick on the backstop cadence (see
         // [`Self::liveness`]); skip it on a peer-gone poll.
         if stop {
@@ -926,9 +926,9 @@ impl RdmaQueue {
         // Persistent multishot poll on the comp-channel fd: one SQE, a CQE per
         // readiness edge (IORING_POLL_ADD_MULTI). Registered once, so the reap arm
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
-        let mut comp_poll = ioutgt::uring::ops::poll_add_multi(
+        let mut comp_poll = iotgt::uring::ops::poll_add_multi(
             std::os::fd::AsRawFd::as_raw_fd(&self.verbs.channel),
-            ioutgt::rdma::cq::pollin(),
+            iotgt::rdma::cq::pollin(),
         )?;
         // Persistent backstop timer. A completion whose comp-channel notification
         // was lost (userspace ibverbs has no IB_CQ_REPORT_MISSED_EVENTS) sits in
@@ -937,7 +937,7 @@ impl RdmaQueue {
         // it fires, so a busy select! cannot starve it — the previous per-iteration
         // `sleep` rebuilt its timer op every wake and never survived to elapse
         // under load, which is exactly how a stranded completion wedged the queue.
-        let mut backstop = std::pin::pin!(ioutgt::uring::ops::sleep(BACKSTOP)?);
+        let mut backstop = std::pin::pin!(iotgt::uring::ops::sleep(BACKSTOP)?);
         // The probe polls the CQ from the reactor; the guard removes it when
         // this function returns or its future is dropped, before the caller can
         // tear down anything it touches.
@@ -955,7 +955,7 @@ impl RdmaQueue {
                     // CQ exactly when the thread goes to sleep, so an event
                     // (and its read(2)) happens at most once per idle
                     // transition instead of once per completion batch.
-                    Some(Ok(revents)) => match ioutgt::rdma::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
+                    Some(Ok(revents)) => match iotgt::rdma::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
                         Err(e) => Err(e),
                         Ok(()) => self.process_cqes(&mut comps),
                     },
@@ -1043,14 +1043,14 @@ struct ParkProbe(u64);
 
 impl Drop for ParkProbe {
     fn drop(&mut self) {
-        ioutgt::uring::remove_park_probe(self.0);
+        iotgt::uring::remove_park_probe(self.0);
     }
 }
 
 /// Build the per-connection RDMA resources on the cm_id's *own* device context
 /// (the QP must live on the exact `ibv_context` the connection landed on): a
 /// non-blocking completion channel + a CQ bound to it (so completions are reaped
-/// reactor-driven, [`ioutgt::rdma::cq`]), a fresh PD, and an RC QP sized for `sqsize`
+/// reactor-driven, [`iotgt::rdma::cq`]), a fresh PD, and an RC QP sized for `sqsize`
 /// in-flight commands (one RECV + up to a WRITE and a SEND each).
 #[allow(clippy::type_complexity)]
 fn build_conn_resources(
@@ -1138,7 +1138,7 @@ pub(in crate::rdma) fn clamp_sqsize(qid: u16, hsqsize: u16, io_queue_size: u16) 
 /// with a pool of `pool_bytes`. The SQ bound follows the pool grain count
 /// (see [`build_conn_resources`]); the CQ covers SQ + RQ plus slack.
 pub(in crate::rdma) fn wr_budget(sqsize: u16, pool_bytes: usize) -> (u32, u32) {
-    let pool_grains = u32::try_from(pool_bytes / ioutgt::engine::pool::PAGE).unwrap_or(u32::MAX);
+    let pool_grains = u32::try_from(pool_bytes / iotgt::engine::pool::PAGE).unwrap_or(u32::MAX);
     let sq_wrs = (2 * pool_grains.max(1))
         .saturating_add(u32::from(sqsize) + 16)
         .clamp(u32::from(sqsize) * 2 + 8, 16384);
@@ -1466,7 +1466,7 @@ async fn close_queue<R>(
 /// halted too.
 ///
 /// Every leak of the resources is counted once, when this guard drops
-/// ([`ioutgt::engine::permit::leaked_connections`]): still held, or handed
+/// ([`iotgt::engine::permit::leaked_connections`]): still held, or handed
 /// over to a `shutdown` that did not report [`Teardown::Clean`] (it
 /// returned `Leaked`, or its future was dropped).
 ///
@@ -1515,7 +1515,7 @@ impl Drop for ConnResources {
             }
             // `Queue::shutdown` forgot them: it returned `Leaked`, or its
             // future was dropped before it finished.
-            None if !self.freed => ioutgt::engine::permit::record_leaked_connection(),
+            None if !self.freed => iotgt::engine::permit::record_leaked_connection(),
             None => {}
         }
     }
@@ -1532,10 +1532,10 @@ mod tests {
     };
     use crate::spec::{Cqe, admin_opcode};
     use crate::subsystem::TransportType;
-    use ioutgt::engine::slotq::{SlotState, Violation};
-    use ioutgt::rdma::cm::{CmChannel, EventType};
-    use ioutgt::rdma::listener::RdmaListener;
-    use ioutgt::uring::{QueueRuntime, RingConfig};
+    use iotgt::engine::slotq::{SlotState, Violation};
+    use iotgt::rdma::cm::{CmChannel, EventType};
+    use iotgt::rdma::listener::RdmaListener;
+    use iotgt::uring::{QueueRuntime, RingConfig};
     use zerocopy::FromZeros;
 
     use super::*;
@@ -1683,7 +1683,7 @@ mod tests {
             trtype: TransportType::Rdma,
             max_qid: 1,
             io_queue_size: 4,
-            queue_buf_bytes: 16 * ioutgt::engine::pool::PAGE,
+            queue_buf_bytes: 16 * iotgt::engine::pool::PAGE,
             recv_buf_bytes: 0,
             poll: false,
             subsystems: BTreeMap::new(),
@@ -1715,7 +1715,7 @@ mod tests {
                 return v;
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            ioutgt::uring::ops::sleep(Duration::from_millis(1))
+            iotgt::uring::ops::sleep(Duration::from_millis(1))
                 .expect("sleep op")
                 .await
                 .expect("sleep");
@@ -1847,7 +1847,7 @@ mod tests {
                 start_queue(&mut q, &ctx);
                 if drain_waits {
                     q.spawn_sender(async {
-                        ioutgt::uring::ops::sleep(Duration::from_millis(20))
+                        iotgt::uring::ops::sleep(Duration::from_millis(20))
                             .expect("sleep op")
                             .await
                             .expect("sleep");
@@ -1924,7 +1924,7 @@ mod tests {
                 if tries > 20 {
                     return Err(e);
                 }
-                ioutgt::uring::ops::sleep(Duration::from_millis(250))?.await?;
+                iotgt::uring::ops::sleep(Duration::from_millis(250))?.await?;
             }
             let mut built: Option<(Arc<ProtectionDomain>, GenericCompletionQueue, _)> = None;
             loop {
@@ -2051,7 +2051,7 @@ mod tests {
                     }
                     return Ok(());
                 }
-                ioutgt::uring::ops::sleep(Duration::from_millis(1))?.await?;
+                iotgt::uring::ops::sleep(Duration::from_millis(1))?.await?;
             }
             Err(io::Error::other(format!("wr {wr_id} never completed")))
         }
@@ -2074,16 +2074,16 @@ mod tests {
     /// enable, an AER that holds the queue's only tag, then two Keep Alives
     /// the host has no room for. The first parks for a tag; the second
     /// overflows the parking lot, a fatal error that ends the reap loop.
-    /// Skips without an RDMA device or `IOUTGT_RXE_IP` (the VM gate,
-    /// `ioutgt-nvme/testing/run_rdma_loopback.sh`, sets both).
+    /// Skips without an RDMA device or `IOTGT_RXE_IP` (the VM gate,
+    /// `iotgt-nvme/testing/run_rdma_loopback.sh`, sets both).
     #[test]
     fn rxe_admin_reap_error_after_connect_leaves_no_controller() -> io::Result<()> {
-        if ioutgt::rdma::verbs::rdma_devices().is_empty() {
+        if iotgt::rdma::verbs::rdma_devices().is_empty() {
             eprintln!("skip rxe_admin_reap_error: no RDMA device");
             return Ok(());
         }
-        let Ok(ip) = std::env::var("IOUTGT_RXE_IP") else {
-            eprintln!("skip rxe_admin_reap_error: IOUTGT_RXE_IP unset");
+        let Ok(ip) = std::env::var("IOTGT_RXE_IP") else {
+            eprintln!("skip rxe_admin_reap_error: IOTGT_RXE_IP unset");
             return Ok(());
         };
         let rt = QueueRuntime::new(RingConfig::default())?;
@@ -2151,7 +2151,7 @@ mod tests {
 
             let result = tokio::select! {
                 r = target => r.expect("target task")?,
-                _ = ioutgt::uring::ops::sleep(Duration::from_secs(20))? => {
+                _ = iotgt::uring::ops::sleep(Duration::from_secs(20))? => {
                     panic!("run_conn did not end after the overflow");
                 }
             };

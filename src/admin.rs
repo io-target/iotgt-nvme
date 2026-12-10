@@ -16,7 +16,7 @@ use zerocopy::IntoBytes;
 
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
 use crate::subsystem::TransportType;
-use ioutgt::engine::backend::{Backend, Topology};
+use iotgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
 /// `NVMET_KAS` = 10, i.e. 1 second.)
@@ -157,7 +157,7 @@ fn build_id_ctrl<B: Backend>(
     id.vid.set(0);
     id.ssvid.set(0);
     ascii_pad(&mut id.fr, "1.0");
-    ascii_pad(&mut id.mn, "ioutgt");
+    ascii_pad(&mut id.mn, "iotgt");
     match subsys.as_ref() {
         Some(s) => {
             ascii_pad(&mut id.sn, &s.serial);
@@ -165,7 +165,7 @@ fn build_id_ctrl<B: Backend>(
             nul_terminate(&mut id.subnqn, &s.nqn);
         }
         None => {
-            ascii_pad(&mut id.sn, "ioutgt-disc");
+            ascii_pad(&mut id.sn, "iotgt-disc");
             nul_terminate(&mut id.subnqn, fabrics::DISCOVERY_NQN);
         }
     }
@@ -296,7 +296,7 @@ fn build_id_ns<B: Backend>(backend: &B) -> Box<IdentifyNamespace> {
     id.nlbaf = 0;
     id.flbas = 0;
     // Shared namespace: it may be attached to multiple controllers at once
-    // (every ioutgt connection is its own controller serving this backend),
+    // (every iotgt connection is its own controller serving this backend),
     // so the host folds the paths into one multipath head.
     id.nmic = nmic::SHARED;
     id.dlfeat = 0x01; // deallocated blocks read zeroes
@@ -474,7 +474,7 @@ mod tests {
     use crate::registry::Registry;
     use crate::subsystem::TransportType;
     use crate::testutil::admin_ctx;
-    use ioutgt::engine::backend::Topology;
+    use iotgt::engine::backend::Topology;
 
     /// Every IO transport publishes its queues' traffic to the controller's
     /// liveness, so every NVM controller advertises TBKAS; a discovery

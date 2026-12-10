@@ -4,12 +4,12 @@
 //! That format serializes the nvmet configfs tree — top-level
 //! `hosts`/`ports`/`subsystems` arrays whose attribute groups (`attr`,
 //! `addr`, `device`, …) hold string-typed configfs attributes — so an
-//! existing `/etc/nvmet/config.json` drives ioutgt unchanged. The file
+//! existing `/etc/nvmet/config.json` drives iotgt unchanged. The file
 //! supplies only the target model (listen address, subsystems, host
 //! ACLs, namespaces); engine tuning stays with the CLI flags, the way
 //! configfs and module parameters split in the kernel.
 //!
-//! Attributes with no ioutgt counterpart (`param`, `ana_groups`,
+//! Attributes with no iotgt counterpart (`param`, `ana_groups`,
 //! `referrals`, PI/cntlid tuning, …) are accepted and ignored, like
 //! nvmetcli's own error-skipping restore.
 
@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use crate::subsystem::TransportType;
 use serde::Deserialize;
 
-use ioutgt::control::config::BackendConfig;
+use iotgt::control::config::BackendConfig;
 
 use crate::config::{NamespaceConfig, SubsystemConfig};
 
@@ -161,7 +161,7 @@ impl Subsystem {
             let Some(path) = ns.device.get("path") else {
                 return Err(format!("{}: nsid {}: no device path", self.nqn, ns.nsid));
             };
-            // nguid has no ioutgt counterpart and is not conflated.
+            // nguid has no iotgt counterpart and is not conflated.
             let uuid = match ns.device.get("uuid") {
                 Some(text) => Some(crate::subsystem::parse_uuid(text).ok_or_else(|| {
                     format!(
@@ -227,7 +227,7 @@ mod tests {
         {
           "addr": { "adrfam": "ipv4", "traddr": "10.0.0.7",
                     "treq": "not specified", "trsvcid": "4420", "trtype": "rdma" },
-          "portid": 2, "referrals": [], "subsystems": [ "nqn.2026-06.io.ioutgt:rd" ]
+          "portid": 2, "referrals": [], "subsystems": [ "nqn.2026-06.io.iotgt:rd" ]
         }
       ],
       "subsystems": [
@@ -239,7 +239,7 @@ mod tests {
                           "path": "/dev/nvme9n1" },
               "enable": 1, "nsid": 1 }
           ],
-          "nqn": "nqn.2026-06.io.ioutgt:rd"
+          "nqn": "nqn.2026-06.io.iotgt:rd"
         }
       ]
     }"#;
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(config.listen, "10.0.0.7:4420".parse().unwrap());
         assert_eq!(config.subsystems.len(), 1);
         let subsys = &config.subsystems[0];
-        assert_eq!(subsys.nqn, "nqn.2026-06.io.ioutgt:rd");
+        assert_eq!(subsys.nqn, "nqn.2026-06.io.iotgt:rd");
         assert!(subsys.allow_any_host);
         assert_eq!(subsys.namespaces.len(), 1);
         assert_eq!(subsys.namespaces[0].nsid, 1);

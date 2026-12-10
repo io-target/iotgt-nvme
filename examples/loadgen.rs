@@ -62,12 +62,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use ioutgt_nvme::fabrics::{ConnectCommand, ConnectData, fctype};
-use ioutgt_nvme::pdu::{self, PduDecoder, PduKind};
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::fabrics::{ConnectCommand, ConnectData, fctype};
+use iotgt_nvme::pdu::{self, PduDecoder, PduKind};
+use iotgt_nvme::{spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
-const NQN: &str = "nqn.2026-06.io.ioutgt:test";
+const NQN: &str = "nqn.2026-06.io.iotgt:test";
 const HOSTNQN: &str = "nqn.2014-08.org.nvmexpress:uuid:feedface-0000-4000-8000-000000000001";
 
 /// Parsed CLI; see the module docs for what each field shapes.

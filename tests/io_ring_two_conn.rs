@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 const BLOCK: u64 = 512;
 /// Whole-transfer sizes; the larger ones (> 16 KiB inline limit) take the R2T
@@ -190,12 +190,12 @@ fn drive_connection(addr: std::net::SocketAddr, cntlid: u16, generation: u8, ban
 /// corruption documented at the top of this file.
 #[test]
 fn two_connections_per_connection_ring_no_corruption() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 2048);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 2048);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.recv_buf_bytes = 256 * 1024; // two 128 KiB sub-buffers
     config.proto.mem_write_delay_us = 300;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // Two independent controllers, each its own admin connection (kept alive
     // for controller liveness) plus one qid-1 IO connection. With io_threads=1

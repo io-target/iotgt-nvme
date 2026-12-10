@@ -9,15 +9,15 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, connect_sqe, pattern, rw_sqe};
-use ioutgt_nvme::pdu::{self, PduDecoder, PduKind};
-use ioutgt_nvme::{digest, spec, status};
+use iotgt_nvme::pdu::{self, PduDecoder, PduKind};
+use iotgt_nvme::{digest, spec, status};
 use zerocopy::IntoBytes;
 
 fn start_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// Full health probe: a fresh admin+IO connection does a 4K write/read.
@@ -273,7 +273,7 @@ fn cc_enable_before_connect_rejected() {
     let mut client = Client::handshake(addr, false, false);
     let (sqe, mut data) = connect_sqe(0, 32, 0xFFFF, 1);
     data.subsysnqn = [0u8; 256];
-    let bogus = b"nqn.2026-06.io.ioutgt:does-not-exist";
+    let bogus = b"nqn.2026-06.io.iotgt:does-not-exist";
     data.subsysnqn[..bogus.len()].copy_from_slice(bogus);
     client.send_capsule(&sqe, data.as_bytes());
     let cqe = client.recv_response();

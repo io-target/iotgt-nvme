@@ -1,4 +1,4 @@
-//! The RDMA-CM loopback gate for [`ioutgt::rdma::cm`], driven with NVMe/RDMA
+//! The RDMA-CM loopback gate for [`iotgt::rdma::cm`], driven with NVMe/RDMA
 //! private data ([`crate::rdma::cmproto`]): the CM layer is protocol-neutral,
 //! so its NVMe-flavored end-to-end test lives here, on its public API.
 
@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::rdma::cmproto::{CM_FMT_1_0, CmRep, CmReq};
-use ioutgt::rdma::cm::{CmChannel, EventType, Identifier};
-use ioutgt::rdma::oerr;
-use ioutgt::rdma::verbs::rdma_devices;
-use ioutgt::uring::{QueueRuntime, RingConfig, ops};
+use iotgt::rdma::cm::{CmChannel, EventType, Identifier};
+use iotgt::rdma::oerr;
+use iotgt::rdma::verbs::rdma_devices;
+use iotgt::uring::{QueueRuntime, RingConfig, ops};
 use sideway::ibverbs::AccessFlags;
 use sideway::ibverbs::completion::{GenericCompletionQueue, WorkCompletionStatus};
 use sideway::ibverbs::device_context::DeviceContext;
@@ -317,15 +317,15 @@ async fn run_client(dst: SocketAddr, qid: u16) -> io::Result<()> {
 /// In-process RDMA-CM loopback over soft-RoCE (rxe): a listener and a client
 /// in one reactor establish an RC connection through `accept`/`connect` with
 /// nvme-rdma private data, and the server validates the qid it round-tripped.
-/// Skips without an RDMA device or `IOUTGT_RXE_IP` (the rxe netdev's IP).
+/// Skips without an RDMA device or `IOTGT_RXE_IP` (the rxe netdev's IP).
 #[test]
 fn rxe_cm_loopback() -> io::Result<()> {
     if rdma_devices().is_empty() {
         eprintln!("skip rxe_cm_loopback: no RDMA device");
         return Ok(());
     }
-    let Ok(ip) = std::env::var("IOUTGT_RXE_IP") else {
-        eprintln!("skip rxe_cm_loopback: IOUTGT_RXE_IP unset");
+    let Ok(ip) = std::env::var("IOTGT_RXE_IP") else {
+        eprintln!("skip rxe_cm_loopback: IOTGT_RXE_IP unset");
         return Ok(());
     };
     let rt = QueueRuntime::new(RingConfig::default())?;

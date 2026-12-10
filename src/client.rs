@@ -1,13 +1,13 @@
 //! NVMe renderers for the binary's `list` and `stat` subcommands, built
 //! on the harness's control-socket client
-//! ([`ioutgt::harness::client`]).
+//! ([`iotgt::harness::client`]).
 
-use ioutgt::harness::client::{ctl_request, render_cpu_group};
+use iotgt::harness::client::{ctl_request, render_cpu_group};
 
-/// `ioutgt list`: render the target's inventory and live controllers.
+/// `iotgt list`: render the target's inventory and live controllers.
 ///
 /// Returns whether the server said `"ok": true`, as
-/// [`ctl`](ioutgt::harness::client::ctl) does.
+/// [`ctl`](iotgt::harness::client::ctl) does.
 pub fn list_target(socket: &std::path::Path) -> std::io::Result<bool> {
     let raw = ctl_request(socket, r#"{"op":"LIST_CONTROLLER"}"#)?;
     let response = serde_json::from_str::<serde_json::Value>(&raw)
@@ -20,7 +20,7 @@ pub fn list_target(socket: &std::path::Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// `ioutgt stat`: one snapshot, or `-i N` for iostat-style rates
+/// `iotgt stat`: one snapshot, or `-i N` for iostat-style rates
 /// (client-side deltas of the monotonic counters — the target never
 /// computes rates). `--clear` prints the final totals and zeros every
 /// counter target-side.
@@ -469,14 +469,14 @@ mod tests {
             "traddr": "0.0.0.0",
             "trsvcid": "14420",
             "subsystems": [{
-                "nqn": "nqn.2026-06.io.ioutgt:test",
+                "nqn": "nqn.2026-06.io.iotgt:test",
                 "namespaces": [{"nsid": 1, "blocks": 131072, "block_shift": 9}],
             }],
         })
     }
 
     const PORT_HEADER: &str = "port 0.0.0.0:14420\n\
-         \x20 subsystem nqn.2026-06.io.ioutgt:test\n\
+         \x20 subsystem nqn.2026-06.io.iotgt:test\n\
          \x20   ns 1: 64 MiB (512B blocks)\n";
 
     #[test]
@@ -486,7 +486,7 @@ mod tests {
             "ports": [sample_port()],
             "controllers": [{
                 "cntlid": 1,
-                "subsysnqn": "nqn.2026-06.io.ioutgt:test",
+                "subsysnqn": "nqn.2026-06.io.iotgt:test",
                 "hostnqn": "nqn.2014-08.org.nvmexpress:uuid:abc",
                 "discovery": false,
                 "kato_ms": 60000,
@@ -500,7 +500,7 @@ mod tests {
         let out = super::render_ctrl_list(&data);
         let expected = format!(
             "pid 4242\n{PORT_HEADER}\
-             controller 1: nqn.2026-06.io.ioutgt:test\n\
+             controller 1: nqn.2026-06.io.iotgt:test\n\
              \x20 host:   nqn.2014-08.org.nvmexpress:uuid:abc\n\
              \x20 kato:   60000 ms\n\
              \x20 queues: 0:32@100 cpus * | 1:64@101 cpus 3\n\
@@ -572,7 +572,7 @@ mod tests {
     fn stat_sample() -> serde_json::Value {
         serde_json::json!({
         "controller_info": [
-            { "cntlid": 1, "subsysnqn": "nqn.2026-06.io.ioutgt:test",
+            { "cntlid": 1, "subsysnqn": "nqn.2026-06.io.iotgt:test",
               "hostnqn": "nqn.2014-08.org.nvmexpress:uuid:abc",
               "discovery": false },
             { "cntlid": 2, "subsysnqn": "nqn.2014-08.org.nvmexpress.discovery",
@@ -580,7 +580,7 @@ mod tests {
               "discovery": true },
         ],
         "threads": [{
-            "name": "ioutgt-io0", "tid": 42,
+            "name": "iotgt-io0", "tid": 42,
             "ring": { "parks": 90, "sqes": 5000, "send_sqes": 2500,
                       "rw_sq_b1": 30u64, "rw_sq_b2": 40u64, "rw_sq_b4": 15u64,
                       "rw_sq_b8": 5u64, "rw_sq_b16": 0u64, "rw_sq_b32": 0u64,
@@ -648,7 +648,7 @@ mod tests {
         let out = super::render_stat(&stat_sample(), None);
         // Controller identity first, so the cntlid rows are readable.
         assert!(
-            out.starts_with("controller 1: nqn.2026-06.io.ioutgt:test"),
+            out.starts_with("controller 1: nqn.2026-06.io.iotgt:test"),
             "{out}"
         );
         // Backend-IO submission batching row from the ring histogram keys.
@@ -661,7 +661,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("controller 2 (discovery):"), "{out}");
-        assert!(out.contains("ioutgt-io0"), "{out}");
+        assert!(out.contains("iotgt-io0"), "{out}");
         assert!(out.contains("tid 42"), "{out}");
         assert!(out.contains("5000"), "sqes visible: {out}");
         // sqes/park amortization: 5000 / 90 = 55.6.

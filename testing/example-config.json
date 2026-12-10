@@ -9,21 +9,21 @@
         "trtype": "tcp"
       },
       "portid": 1,
-      "subsystems": [ "nqn.2026-06.io.ioutgt:test" ]
+      "subsystems": [ "nqn.2026-06.io.iotgt:test" ]
     }
   ],
   "subsystems": [
     {
-      "attr": { "allow_any_host": "1", "serial": "IOUTGT0001" },
+      "attr": { "allow_any_host": "1", "serial": "IOTGT0001" },
       "allowed_hosts": [],
       "namespaces": [
         {
           "nsid": 1,
           "enable": 1,
-          "device": { "path": "/var/lib/ioutgt/ns1.img" }
+          "device": { "path": "/var/lib/iotgt/ns1.img" }
         }
       ],
-      "nqn": "nqn.2026-06.io.ioutgt:test"
+      "nqn": "nqn.2026-06.io.iotgt:test"
     }
   ]
 }

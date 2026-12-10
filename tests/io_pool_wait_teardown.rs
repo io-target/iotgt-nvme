@@ -20,7 +20,7 @@ use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::spec;
+use iotgt_nvme::spec;
 
 const BLOCK: u64 = 512;
 /// 128 KiB, MDTS: a full-size read.
@@ -30,7 +30,7 @@ const DEPTH: u16 = 128;
 /// The IO queue's buffer pool: room for 8 of the 128 reads at a time.
 const POOL: usize = 1024 * 1024;
 
-/// Number of queue-thread pool threads (`ioutgt-admin`, `ioutgt-io<N>`)
+/// Number of queue-thread pool threads (`iotgt-admin`, `iotgt-io<N>`)
 /// in this process.
 fn pool_threads() -> usize {
     let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
@@ -41,7 +41,7 @@ fn pool_threads() -> usize {
         .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
         .filter(|comm| {
             let name = comm.trim();
-            name == "ioutgt-admin" || name.starts_with("ioutgt-io")
+            name == "iotgt-admin" || name.starts_with("iotgt-io")
         })
         .count()
 }
@@ -78,7 +78,7 @@ enum Gone {
 fn read_burst_then_gone(send_zc: bool, gone: Gone) -> Option<Duration> {
     // Pools leaked by an earlier case stay up for good: count from them.
     let base = pool_threads();
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.send_zc = send_zc;
@@ -86,7 +86,7 @@ fn read_burst_then_gone(send_zc: bool, gone: Gone) -> Option<Duration> {
     // The pool is reclaimed once no connection holds a permit for this
     // long: the observable for "every permit came back".
     config.idle_teardown = Some(Duration::from_millis(300));
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);

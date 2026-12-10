@@ -1,17 +1,17 @@
-# vmtest.sh — ioutgt's VM config: what this project overrides in the
+# vmtest.sh — iotgt's VM config: what this project overrides in the
 # generic runner (runner.sh, beside this file), which finds it here
 # and supplies a default for everything not set here.
 #
-# Sourced by runner.sh and by every ioutgt-nvme/testing/run_*.sh
+# Sourced by runner.sh and by every iotgt-nvme/testing/run_*.sh
 # launcher, so it must stay idempotent -- hence the "${VAR:-...}" form
 # throughout, which also lets one run differ without editing the file:
 #
-#   VMTEST_KERNEL=~/git/linux-next ioutgt-nvme/testing/run_interop.sh
-#   VMTEST_NUMA_NODES=1 ioutgt-nvme/testing/run_vmtest.sh \
-#       ioutgt-nvme/testing/vmtest/ioutgt_fio.sh
+#   VMTEST_KERNEL=~/git/linux-next iotgt-nvme/testing/run_interop.sh
+#   VMTEST_NUMA_NODES=1 iotgt-nvme/testing/run_vmtest.sh \
+#       iotgt-nvme/testing/vmtest/iotgt_fio.sh
 #
 # Resolved from this file's own location, never the caller's cwd: the
-# testing dir is one level up (ioutgt-nvme/testing), the workspace root
+# testing dir is one level up (iotgt-nvme/testing), the workspace root
 # (Cargo.toml, target/) two more.
 _VMTEST_TESTING="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 _VMTEST_TOP="$(cd "$_VMTEST_TESTING/../.." && pwd)"

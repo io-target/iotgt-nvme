@@ -1,20 +1,20 @@
 //! IO controllers advertise a volatile write cache, both in Identify
 //! Controller VWC and through Get Features VOLATILE_WC — see
-//! `ioutgt_nvme::identify::vwc` for why the host needs the bit.
+//! `iotgt_nvme::identify::vwc` for why the host needs the bit.
 
 mod common;
 
 use common::{Client, NQN};
-use ioutgt_nvme::identify::{IdentifyController, vwc};
-use ioutgt_nvme::spec;
-use ioutgt_nvme::status;
+use iotgt_nvme::identify::{IdentifyController, vwc};
+use iotgt_nvme::spec;
+use iotgt_nvme::status;
 use zerocopy::FromBytes;
 
 fn start_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use ioutgt::engine::backend::Backend;
+use iotgt::engine::backend::Backend;
 
 /// Fabric transport serving a port. Protocol wire encodings (e.g. the
 /// NVMe-oF discovery-log TRTYPE byte) are the protocol layer's concern.
@@ -38,7 +38,7 @@ pub struct Namespace<B> {
 ///
 /// The NVMe host dedups namespaces by this identifier across the *whole host*,
 /// not per subsystem — so it must be unique per `(subsystem, nsid)`, otherwise
-/// two ioutgt subsystems serving the same NSID collide and the host keeps only
+/// two iotgt subsystems serving the same NSID collide and the host keeps only
 /// one block device (`ignoring nsid N because of duplicate IDs`). This is how
 /// nvmet behaves too (each namespace gets its own `device_uuid`).
 ///
@@ -275,18 +275,18 @@ mod tests {
     #[test]
     fn namespace_uuid_is_deterministic() {
         assert_eq!(
-            namespace_uuid("nqn.2026-06.io.ioutgt:a", 1),
-            namespace_uuid("nqn.2026-06.io.ioutgt:a", 1),
+            namespace_uuid("nqn.2026-06.io.iotgt:a", 1),
+            namespace_uuid("nqn.2026-06.io.iotgt:a", 1),
         );
     }
 
     #[test]
     fn namespace_uuid_differs_by_subsystem_and_nsid() {
-        let a1 = namespace_uuid("nqn.2026-06.io.ioutgt:a", 1);
-        let b1 = namespace_uuid("nqn.2026-06.io.ioutgt:b", 1);
-        let a2 = namespace_uuid("nqn.2026-06.io.ioutgt:a", 2);
+        let a1 = namespace_uuid("nqn.2026-06.io.iotgt:a", 1);
+        let b1 = namespace_uuid("nqn.2026-06.io.iotgt:b", 1);
+        let a2 = namespace_uuid("nqn.2026-06.io.iotgt:a", 2);
         // Same nsid, different subsystem must not collide (the host dedups by
-        // this identifier across the whole host — the two-ioutgt-target case).
+        // this identifier across the whole host — the two-iotgt-target case).
         assert_ne!(a1, b1);
         // Same subsystem, different nsid also distinct.
         assert_ne!(a1, a2);
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn namespace_uuid_encodes_nsid_in_low_bytes() {
-        let u = namespace_uuid("nqn.2026-06.io.ioutgt:a", 0x0102_0304);
+        let u = namespace_uuid("nqn.2026-06.io.iotgt:a", 0x0102_0304);
         assert_eq!(&u[12..16], &[0x01, 0x02, 0x03, 0x04]);
         assert_eq!(u[8], 0x80);
     }

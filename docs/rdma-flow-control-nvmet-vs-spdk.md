@@ -1,8 +1,8 @@
-# NVMe-oF/RDMA target flow control: nvmet-rdma vs SPDK vs ioutgt
+# NVMe-oF/RDMA target flow control: nvmet-rdma vs SPDK vs iotgt
 
 Read from source: Linux `drivers/nvme/target/rdma.c` (tree
 `v7.4-rc2-717`) and SPDK `lib/nvmf/rdma.c` (tree `v23.05-pre-636`).
-Line numbers are for those trees. ioutgt: `ioutgt-nvme/src/rdma/flow.rs`
+Line numbers are for those trees. iotgt: `iotgt-nvme/src/rdma/flow.rs`
 (`CommandFlow`, the decisions) and `target.rs` (the verbs shell).
 See also [`rdma-64k-congestion-wedge.md`](rdma-64k-congestion-wedge.md).
 
@@ -16,7 +16,7 @@ All three use the same model:
 3. **No congestion control** (no CNP handling, no rate limit). All
    assume a lossless fabric (PFC/DCQCN).
 
-| | nvmet-rdma | SPDK | ioutgt |
+| | nvmet-rdma | SPDK | iotgt |
 |---|---|---|---|
 | Credits | 1: `sq_wr_avail` (send WRs) | 3: iobuf pool, read depth, send depth | tags + buffer pool; SQ sized for the worst case |
 | Window | `send_queue_size + 1` | read = qd, send = 2 × qd, data = iobuf pool | qd tags, pool (8 MiB default) |
@@ -74,7 +74,7 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 - The iobuf FIFO is shared by all qpairs in a poll group; the WR FIFOs
   are per qpair.
 
-## ioutgt-nvme::rdma
+## iotgt-nvme::rdma
 
 ```text
  RECV ─► claim_tag()
@@ -96,7 +96,7 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 - **Buffers** (`5cdf71e`): write data must land in the registered pool
   (it is the RDMA READ target), so writes use `try_lease` +
   `pool_wait`, like SPDK's `pending_buf_queue`. Reads use the shared
-  `lease_await` (`ioutgt/src/engine/slotq.rs`).
+  `lease_await` (`iotgt/src/engine/slotq.rs`).
 - **Send WRs**: no runtime credit. `build_conn_resources` sizes the SQ
   for the worst case: `sq_wrs = clamp(2 × pool_grains + sqsize + 16,
   2 × sqsize + 8, 16384)`. Each data WR covers at least one 4 KiB

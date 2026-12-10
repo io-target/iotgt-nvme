@@ -1,6 +1,6 @@
 #!/bin/bash
 # spdk_connect.sh (vmtest guest entrypoint) — verify the SPDK nvmf target
-# integration end to end inside the guest, using ioutgt-nvme/testing/local_tgt.sh's SPDK
+# integration end to end inside the guest, using iotgt-nvme/testing/local_tgt.sh's SPDK
 # path (the same common.sh spdk_start the two_nic/realwire_spdk.sh driver uses).
 #
 #   TCP  : loopback (127.0.0.1)
@@ -10,7 +10,7 @@
 # small aio bdev over an auto-created /tmp backing file. Marks PASS/FAIL.
 #
 # Arg 1: transport (tcp|rdma, default tcp). Run by path from the repo worktree
-# (guest cwd), so it finds ./ioutgt-nvme/testing/local_tgt.sh over the 9p mount.
+# (guest cwd), so it finds ./iotgt-nvme/testing/local_tgt.sh over the 9p mount.
 set -u
 TRANSPORT="${1:-tcp}"
 export TRANSPORT
@@ -25,18 +25,18 @@ if [ -n "${2:-}" ]; then
     SPDK_DIR="$(dirname "$(dirname "$(dirname "$SPDK_BIN")")")"
 fi
 # shellcheck source=../common/spdk.sh
-source ./ioutgt-nvme/testing/common/spdk.sh
+source ./iotgt-nvme/testing/common/spdk.sh
 export SPDK_BIN SPDK_DIR
 
 log() { echo "[spdk] $*"; }
-mark() { [ -n "${VMTEST_DATA_DIR:-}" ] && { mkdir -p "$VMTEST_DATA_DIR/tmp"; echo "$*" >>"$VMTEST_DATA_DIR/tmp/ioutgt_result"; } || true; }
+mark() { [ -n "${VMTEST_DATA_DIR:-}" ] && { mkdir -p "$VMTEST_DATA_DIR/tmp"; echo "$*" >>"$VMTEST_DATA_DIR/tmp/iotgt_result"; } || true; }
 DIAG="${VMTEST_DATA_DIR:-/tmp}/tmp/spdk-diag.log"
 mkdir -p "$(dirname "$DIAG")" 2>/dev/null || true
 diag() { echo "$*" >>"$DIAG"; }
 fail() {
     log "RESULT: FAIL ($*)"; mark "FAIL $*"
     { echo "=== FAIL: $* ==="; echo "--- spdk log ---"; tail -40 "${SPDK_LOG:-/tmp/spdk-realwire.log}" 2>/dev/null; } >>"$DIAG"
-    ./ioutgt-nvme/testing/local_tgt.sh stop spdk 2>/dev/null || true; exit 1
+    ./iotgt-nvme/testing/local_tgt.sh stop spdk 2>/dev/null || true; exit 1
 }
 
 [ -x "$SPDK_BIN" ] || fail "SPDK not built ($SPDK_BIN)"
@@ -46,7 +46,7 @@ modprobe "nvme-$TRANSPORT" 2>/dev/null || true
 
 TARGET_IP=127.0.0.1
 if [ "$TRANSPORT" = rdma ]; then
-    log "loading rdma_rxe + adding an rxe device (matching the ioutgt rdma gate)"
+    log "loading rdma_rxe + adding an rxe device (matching the iotgt rdma gate)"
     # shellcheck source=../common/rxe.sh
     . "$(dirname "$0")/../common/rxe.sh"
     rxe_setup || fail "rxe bring-up (no netdev/IP)"
@@ -64,7 +64,7 @@ export TARGET_KINDS=spdk SPDK_BDEV=aio SPDK_BACKEND=/tmp/spdk-test.img BACKEND_G
 # On bare metal (the 102 box) SPDK's setup.sh binds the NVMe device to VFIO
 # and this is a non-issue.
 export SPDK_EAL_EXTRA="${SPDK_EAL_EXTRA:---iova-mode=va -s 256}"
-LT=./ioutgt-nvme/testing/local_tgt.sh
+LT=./iotgt-nvme/testing/local_tgt.sh
 echo 256 > /proc/sys/vm/nr_hugepages 2>/dev/null || true
 HP_TOTAL="$(awk '/HugePages_Total/{print $2}' /proc/meminfo 2>/dev/null)"
 log "hugepages: ${HP_TOTAL:-0} total x2M ($(awk '/HugePages_Free/{print $2}' /proc/meminfo 2>/dev/null) free), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo)kB"

@@ -1,20 +1,20 @@
-# NVMe/RDMA transport (`ioutgt-nvme::rdma`)
+# NVMe/RDMA transport (`iotgt-nvme::rdma`)
 
-A standalone binary on the shared `ioutgt::harness` queue-thread pool.
+A standalone binary on the shared `iotgt::harness` queue-thread pool.
 Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.
 
 The transport is two layers. The protocol-neutral verbs/CM layer is
-`ioutgt::rdma` (`ioutgt/src/rdma/`, feature `rdma` of `ioutgt`): `cm`
+`iotgt::rdma` (`iotgt/src/rdma/`, feature `rdma` of `iotgt`): `cm`
 (CM channel, identifiers, events), `listener` (`RdmaListener<A:
 CmAdmit>`), `cq` (reactor-driven CQ reaping), `wr` (wr_id encoding, WR
 posting helpers), `stats` (WR counters and batch histograms), and the
 `verbs` loopback scaffolding (tests / `test-helpers`). The NVMe layer is
-`ioutgt-nvme::rdma`: `cmproto` (the `nvme_rdma_cm_*` private data),
+`iotgt-nvme::rdma`: `cmproto` (the `nvme_rdma_cm_*` private data),
 `admit` (`NvmeAdmit`, the `CmAdmit` rule over it), `sgl`, `flow`,
 `target` (the queue) and `transport` (the harness plug-in).
 
 This doc covers only the RDMA layer. Shared parts: the library spec
-[`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md) §2,
+[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md) §2,
 §4, §5, §7 (threads, reactor, slots, transport contract, backends);
 this package's [`architecture.md`](architecture.md) §4.1 (how RDMA plugs
 in) and §5 (NVMe model, same as TCP);
@@ -61,18 +61,18 @@ descriptor type → `SGL_INVALID_TYPE|DNR`; zero length or past 4 KiB →
 The verbs/CM bindings and their raw seams are the library's: why
 `sideway` (pinned `=0.4.3`) for verbs and `rdma-mummy-sys` for
 librdmacm and the CQ-event calls, instead of `ibverbs-sys` / `rdma-sys`,
-is in [`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md)
+is in [`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md)
 §6. The NVMe use of the private-data seam: sideway's CM API cannot read
 the CONNECT_REQUEST private data (`nvme_rdma_cm_req`, which carries the
-qid), reply with private data, or reject, so `ioutgt::rdma::cm` does it
-through librdmacm. `SEND_WITH_INV` (`ioutgt::rdma::wr::wr_send_with_inv`)
+qid), reply with private data, or reject, so `iotgt::rdma::cm` does it
+through librdmacm. `SEND_WITH_INV` (`iotgt::rdma::wr::wr_send_with_inv`)
 is posted when the host SGL asks for remote invalidation.
 
 ## Threading: CM thread → control thread → queue thread
 
 The CM event channel is awaited with io_uring `POLL_ADD`, but the
 harness control loop is plain Tokio without a reactor. So `bind` starts
-a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
+a **CM thread** (`iotgt-rdma-cm`) with its own reactor:
 
 ```text
  CM thread (own io_uring)
@@ -93,7 +93,7 @@ a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
    clamp depth (admin ≤ 32, IO ≤ --io-queue-size)
    build PD, comp channel, CQ, QP on the cm_id's device
    INIT ─► RTR ─► RTS (CM attributes)
-   Queue::install (ioutgt::queue), then MRs over its pool arena
+   Queue::install (iotgt::queue), then MRs over its pool arena
    post all RECVs + arm CQ   ← before rdma_accept: first capsule is safe
    rdma_accept (CmRep crqsize = depth-1)
    bootstrap: receive the Connect (admin: RDMA READ its data)
@@ -122,7 +122,7 @@ multi-SGE bug.
 
 ## Queue pipeline (`target.rs`, `flow.rs`)
 
-`run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt::queue`: the
+`run_conn` owns a `Queue<Sqe, RdmaResp>` (`iotgt::queue`: the
 `QueueCore<Sqe>` slot engine, the response send list, the slot tasks)
 and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
 
@@ -180,7 +180,7 @@ and is not counted in `inflight[]`.
 recv/response buffers. One preallocated task per tag runs
 `await_command → dispatch::execute → begin_respond → push`; slot tasks
 post nothing. This is required: a parked Async Event Request must idle
-only its own task. The tasks are `ioutgt::queue`'s (`Queue::start`); a
+only its own task. The tasks are `iotgt::queue`'s (`Queue::start`); a
 clean `Queue::shutdown` aborts them.
 
 ```text
@@ -245,7 +245,7 @@ not tied to the cm_id: `rdma_disconnect` does not flush it.
 see it only at the next backstop (≤ 1 s).
 
 **Liveness.** The backstop runs the transport-neutral liveness tick
-(`ioutgt-nvme/src/liveness.rs`, shared with TCP) once
+(`iotgt-nvme/src/liveness.rs`, shared with TCP) once
 `ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s; 5 s at KATO 0)
 has passed since the last one, so at most once per backstop. The KATO
 is granted in whole seconds, as nvmet does, which keeps the admin
@@ -314,9 +314,9 @@ its core; keep benchmark clients off it.
 
 Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 `--recv-buf-mb`; plus `--poll`. Default socket
-`$XDG_RUNTIME_DIR/ioutgt-rdma.sock` (else `/tmp/ioutgt-rdma.sock`).
+`$XDG_RUNTIME_DIR/iotgt-rdma.sock` (else `/tmp/iotgt-rdma.sock`).
 `ctl` / `list` / `stat` are shared (the `client` module, on
-`ioutgt::harness::ctl_request`). See
+`iotgt::harness::ctl_request`). See
 [`usage.md`](usage.md).
 
 ## Known divergences
@@ -332,12 +332,12 @@ Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 
 | Gate | Script | Proves |
 |------|--------|--------|
-| verbs loopback | `ioutgt-nvme/testing/run_rdma_loopback.sh` | the `rxe_` tests of both lib harnesses, rxe in the VM: `ioutgt`'s (verbs loopback, CQ reaping) and `ioutgt-nvme`'s (CM loopback, admin reap-error teardown) |
-| bring-up | `ioutgt-nvme/testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
-| A/B | `ioutgt-nvme/testing/run_rdma_compare.sh` | same driver vs ioutgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
-| box perf | `ioutgt-nvme/testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
+| verbs loopback | `iotgt-nvme/testing/run_rdma_loopback.sh` | the `rxe_` tests of both lib harnesses, rxe in the VM: `iotgt`'s (verbs loopback, CQ reaping) and `iotgt-nvme`'s (CM loopback, admin reap-error teardown) |
+| bring-up | `iotgt-nvme/testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
+| A/B | `iotgt-nvme/testing/run_rdma_compare.sh` | same driver vs iotgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
+| box perf | `iotgt-nvme/testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
 
-`ioutgt-nvme/testing/common/common.sh` picks the fabric with `TRANSPORT=tcp|rdma`;
+`iotgt-nvme/testing/common/common.sh` picks the fabric with `TRANSPORT=tcp|rdma`;
 for rdma it ignores the digest and send-zc knobs. The `fio_verify` verb
 is the data-integrity gate.
 

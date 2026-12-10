@@ -6,11 +6,11 @@
 mod common;
 
 use common::{Client, NQN};
-use ioutgt_nvme::spec;
+use iotgt_nvme::spec;
 
 /// Names (from `/proc/self/task/*/comm`) of the queue-thread pool —
-/// `ioutgt-admin` plus `ioutgt-io<N>`. Excludes the always-present
-/// `ioutgt-control` thread. comm names are truncated to 15 bytes, but
+/// `iotgt-admin` plus `iotgt-io<N>`. Excludes the always-present
+/// `iotgt-control` thread. comm names are truncated to 15 bytes, but
 /// every name used here fits.
 fn pool_thread_names() -> Vec<String> {
     let mut names = Vec::new();
@@ -20,7 +20,7 @@ fn pool_thread_names() -> Vec<String> {
     for entry in entries.flatten() {
         if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
             let name = comm.trim();
-            if name == "ioutgt-admin" || name.starts_with("ioutgt-io") {
+            if name == "iotgt-admin" || name.starts_with("iotgt-io") {
                 names.push(name.to_string());
             }
         }
@@ -31,10 +31,10 @@ fn pool_thread_names() -> Vec<String> {
 
 #[test]
 fn pool_spawns_lazily_on_first_connection() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // The target is bound and the control thread is running, but no
     // client has connected: no admin or IO queue threads exist yet.
@@ -63,15 +63,15 @@ fn pool_spawns_lazily_on_first_connection() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        names.contains(&"ioutgt-admin".to_string()),
+        names.contains(&"iotgt-admin".to_string()),
         "admin thread missing after connect: {names:?}"
     );
     assert!(
-        names.contains(&"ioutgt-io0".to_string()),
+        names.contains(&"iotgt-io0".to_string()),
         "io0 thread missing after connect: {names:?}"
     );
     assert!(
-        names.contains(&"ioutgt-io1".to_string()),
+        names.contains(&"iotgt-io1".to_string()),
         "io1 thread missing after connect: {names:?}"
     );
 }

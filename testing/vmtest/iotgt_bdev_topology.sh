@@ -1,20 +1,20 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: ioutgt block-device backend: Identify NS carries the device's IO topology (512e)
+# vmtest-desc: iotgt block-device backend: Identify NS carries the device's IO topology (512e)
 # vmtest-requires: root nvme-cli scsi_debug
 #
 # A 512e stand-in via scsi_debug (512 B logical sector, 4 KiB physical,
 # UNMAP with a granularity, an optimal transfer length) behind an in-guest
-# ioutgt target. The host derives its queue limits from Identify Namespace
+# iotgt target. The host derives its queue limits from Identify Namespace
 # — NAWUPF/NPWG -> physical_block_size and minimum_io_size, NOWS ->
 # optimal_io_size, NPDG -> discard_granularity (nvme_update_disk_info) — so
 # the NVMe namespace's sysfs must match the scsi_debug disk's own. A
 # target that leaves those fields zero makes the host believe physical ==
 # logical == 512 B and issue RMW-inducing sub-page writes.
 #
-#   ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/ioutgt_bdev_topology.sh
-#   ioutgt-nvme/testing/run_vmtest.sh \
-#       ioutgt-nvme/testing/vmtest/ioutgt_bdev_topology.sh --partition
+#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh
+#   iotgt-nvme/testing/run_vmtest.sh \
+#       iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh --partition
 #
 # --partition serves a partition of the scsi_debug disk instead of the
 # whole disk: the topology ioctls answer for a partition too, but its sysfs
@@ -39,10 +39,10 @@ vt_require_cmd nvme
 modprobe -n scsi_debug 2>/dev/null || vt_skip "scsi_debug module not available"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-. "$HERE/../common/ioutgt_guest.sh"
+. "$HERE/../common/iotgt_guest.sh"
 
 PORT=14422
-NQN="nqn.2026-06.io.ioutgt:topo"
+NQN="nqn.2026-06.io.iotgt:topo"
 
 # 64 MiB, 512 B sectors in 4 KiB physical blocks (physblk_exp=3), UNMAP on
 # with a 16-sector (8 KiB) granularity — deliberately larger than the
@@ -74,9 +74,9 @@ vt_log "scsi_debug disk: $SDDEV lbs=$(cat $sdq/logical_block_size) pbs=$(cat $sd
 [ "$(cat $sdq/physical_block_size)" -gt "$(cat $sdq/logical_block_size)" ] ||
     vt_die "scsi_debug did not produce a 512e disk"
 
-ioutgt_guest_start "$SDDEV" "$NQN" "$PORT"
-ioutgt_guest_connect "$NQN" "$PORT"
-NS=$(ioutgt_guest_wait_ns "$NQN")
+iotgt_guest_start "$SDDEV" "$NQN" "$PORT"
+iotgt_guest_connect "$NQN" "$PORT"
+NS=$(iotgt_guest_wait_ns "$NQN")
 nsq="/sys/block/$(basename "$NS")/queue"
 vt_log "namespace: $NS lbs=$(cat $nsq/logical_block_size) pbs=$(cat $nsq/physical_block_size) io_min=$(cat $nsq/minimum_io_size) io_opt=$(cat $nsq/optimal_io_size) dg=$(cat $nsq/discard_granularity)"
 
@@ -88,4 +88,4 @@ for attr in logical_block_size physical_block_size minimum_io_size optimal_io_si
 done
 vt_log "queue topology matches the backing disk"
 
-vt_pass "ioutgt bdev Identify NS forwards the device topology"
+vt_pass "iotgt bdev Identify NS forwards the device topology"

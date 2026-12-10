@@ -62,7 +62,7 @@ FIO_T_UCPU=129; FIO_T_SCPU=130  # fio user / system CPU (%)
 # Perf sweep: randread/randwrite x bs={4k,64k}, one compact line per combo
 # (rw / iops / BW / fio_cpu), honoring FIO_JOBS/FIO_QD/FIO_SECS. Numbers come
 # from fio's terse output (parsed, not scraped). Modeled on
-# tools/test/func/hfio's _fio_perf. For the ioutgt target each line also ends
+# tools/test/func/hfio's _fio_perf. For the iotgt target each line also ends
 # with the busiest (active) queue thread and its user/system CPU%, sampled by
 # bracketing the run with two /proc reads so it does not affect the result.
 fio_perf_one() {
@@ -71,19 +71,19 @@ fio_perf_one() {
     echo ">> fio_perf on $dev [$1]  (jobs=$FIO_JOBS qd=$FIO_QD ${FIO_SECS}s/run)"
     local out; out="$(mktemp)"
     local hz; hz="$(getconf CLK_TCK 2>/dev/null || echo 100)"
-    # Only ioutgt exposes user-space queue threads to sample; nvmet is in-kernel.
-    local pid=""; [ "$1" = ioutgt ] && pid="$(cat "${IOUTGT_PIDFILE:-}" 2>/dev/null || true)"
+    # Only iotgt exposes user-space queue threads to sample; nvmet is in-kernel.
+    local pid=""; [ "$1" = iotgt ] && pid="$(cat "${IOTGT_PIDFILE:-}" 2>/dev/null || true)"
     local bs rw line iops bw ucpu scpu before after t0 t1 iothr lineout
     for bs in 4k 64k; do
         for rw in randread randwrite; do
-            before="$(_ioutgt_io_ticks "$pid")"; t0="$(date +%s.%N)"
+            before="$(_iotgt_io_ticks "$pid")"; t0="$(date +%s.%N)"
             # `|| true`: a failed fio must fall through to the "no terse output"
             # guard below, not abort the whole sweep under set -e.
             fio --name=perf --filename="$dev" --rw="$rw" --bs="$bs" \
                 --iodepth="$FIO_QD" --numjobs="$FIO_JOBS" --ioengine=io_uring \
                 --direct=1 --runtime="$FIO_SECS" --time_based --group_reporting \
                 --output-format=terse --terse-version=4 >"$out" 2>/dev/null || true
-            t1="$(date +%s.%N)"; after="$(_ioutgt_io_ticks "$pid")"
+            t1="$(date +%s.%N)"; after="$(_iotgt_io_ticks "$pid")"
             # The group line begins with the terse version ("4;"); ignore any
             # stray output. `|| true`: no match must fall through to the
             # "no terse output" guard below, not abort the sweep under set -e.
@@ -100,7 +100,7 @@ fio_perf_one() {
             scpu="$(echo "$line" | cut -d';' -f"$FIO_T_SCPU")"
             lineout="$(awk -v rw="$rw" -v bs="$bs" -v iops="${iops:-0}" -v bw="${bw:-0}" -v u="${ucpu:-0}" -v s="${scpu:-0}" \
                 'BEGIN{printf "   %-9s bs=%-4s  iops=%8.1fk  BW=%9.2f MiB/s  fio_cpu(usr=%5.1f%% sys=%5.1f%%)", rw, bs, iops/1000, bw/1024, u, s}')"
-            # ioutgt only: append the busiest queue thread (by delta utime+stime
+            # iotgt only: append the busiest queue thread (by delta utime+stime
             # over the run) and its user/system CPU%, from the two snapshots.
             iothr=""
             if [ -n "$pid" ] && [ -n "$before" ]; then

@@ -1,15 +1,15 @@
-# ioutgt vs Linux kernel nvmet — design comparison
+# iotgt vs Linux kernel nvmet — design comparison
 
-This file maps ioutgt's design onto kernel nvmet, subsystem by subsystem:
-what each side does, and why ioutgt differs. For *what is missing* and
-*where ioutgt is ahead*, ranked, see
+This file maps iotgt's design onto kernel nvmet, subsystem by subsystem:
+what each side does, and why iotgt differs. For *what is missing* and
+*where iotgt is ahead*, ranked, see
 [`nvmet-gap-analysis.md`](nvmet-gap-analysis.md).
 
 - **nvmet source:** `drivers/nvme/target/` (`core.c`, `tcp.c`, `rdma.c`,
   `admin-cmd.c`, `fabrics-cmd.c`, `discovery.c`, `io-cmd-bdev.c`,
   `io-cmd-file.c`, `nvmet.h`), checked against v7.4-rc2. References name
   functions, not line numbers.
-- **ioutgt source:** `crates/` on `main` at `e12c64b` (2026-08-30).
+- **iotgt source:** `crates/` on `main` at `e12c64b` (2026-08-30).
 - **Performance:** head-to-head real-wire numbers against nvmet are the
   [`README.md`](../README.md#performance) tables (method:
   [`benchmark-plan.md`](benchmark-plan.md)); internal A/B numbers
@@ -19,7 +19,7 @@ what each side does, and why ioutgt differs. For *what is missing* and
 
 ## 1. Command lifecycle and request tracking
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Per-command state | `struct nvmet_req` inside `nvmet_tcp_cmd`; `nvmet_tcp_alloc_cmds` preallocates `2 × sqsize` per queue | `Slot<Sqe>` array sized from the negotiated sqsize, preallocated at queue install |
 | Execution model | explicit state machine, driven from work-queue context | one persistent async task per tag: await command → dispatch → complete |
@@ -30,18 +30,18 @@ what each side does, and why ioutgt differs. For *what is missing* and
 | Teardown guard | `percpu_ref` per SQ (`nvmet_sq_init`) | executing-slot counter and a drain loop |
 
 **Why the difference.** nvmet's atomics exist because the executor and
-the transport can run on different CPUs. ioutgt pins a whole queue to one
+the transport can run on different CPUs. iotgt pins a whole queue to one
 thread, so the same invariants hold with no atomics.
 
 **Trade-off.** The data path reads as straight-line async Rust: R2T, AER
 parking and backend waits are each one `.await`. Cancellation safety lives
 in one place (the reactor's orphan protocol). The cost: a suspended task
-is opaque. nvmet can dump `cmd->state` per command; ioutgt can only infer
+is opaque. nvmet can dump `cmd->state` per command; iotgt can only infer
 stuck commands from slot-state counters.
 
 ## 2. Transport: receive and send
 
-| Aspect | nvmet (`tcp.c`) | ioutgt (`ioutgt-nvme::tcp`) |
+| Aspect | nvmet (`tcp.c`) | iotgt (`iotgt-nvme::tcp`) |
 |---|---|---|
 | Driver | socket callbacks queue `io_work` on `queue_cpu()` = `sk->sk_incoming_cpu` (`nvmet_tcp_wq`) | io_uring completions on a pinned queue thread |
 | Batching | budget loop in `nvmet_tcp_io_work`: recv 8, send 8, total 64 per wakeup | drain *all* pending responses/R2Ts into one gather `sendmsg`; park once per batch |
@@ -57,7 +57,7 @@ stuck commands from slot-state counters.
 | No free command slot | `nvmet_tcp_get_cmd` fails → `-ENOMEM` → connection error | recv parks until a tag frees (TCP backpressure), never terminates (`handle_capsule_cmd`) |
 
 **Why batching differs.** Both designs amortize wakeups. nvmet caps how
-much work it does per wakeup; ioutgt caps how often it sleeps. Submission
+much work it does per wakeup; iotgt caps how often it sleeps. Submission
 batching comes for free: SQEs pile up while tasks run, and one
 `io_uring_enter` flushes them all. The M9 change from one send op per
 response to one per batch is in [`perf-notes.md`](perf-notes.md).
@@ -69,12 +69,12 @@ the copy path, because the per-send IOMMU map costs more than the copy.
 **RDMA in brief** (details: [`nvme-rdma.md`](nvme-rdma.md)). Both targets use one
 keyed SGL per command (`msdbd = 1`), advertise one page of in-capsule
 data, and reply with `SEND_WITH_INV` when the host asks. nvmet-rdma
-offers SRQ (`use_srq`) and PI; ioutgt offers neither, but has an
+offers SRQ (`use_srq`) and PI; iotgt offers neither, but has an
 adaptive busy-poll mode (`--poll`).
 
 ## 3. Fabrics connect and controller model
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Who reads Connect | the queue's own `io_work`, on whatever CPU the socket lands | control thread (plain Tokio) does ICReq and reads Connect, then routes the socket by qid; Connect replays as the queue's first command |
 | Queue → CPU | dynamic, follows `sk_incoming_cpu` | fixed: qid 0 → admin thread, qid n → IO thread `(n-1) % N`, pinned by `spread_cpus` |
@@ -84,11 +84,11 @@ adaptive busy-poll mode (`--poll`).
 | VS / VER | `NVMET_DEFAULT_VS` = 2.1.0 | 1.3.0 |
 | CC write | `nvmet_update_cc`; enable checks IOSQES/IOCQES/MPS/AMS/CSS (`nvmet_start_ctrl`) and sets CFS on bad values | `write_cc`: EN/SHN state only, no field checks |
 | CC.SHN | `nvmet_clear_ctrl` clears RDY and CC, sets SHST_CMPLT; queues stay ("XXX: tear down queues?") | sets SHST_COMPLETE; RDY and queues stay |
-| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | the admin queue's liveness tick (`ioutgt-nvme/src/liveness.rs`, run from a ring timer on TCP and the reap-loop backstop on RDMA) closes it after 2 × KATO + one tick of silence; the KATO is granted in whole seconds, rounded up, as nvmet does (`DIV_ROUND_UP` at Connect and Set Features); after Set Features KATO, silence counts only from 5 s (one maximum tick) after the change, so IO ticks asleep on the old interval can report first |
+| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | the admin queue's liveness tick (`iotgt-nvme/src/liveness.rs`, run from a ring timer on TCP and the reap-loop backstop on RDMA) closes it after 2 × KATO + one tick of silence; the KATO is granted in whole seconds, rounded up, as nvmet does (`DIV_ROUND_UP` at Connect and Set Features); after Set Features KATO, silence counts only from 5 s (one maximum tick) after the change, so IO ticks asleep on the old interval can report first |
 | TBKAS | `ctrl->reset_tbkas` set by any command on any queue (`nvmet_req_init`) | every IO queue's liveness tick publishes "saw traffic" to the controller's shared `Liveness` once per tick, never per command; advertised on every NVM controller, TCP and RDMA, as nvmet does |
 | KAS | `NVMET_KAS` = 10 (1 s) | 100 (10 s) |
 
-**Why a control-thread hop.** ioutgt learns the qid before the socket
+**Why a control-thread hop.** iotgt learns the qid before the socket
 reaches a queue thread. So admin queues never occupy IO threads, and
 qid → core mapping is deterministic, matching the host's per-CPU queue
 placement. The cost: the control thread serializes connects. That rate is
@@ -97,7 +97,7 @@ distributed.
 
 ## 4. Admin commands, discovery, async events
 
-Both serve the same core admin surface. ioutgt copies nvmet's values
+Both serve the same core admin surface. iotgt copies nvmet's values
 where the host depends on them (SQES/CQES 0x66/0x44, AERL 3, IOCCSZ from
 the inline size). Two fields were found the hard way:
 
@@ -105,7 +105,7 @@ the inline size). Two fields were found the hard way:
   without the bit it never enables namespace-change notices.
 - **subnqn is NUL-terminated**, not space-padded.
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | AERs | up to `NVMET_ASYNC_EVENTS` = 4, else `ASYNC_LIMIT`; failed by `nvmet_async_events_failall` at SQ teardown | parked futures inside slot tasks; `ConnCtx::close` resolves them at teardown (forgetting this once leaked memory per disconnect, caught by the M8 RSS gate) |
 | Namespace change | `nvmet_ns_changed` → NS_ATTR AEN + changed-NS list | `CtrlEvent::NsChanged{subsys}` filtered at delivery (`ConnCtx::deliver`) → `fire_ns_changed` → one coalesced NS_ATTR notice, only for the edited subsystem's controllers (discovery skipped) |
@@ -117,12 +117,12 @@ the inline size). Two fields were found the hard way:
 **Multipath without ANA.** CMIC bit 1 makes the Linux host build one
 namespace head per namespace (`nvme_mpath_alloc_disk`) with a path device
 per controller (`/dev/nvmeXcYnZ`). The CNS 0x03 UUID gives the head its
-identity. ioutgt serves no ANA log page, so the host runs plain multipath
+identity. iotgt serves no ANA log page, so the host runs plain multipath
 and treats every path as optimized.
 
 ## 5. IO backends
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Structure | two backends: `io-cmd-bdev.c` (bios), `io-cmd-file.c` (kiocbs + `buffered_io_wq`) | one `Backend` trait (async fn, enum-dispatched, no per-IO boxing): null, memory (lazy 2 MiB chunks), file |
 | bdev vs file | different machinery | one `FileBackend`; only the geometry probe differs (`st_size` vs `BLKGETSIZE64`) |
@@ -139,7 +139,7 @@ bdev namespace submits bios below the page cache, so it has no buffered
 mode at all; a file namespace opens `O_DIRECT` unless `buffered_io` is
 set. `buffered_io=1` on a bdev makes `nvmet_bdev_ns_enable` return
 `-ENOTBLK`, so nvmet falls back to the file backend over the bdev.
-ioutgt keeps default-direct but has no buffered opt-in. It goes buffered
+iotgt keeps default-direct but has no buffered opt-in. It goes buffered
 (`RWF_DONTCACHE`, then plain) only when the store refuses `O_DIRECT`
 (e.g. tmpfs), or, with the recv ring on, when `statx STATX_DIOALIGN`
 reports a memory alignment coarser than 4 bytes. `FileBackend::is_direct`
@@ -147,19 +147,19 @@ shows the mode in effect. Check it when you set up A/B benchmarks.
 
 **LBA size.** Both probe it from the store, floored at 512 B:
 
-| Store | nvmet | ioutgt |
+| Store | nvmet | iotgt |
 |---|---|---|
 | Block device | `bdev_logical_block_size()`, uncapped | `BLKSSZGET`, uncapped |
 | File | inode `i_blkbits`, capped at 4 KiB | `statx` DIO offset alignment (else `st_blksize`, e.g. btrfs), capped at 4 KiB |
 | Memory / null | — | 512 B |
 
-ioutgt's file rule follows the real O_DIRECT limit. A file on a 512e disk
+iotgt's file rule follows the real O_DIRECT limit. A file on a 512e disk
 stays at 512 B, where nvmet advertises the filesystem's 4 KiB block.
 
 **Topology.** For block devices both fill Identify Namespace the way
 `nvmet_bdev_set_limits` does: NSFEAT atomics + OPTPERF, NAWUN/NAWUPF/NACWU
 from the physical block, NPWG/NPWA from `io_min`, NPDG/NPDA from the
-discard granularity, NOWS from `io_opt`. ioutgt reads them with
+discard granularity, NOWS from `io_opt`. iotgt reads them with
 `BLKPBSZGET`/`BLKIOMIN`/`BLKIOOPT` and sysfs `discard_granularity`
 (`Backend::topology`). Files and memory advertise none, like nvmet's file
 backend. So a 512e drive's 4 KiB physical block reaches the host's
@@ -172,12 +172,12 @@ a use-after-free.
 
 **Tests.** The bdev path (LBA probe, discard, write zeroes) is gated in
 the VM on a loop device at 512 B and 4096 B sectors
-(`ioutgt-nvme/testing/vmtest/ioutgt_bdev_discard.sh`); topology on a scsi_debug 512e
-disk (`ioutgt-nvme/testing/vmtest/ioutgt_bdev_topology.sh`).
+(`iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh`); topology on a scsi_debug 512e
+disk (`iotgt-nvme/testing/vmtest/iotgt_bdev_topology.sh`).
 
 ## 6. Threading and synchronization
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Execution | per-queue `io_work` on the shared `nvmet_tcp_wq`; file IO may hop to `buffered_io_wq` | each queue pinned to one OS thread, which may serve several queues: Tokio current-thread runtime + `LocalSet`, one `SINGLE_ISSUER \| DEFER_TASKRUN` ring, no Tokio IO/time driver; `io_uring_enter` is the park |
 | Cross-context sync | `percpu_ref`, `cmpxchg`, `llist`, RCU | mailboxes only (mutex queue + eventfd doorbell, control-plane rate); `!Send` handles make other paths compile errors |
@@ -186,7 +186,7 @@ disk (`ioutgt-nvme/testing/vmtest/ioutgt_bdev_topology.sh`).
 
 **Placement, not granularity, is the difference.** Two controllers on
 different subsystems of one port can share an IO thread on both targets.
-nvmet steers `io_work` to the socket's RX CPU at run time; ioutgt pins
+nvmet steers `io_work` to the socket's RX CPU at run time; iotgt pins
 with `spread_cpus` and hashes qid → thread.
 
 **Trade-off.** "No locks on the hot path" is checked by the compiler, and
@@ -198,9 +198,9 @@ backstop against missed wakeups (`reactor.rs`).
 
 ## 7. Configuration and control plane
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
-| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-nvme/src/nvmet.rs`); validated before any thread starts |
+| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`iotgt-nvme/src/nvmet.rs`); validated before any thread starts |
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
 | Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
 | Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
@@ -208,7 +208,7 @@ backstop against missed wakeups (`reactor.rs`).
 
 ## 8. Error handling and teardown
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Bad PDU | socket shutdown or `nvmet_ctrl_fatal_error` | C2HTermReq with a spec FES code; the hardening suite (`tests/hardening.rs`) asserts the code and that the target stays healthy. The close after it is a FIN; only a host that has not let the send path finish 1 s later is aborted (RST, like nvmet's `sock_no_linger()`), which can drop a TermReq it had not read yet |
 | KA expiry | `nvmet_ctrl_fatal_error`: CSTS.CFS, then `ops->delete_ctrl` kills every queue of the controller | the admin queue closes and marks the controller's `Liveness` gone; every IO queue follows it: on TCP at its next liveness tick (within its interval, KATO/2 clamped to 0.5–5 s; 5 s at KATO 0), on RDMA at its next backstop (≤ 1 s); the controller leaves the registry after the admin queue's drain. No CSTS.CFS |
@@ -234,11 +234,11 @@ Ports, subsystems and namespaces come from config and outlive
 connections; only controllers are dynamic. The difference is how each
 target stores the links between them. (§3 covers the Connect flow.)
 
-| Aspect | nvmet | ioutgt |
+| Aspect | nvmet | iotgt |
 |---|---|---|
 | Graph | global, mutable configfs tree | flattened at startup, split per process |
 | Port ↔ subsystem link | symlink `ports/<id>/subsystems/<nqn>` (`nvmet_port_subsys_allow_link`), live | the JSON `ports[].subsystems` list; `build_port` freezes it into `PortConfig`: an immutable NQN → `Arc<Subsystem>` map, read-only on every queue thread |
-| Multiple ports | one kernel, many ports | one process per port (`ioutgt::harness::fork_per_port`) |
+| Multiple ports | one kernel, many ports | one process per port (`iotgt::harness::fork_per_port`) |
 | Hosts | `nvmet_host` objects symlinked into `allowed_hosts` | plain strings in `allowed_hosts` |
 | Subsystem | config object with a `ctrls` list | immutable identity (NQN, serial, model, ACL) around one mutable part: the versioned namespace table |
 | Controller | one kref-counted `nvmet_ctrl` | three pieces split by which thread sees them (diagram) |
@@ -258,10 +258,10 @@ controller -----------+
   +- IoState x N       NsCache                (one per IO connection)
 ```
 
-The `Registry` (`ioutgt-nvme/src/registry.rs`) is the cross-thread
+The `Registry` (`iotgt-nvme/src/registry.rs`) is the cross-thread
 record. It runs at control-plane rate, so a mutex is fine, and it names
 the subsystem by NQN string to stay protocol-neutral. `AdminState` and
-`IoState` live in `ConnCtx` (`ioutgt-nvme/src/dispatch.rs`) as plain
+`IoState` live in `ConnCtx` (`iotgt-nvme/src/dispatch.rs`) as plain
 `Cell`/`RefCell` state on their own thread, plus a clone of the
 controller's `Liveness` (relaxed atomics, touched on the control and
 timer paths only, never per command). No cross-thread teardown command
@@ -290,7 +290,7 @@ are enforced.
 
 ---
 
-## Summary: what ioutgt does differently on purpose
+## Summary: what iotgt does differently on purpose
 
 1. **Task per tag, not a state machine.** NVMe's bounded CID space turns
    "one async task per request" into a preallocation strategy. This is

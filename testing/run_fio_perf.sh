@@ -1,17 +1,17 @@
 #!/bin/bash
 # run_fio_perf.sh — one-shot two-NIC fio perf run for a chosen target+transport.
 #
-# Drives the full lifecycle of an ioutgt-nvme/testing/two_nic/realwire_*.sh driver in one
+# Drives the full lifecycle of an iotgt-nvme/testing/two_nic/realwire_*.sh driver in one
 # command instead of typing the seven phases by hand:
 #
 #   up -> start -> connect -> fio_perf -> disconnect -> stop -> down
 #
 # The target and transport pick the driver and per-verb selector:
 #
-#   ioutgt|nvmet + tcp   -> two_nic/realwire_tcp.sh   <target>
-#   ioutgt|nvmet + rdma  -> two_nic/realwire_rdma.sh  <target>
-#   ioutgt_nvmet + tcp   -> two_nic/realwire_tcp.sh   (no selector: BOTH, A/B)
-#   ioutgt_nvmet + rdma  -> two_nic/realwire_rdma.sh  (no selector: BOTH, A/B)
+#   iotgt|nvmet + tcp   -> two_nic/realwire_tcp.sh   <target>
+#   iotgt|nvmet + rdma  -> two_nic/realwire_rdma.sh  <target>
+#   iotgt_nvmet + tcp   -> two_nic/realwire_tcp.sh   (no selector: BOTH, A/B)
+#   iotgt_nvmet + rdma  -> two_nic/realwire_rdma.sh  (no selector: BOTH, A/B)
 #   spdk         + tcp   -> two_nic/realwire_spdk.sh  spdk   (TRANSPORT=tcp)
 #   spdk         + rdma  -> two_nic/realwire_spdk.sh  spdk   (TRANSPORT=rdma)
 #
@@ -21,10 +21,10 @@
 # run); any other variable you export wins. Run under sudo -E so env reaches the
 # driver:
 #
-#   sudo -E ./ioutgt-nvme/testing/run_fio_perf.sh ioutgt rdma
-#   sudo -E ./ioutgt-nvme/testing/run_fio_perf.sh ioutgt_nvmet rdma  # ioutgt + nvmet A/B
+#   sudo -E ./iotgt-nvme/testing/run_fio_perf.sh iotgt rdma
+#   sudo -E ./iotgt-nvme/testing/run_fio_perf.sh iotgt_nvmet rdma  # iotgt + nvmet A/B
 #   FIO_RW=randwrite FIO_BS=4k NIC_T=mlx5p1 NIC_I=mlx5p2 \
-#       sudo -E ./ioutgt-nvme/testing/run_fio_perf.sh spdk rdma
+#       sudo -E ./iotgt-nvme/testing/run_fio_perf.sh spdk rdma
 #
 # On a mid-sequence failure or Ctrl-C, a best-effort teardown
 # (disconnect -> stop -> down) runs so the box is not left with a dangling
@@ -34,12 +34,12 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-usage: sudo -E $0 <ioutgt|nvmet|ioutgt_nvmet|spdk> <tcp|rdma>
+usage: sudo -E $0 <iotgt|nvmet|iotgt_nvmet|spdk> <tcp|rdma>
 
 Runs up -> start -> connect -> fio_perf -> disconnect -> stop -> down against
 the matching two_nic/realwire_*.sh driver. Both parameters are required.
 
-ioutgt_nvmet runs ioutgt AND nvmet back-to-back on the same wire (the driver's
+iotgt_nvmet runs iotgt AND nvmet back-to-back on the same wire (the driver's
 A/B comparison); the other targets run just that one.
 
 Test knobs (FIO_RW/FIO_BS/FIO_QD/FIO_JOBS/FIO_SECS, NIC_T/NIC_I, *_BACKEND,
@@ -68,25 +68,25 @@ esac
 export TRANSPORT="$TRANSPORT_ARG"
 
 # Resolve driver + selector from (target, transport). spdk uses one driver for
-# both fabrics (via TRANSPORT); ioutgt/nvmet pick the fabric-specific driver.
+# both fabrics (via TRANSPORT); iotgt/nvmet pick the fabric-specific driver.
 case "$TARGET" in
-    ioutgt | nvmet | ioutgt_nvmet)
+    iotgt | nvmet | iotgt_nvmet)
         case "$TRANSPORT_ARG" in
             tcp)  DRIVER=realwire_tcp.sh ;;
             rdma) DRIVER=realwire_rdma.sh ;;
         esac
-        # ioutgt_nvmet -> no selector, so the driver runs BOTH targets
-        # back-to-back (its TARGET_KINDS "ioutgt nvmet") on the same wire.
-        if [ "$TARGET" = ioutgt_nvmet ]; then SEL=""; else SEL="$TARGET"; fi
+        # iotgt_nvmet -> no selector, so the driver runs BOTH targets
+        # back-to-back (its TARGET_KINDS "iotgt nvmet") on the same wire.
+        if [ "$TARGET" = iotgt_nvmet ]; then SEL=""; else SEL="$TARGET"; fi
         ;;
     spdk)
         SEL=spdk
         DRIVER=realwire_spdk.sh
         ;;
-    *) echo "invalid target: $TARGET (want ioutgt|nvmet|ioutgt_nvmet|spdk)" >&2; usage >&2; exit 2 ;;
+    *) echo "invalid target: $TARGET (want iotgt|nvmet|iotgt_nvmet|spdk)" >&2; usage >&2; exit 2 ;;
 esac
 
-# Per-verb selector args: a single target, or none — ioutgt_nvmet passes no
+# Per-verb selector args: a single target, or none — iotgt_nvmet passes no
 # selector so the driver acts on both targets (an empty "$SEL" would otherwise
 # be a distinct, invalid empty argument).
 if [ -n "$SEL" ]; then sel_args=("$SEL"); else sel_args=(); fi

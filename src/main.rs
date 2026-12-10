@@ -1,14 +1,14 @@
-//! ioutgt-nvme — io_uring-based NVMe target binary (NVMe/TCP or NVMe/RDMA).
+//! iotgt-nvme — io_uring-based NVMe target binary (NVMe/TCP or NVMe/RDMA).
 //!
-//! Runs on the shared `ioutgt::harness` queue-thread pool (admin thread + N IO
+//! Runs on the shared `iotgt::harness` queue-thread pool (admin thread + N IO
 //! threads, CPU-pinned), with the runtime control socket (`ctl`/`list`/`stat`
 //! served by the harness with the NVMe ops). `--transport` picks the wire
 //! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`) are
 //! rejected with RDMA.
 
-use ioutgt::harness::client::ctl;
-use ioutgt_nvme::client::{list_target, stat_target};
-use ioutgt_nvme::config;
+use iotgt::harness::client::ctl;
+use iotgt_nvme::client::{list_target, stat_target};
+use iotgt_nvme::config;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -70,7 +70,7 @@ struct Args {
     /// Per-IO-queue data-buffer pool size in MiB. Slots lease their
     /// read/write buffers from this shared arena on demand (4 KiB grain);
     /// deliberately smaller than depth × MDTS. Default 8 MiB.
-    #[arg(long, default_value_t = ioutgt::engine::pool::DEFAULT_POOL_MB)]
+    #[arg(long, default_value_t = iotgt::engine::pool::DEFAULT_POOL_MB)]
     queue_buf_mb: usize,
 
     /// Per-CONNECTION receive-ring size in MiB for zero-copy receive; 0 = off
@@ -86,7 +86,7 @@ struct Args {
     idle_teardown_secs: u64,
 
     /// NVM subsystem NQN.
-    #[arg(long, default_value = "nqn.2026-06.io.ioutgt:test")]
+    #[arg(long, default_value = "nqn.2026-06.io.iotgt:test")]
     subsys_nqn: String,
 
     /// Memory/null-backend namespace size in MiB.
@@ -116,13 +116,13 @@ struct Args {
 
 /// Default control-socket path, shared by the target and every
 /// ctl-style subcommand so out of the box the clients dial the socket
-/// the server actually binds: `$XDG_RUNTIME_DIR/ioutgt.sock` (tcp) or
-/// `ioutgt-rdma.sock` (rdma) — a per-user 0700 directory, no squatting, no
+/// the server actually binds: `$XDG_RUNTIME_DIR/iotgt.sock` (tcp) or
+/// `iotgt-rdma.sock` (rdma) — a per-user 0700 directory, no squatting, no
 /// cross-user access — falling back to `/tmp/` where XDG_RUNTIME_DIR is unset.
 fn default_control_socket(transport: Transport) -> std::path::PathBuf {
     let name = match transport {
-        Transport::Tcp => "ioutgt.sock",
-        Transport::Rdma => "ioutgt-rdma.sock",
+        Transport::Tcp => "iotgt.sock",
+        Transport::Rdma => "iotgt-rdma.sock",
     };
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => std::path::Path::new(&dir).join(name),
@@ -254,32 +254,32 @@ fn main() -> std::io::Result<()> {
     cfg.proto.io_queue_size = args.io_queue_size;
     cfg.proto.recv_buf_bytes = args.recv_buf_mb.saturating_mul(1024 * 1024);
     cfg.proto.subsystems[0].namespaces[0].backend = match args.backend.as_str() {
-        "memory" => ioutgt::control::config::BackendConfig::Memory {
+        "memory" => iotgt::control::config::BackendConfig::Memory {
             size_mb: args.mem_size_mb,
         },
-        "null" => ioutgt::control::config::BackendConfig::Null {
+        "null" => iotgt::control::config::BackendConfig::Null {
             size_mb: args.mem_size_mb,
         },
-        path => ioutgt::control::config::BackendConfig::File { path: path.into() },
+        path => iotgt::control::config::BackendConfig::File { path: path.into() },
     };
     // The config file owns the target model (listen + subsystems,
     // replacing the flag-built ones); engine flags above still apply.
     if let Some(path) = &args.config {
         let transport_type = match args.transport {
-            Transport::Tcp => ioutgt_nvme::subsystem::TransportType::Tcp,
-            Transport::Rdma => ioutgt_nvme::subsystem::TransportType::Rdma,
+            Transport::Tcp => iotgt_nvme::subsystem::TransportType::Tcp,
+            Transport::Rdma => iotgt_nvme::subsystem::TransportType::Rdma,
         };
         config::apply_file(&mut cfg, path, transport_type)?;
     }
     let (addr, name) = match args.transport {
-        Transport::Tcp => (ioutgt_nvme::tcp::spawn_target(cfg)?, "ioutgt"),
+        Transport::Tcp => (iotgt_nvme::tcp::spawn_target(cfg)?, "iotgt"),
         #[cfg(feature = "rdma")]
-        Transport::Rdma => (ioutgt_nvme::rdma::spawn_target(cfg)?, "ioutgt-nvme-rdma"),
+        Transport::Rdma => (iotgt_nvme::rdma::spawn_target(cfg)?, "iotgt-nvme-rdma"),
         // `validate` exits before we get here without the feature.
         #[cfg(not(feature = "rdma"))]
         Transport::Rdma => unreachable!("rejected by validate"),
     };
-    ioutgt::harness::announce_listening(name, addr);
+    iotgt::harness::announce_listening(name, addr);
     // The target runs on its own threads; park the main thread.
     loop {
         std::thread::park();

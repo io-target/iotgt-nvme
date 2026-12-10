@@ -130,7 +130,7 @@ pub struct RspCapsule {
 pub struct DataPdu {
     pub hdr: CommonHeader,
     pub cid: U16,
-    /// Transfer tag (ioutgt: the command slot index).
+    /// Transfer tag (iotgt: the command slot index).
     pub ttag: U16,
     pub data_offset: U32,
     pub data_length: U32,

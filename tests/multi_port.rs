@@ -13,11 +13,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{backing_file, connect_cqe, connect_status};
-use ioutgt_nvme::status;
+use iotgt_nvme::status;
 
-const NQN_A: &str = "nqn.2026-06.io.ioutgt:port-a";
-const NQN_B: &str = "nqn.2026-06.io.ioutgt:port-b";
-const NQN_SHARED: &str = "nqn.2026-06.io.ioutgt:shared";
+const NQN_A: &str = "nqn.2026-06.io.iotgt:port-a";
+const NQN_B: &str = "nqn.2026-06.io.iotgt:port-b";
+const NQN_SHARED: &str = "nqn.2026-06.io.iotgt:shared";
 
 #[test]
 fn two_ports_two_processes_disjoint_subsystems() {
@@ -50,7 +50,7 @@ fn two_ports_two_processes_disjoint_subsystems() {
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ioutgt-nvme"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_iotgt-nvme"))
         .arg("--config")
         .arg(&config)
         .args(["--no-pin", "--io-threads", "1"])
@@ -61,7 +61,7 @@ fn two_ports_two_processes_disjoint_subsystems() {
         .spawn()
         .expect("spawn target binary");
 
-    // Both processes announce "ioutgt listening on <addr>" on stderr —
+    // Both processes announce "iotgt listening on <addr>" on stderr —
     // one line from the foreground port, one from the forked port.
     let stderr = child.stderr.take().expect("piped");
     let (tx, rx) = mpsc::channel::<SocketAddr>();
@@ -116,7 +116,7 @@ fn two_ports_two_processes_disjoint_subsystems() {
     let cqe_b = connect_cqe(addr_b, NQN_SHARED);
     assert_eq!(cqe_a.status.get() >> 1, status::SUCCESS);
     assert_eq!(cqe_b.status.get() >> 1, status::SUCCESS);
-    let boundary = u32::from(ioutgt_nvme::registry::CNTLID_MAX / 2);
+    let boundary = u32::from(iotgt_nvme::registry::CNTLID_MAX / 2);
     let (cntlid_a, cntlid_b) = (cqe_a.result.get() & 0xFFFF, cqe_b.result.get() & 0xFFFF);
     assert!(
         (1..=boundary).contains(&cntlid_a),

@@ -1,12 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: ioutgt NVMe/TCP traffic-based keep-alive (CTRATT.TBKAS)
+# vmtest-desc: iotgt NVMe/TCP traffic-based keep-alive (CTRATT.TBKAS)
 # vmtest-requires: root nvme-cli
 #
 # Guest-side traffic-based keep-alive (CTRATT.TBKAS) check against an
-# ioutgt target on the host. Self-contained: run it by path, e.g.
+# iotgt target on the host. Self-contained: run it by path, e.g.
 #
-#   ioutgt-nvme/testing/run_interop.sh "$PWD/ioutgt-nvme/testing/vmtest/ioutgt_tbkas.sh"
+#   iotgt-nvme/testing/run_interop.sh "$PWD/iotgt-nvme/testing/vmtest/iotgt_tbkas.sh"
 #
 # Connects with a deliberately short KATO so the target's expiry window
 # (2*KATO + one liveness tick) is far shorter than the IO phase: if IO
@@ -18,14 +18,14 @@ set -eu
 vt_require_root
 vt_install_trap
 
-ADDR="${IOUTGT_ADDR:-10.0.2.2}"
-PORT="${IOUTGT_PORT:-$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/ioutgt_port" 2>/dev/null || echo 4420)}"
-NQN="${IOUTGT_NQN:-nqn.2026-06.io.ioutgt:test}"
+ADDR="${IOTGT_ADDR:-10.0.2.2}"
+PORT="${IOTGT_PORT:-$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/iotgt_port" 2>/dev/null || echo 4420)}"
+NQN="${IOTGT_NQN:-nqn.2026-06.io.iotgt:test}"
 
 # KATO=1s -> target expiry at 2*1000 + 500ms tick = 2.5s of silence.
-KATO_S="${IOUTGT_TBKAS_KATO:-1}"
+KATO_S="${IOTGT_TBKAS_KATO:-1}"
 # Well past several expiry windows.
-PHASE_S="${IOUTGT_TBKAS_PHASE:-20}"
+PHASE_S="${IOTGT_TBKAS_PHASE:-20}"
 
 vt_require_module nvme_tcp
 vt_require_cmd nvme
@@ -34,7 +34,7 @@ vt_require_cmd nvme
 # prints": the guest also has a QEMU-emulated PCI NVMe, so that picks the
 # wrong disk whenever the fabrics controller is not last (nvme9 sorting
 # after nvme10, or a controller left over from an earlier test). Driving
-# the PCI namespace would leave the ioutgt controller idle -- and an idle
+# the PCI namespace would leave the iotgt controller idle -- and an idle
 # host still sends Keep Alives, so the test would pass without ever
 # exercising traffic-based keep-alive.
 tbkas_ns() {
@@ -62,7 +62,7 @@ tbkas_assert_no_reset() {
     vt_log "$what: controller undisturbed"
 }
 
-ioutgt_run_tbkas() {
+iotgt_run_tbkas() {
     nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
 
     vt_log "nvme connect --keep-alive-tmo=$KATO_S --nr-io-queues=2"
@@ -123,7 +123,7 @@ ioutgt_run_tbkas() {
 
     nvme disconnect -n "$NQN" >/dev/null || vt_die "nvme disconnect failed"
     vt_log "disconnect ok"
-    vt_pass "ioutgt TBKAS: advertised, IO traffic and idle KA both hold the controller"
+    vt_pass "iotgt TBKAS: advertised, IO traffic and idle KA both hold the controller"
 }
 
 # Runnable directly (vmtest run <path>) and still sourceable as a library
@@ -131,5 +131,5 @@ ioutgt_run_tbkas() {
 # An `if` (not `&&`) so a false test cannot return 1 into a sourcing
 # script's `set -e`.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    ioutgt_run_tbkas
+    iotgt_run_tbkas
 fi

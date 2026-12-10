@@ -1,6 +1,6 @@
-//! The NVMe target on the `ioutgt` library: the sans-IO protocol codec,
+//! The NVMe target on the `iotgt` library: the sans-IO protocol codec,
 //! the target model, command execution, the NVMe/TCP and NVMe/RDMA
-//! transports, and the modules the `ioutgt-nvme` binary is built from.
+//! transports, and the modules the `iotgt-nvme` binary is built from.
 //!
 //! The codec modules — [`spec`], [`pdu`], [`identify`], [`fabrics`],
 //! [`status`], [`digest`] — are NVMe wire structures as `repr(C)`
@@ -15,12 +15,12 @@
 //! [`io`], [`controller`], [`liveness`] — are the transport-independent
 //! NVMe target: admin/IO command handling, the CC/CSTS register machine
 //! and controller liveness (keep-alive, TBKAS, IO queues following their
-//! controller), layered on the engine (`ioutgt::engine`) and the
+//! controller), layered on the engine (`iotgt::engine`) and the
 //! structural model ([`subsystem`] tables, controller [`registry`]). They
 //! mirror the role of `core.c`/`nvmet.h` in the Linux kernel nvmet target.
 //!
 //! The target modules — [`config`], [`nvmet`], [`target`], [`client`] —
-//! are the NVMe side of the protocol-neutral `ioutgt::harness`: the
+//! are the NVMe side of the protocol-neutral `iotgt::harness`: the
 //! configuration ([`NvmeConfig`](config::NvmeConfig) in the harness's
 //! [`TargetConfig`]) and its nvmetcli-format loader, the port model and
 //! control ops both transports share, qid → queue-thread routing, and the
@@ -59,7 +59,7 @@ pub use config::TargetConfig;
 /// Maximum data transfer size (MDTS): 2^5 x 4 KiB pages = 128 KiB,
 /// matching the `mdts = 5` we advertise. Read/write transfers are
 /// validated against this.
-pub const MDTS_BYTES: u32 = ioutgt::engine::pool::MAX_TRANSFER_BYTES;
+pub const MDTS_BYTES: u32 = iotgt::engine::pool::MAX_TRANSFER_BYTES;
 
 /// Cap on admin-command response data staged in a slot (identify/log
 /// pages). The admin pool is sized `depth × ADMIN_DATA_MAX` so admin

@@ -7,11 +7,11 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN};
-use ioutgt_nvme::spec;
+use iotgt_nvme::spec;
 
 /// Names (from `/proc/self/task/*/comm`) of the queue-thread pool —
-/// `ioutgt-admin` plus `ioutgt-io<N>`, excluding the always-present
-/// `ioutgt-control` thread.
+/// `iotgt-admin` plus `iotgt-io<N>`, excluding the always-present
+/// `iotgt-control` thread.
 fn pool_thread_names() -> Vec<String> {
     let mut names = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
@@ -20,7 +20,7 @@ fn pool_thread_names() -> Vec<String> {
     for entry in entries.flatten() {
         if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
             let name = comm.trim();
-            if name == "ioutgt-admin" || name.starts_with("ioutgt-io") {
+            if name == "iotgt-admin" || name.starts_with("iotgt-io") {
                 names.push(name.to_string());
             }
         }
@@ -53,12 +53,12 @@ fn connect_admin(addr: std::net::SocketAddr) -> Client {
 
 #[test]
 fn pool_reclaimed_after_idle_then_respawned() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
     // Short grace so the test is fast (production default is 30s).
     config.idle_teardown = Some(Duration::from_millis(500));
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     assert!(
         pool_thread_names().is_empty(),
@@ -72,7 +72,7 @@ fn pool_reclaimed_after_idle_then_respawned() {
         let up = wait_for_pool(3, Duration::from_secs(5));
         assert_eq!(up.len(), 3, "pool not fully up after connect: {up:?}");
         assert!(
-            up.contains(&"ioutgt-admin".to_string()),
+            up.contains(&"iotgt-admin".to_string()),
             "admin missing: {up:?}"
         );
         // _admin drops here → connection closes → active count → 0.
@@ -87,7 +87,7 @@ fn pool_reclaimed_after_idle_then_respawned() {
     let up = wait_for_pool(3, Duration::from_secs(5));
     assert_eq!(up.len(), 3, "pool not respawned after reconnect: {up:?}");
     assert!(
-        up.contains(&"ioutgt-admin".to_string()),
+        up.contains(&"iotgt-admin".to_string()),
         "admin missing after respawn: {up:?}"
     );
 }

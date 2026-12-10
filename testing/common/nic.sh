@@ -2,16 +2,16 @@
 # Sourced by common.sh (not a standalone script).
 
 # ===== NIC perf tuning (target NIC = $TUNE_NIC, in net namespace $TUNE_NS) =====
-# Align a target NIC's RX/TX queue IRQs with ioutgt's io-threads. Reusable by
+# Align a target NIC's RX/TX queue IRQs with iotgt's io-threads. Reusable by
 # any driver: set TUNE_NIC and TUNE_NS ("" = root netns, e.g. a single-NIC box)
-# plus IOUTGT_BIN / IOUTGT_SOCK / IOUTGT_PORT. /proc/irq, /proc/interrupts,
-# /proc/sys, taskset and `ioutgt ctl` are global; only NIC sysfs/ethtool ops go
+# plus IOTGT_BIN / IOTGT_SOCK / IOTGT_PORT. /proc/irq, /proc/interrupts,
+# /proc/sys, taskset and `iotgt ctl` are global; only NIC sysfs/ethtool ops go
 # through the namespace (via nic_exec).
 
-# True when an ioutgt control socket + binary are configured — the per-queue
-# tuners introspect placement via `ioutgt list`, so they are ioutgt-only and
+# True when an iotgt control socket + binary are configured — the per-queue
+# tuners introspect placement via `iotgt list`, so they are iotgt-only and
 # no-op for nvmet/SPDK targets (which have no control socket).
-ioutgt_ctl_ready() { [ -n "${IOUTGT_SOCK:-}" ] && [ -n "${IOUTGT_BIN:-}" ]; }
+iotgt_ctl_ready() { [ -n "${IOTGT_SOCK:-}" ] && [ -n "${IOTGT_BIN:-}" ]; }
 
 # Run a NIC-side command (ethtool, /sys/class/net writes) in $TUNE_NS.
 nic_exec() { if [ -n "${TUNE_NS:-}" ]; then ip netns exec "$TUNE_NS" "$@"; else "$@"; fi; }
@@ -90,7 +90,7 @@ nic_clear_ntuple() {
 # it adopts the value persisted by the last 'up' unless the user set
 # NR_QUEUES explicitly (NRQ_USER_SET, captured in common.sh).
 nrq_state_init() {
-    NRQ_STATE="${NRQ_STATE:-/tmp/ioutgt-realwire.nrq}"
+    NRQ_STATE="${NRQ_STATE:-/tmp/iotgt-realwire.nrq}"
     if [ -z "$NRQ_USER_SET" ] && [ -f "$NRQ_STATE" ]; then
         NR_QUEUES="$(cat "$NRQ_STATE")"
     fi
@@ -132,7 +132,7 @@ nic_size_queues() {
         fi
         echo "$NR_QUEUES" > "$NRQ_STATE"
     else
-        # Auto-size from the NIC's current channels so ioutgt's --io-threads
+        # Auto-size from the NIC's current channels so iotgt's --io-threads
         # matches the NIC channel count (no retune; the NIC drives the count).
         NR_QUEUES="$(nic_default_queues "$nic")"
         echo "$NR_QUEUES" > "$NRQ_STATE"
@@ -230,12 +230,12 @@ iothread_cpu() {
     echo "$irqcpu"
 }
 
-# Converge $TUNE_NIC's rx/tx queue IRQs and ioutgt's io-thread CPUs. Run AFTER
+# Converge $TUNE_NIC's rx/tx queue IRQs and iotgt's io-thread CPUs. Run AFTER
 # connect: the queue-thread pool spawns lazily on the first connection and
-# `ioutgt list` reports each IO queue's pthread tid + full online CPU group only
+# `iotgt list` reports each IO queue's pthread tid + full online CPU group only
 # once it is connected. Per NIC queue i (== qid i+1 == io-thread i):
 #   1. push the io-thread's whole CPU group onto the queue's rx/tx IRQ
-#      smp_affinity (NIC follows ioutgt -- a no-op on a managed/read-only IRQ);
+#      smp_affinity (NIC follows iotgt -- a no-op on a managed/read-only IRQ);
 #   2. read the rx/tx IRQ *effective* affinity, then taskset the io-thread (by
 #      tid) to the IRQ CPU's HT SIBLING -- a different logical CPU on the same
 #      physical core, NOT the IRQ CPU itself: co-locating io-thread and RX
@@ -252,19 +252,19 @@ iothread_cpu() {
 # The RDMA sibling of tune_target_nic: converge the mlx5 completion-vector
 # IRQs with the pinned io-threads. RoCE traffic never touches the netdev RX
 # queues, so the TCP tuner's ntuple/XPS/RPS/channel steps are no-ops here;
-# what decides locality is the CQ's completion vector — ioutgt-nvme (rdma)
+# what decides locality is the CQ's completion vector — iotgt-nvme (rdma)
 # creates each queue's CQ on vector = qid, whose EQ fires the IRQ labeled
 # "mlx5_comp<qid>@pci:<bdf>" (nic_queue_irqs' mlx5 fallback). Per connected IO
 # queue: push the io-thread's CPU group onto that IRQ, then place the
 # io-thread on the IRQ CPU's HT sibling (same policy/helpers as the TCP tuner).
 tune_target_rdma() {
     [ -n "${TUNE_NIC:-}" ] || { echo "   (TUNE_NIC unset; skipping IRQ affinity sync)"; return 0; }
-    # This tuner reads ioutgt's control socket for per-queue placement, so it only
-    # applies to an ioutgt target — skip it for nvmet/SPDK (no control socket).
-    ioutgt_ctl_ready || { echo "   (no ioutgt control socket; RDMA IRQ tuning is ioutgt-only, skipping)"; return 0; }
+    # This tuner reads iotgt's control socket for per-queue placement, so it only
+    # applies to an iotgt target — skip it for nvmet/SPDK (no control socket).
+    iotgt_ctl_ready || { echo "   (no iotgt control socket; RDMA IRQ tuning is iotgt-only, skipping)"; return 0; }
     command -v jq >/dev/null 2>&1 || { echo "   (jq not found; skipping IRQ affinity sync)"; return 0; }
     local json rows
-    json="$("$IOUTGT_BIN" ctl --socket "$IOUTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null || true)"
+    json="$("$IOTGT_BIN" ctl --socket "$IOTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null || true)"
     rows="$(printf '%s' "$json" \
         | jq -r '.data.controllers[]?.queues[]? | select(.qid >= 1) | "\(.qid) \(.tid) \(.cpus) \(.group_cpus)"' \
             2>/dev/null | sort -n -u || true)"
@@ -272,7 +272,7 @@ tune_target_rdma() {
         echo "   (no connected IO queues; run 'connect' first)"; return 0
     fi
     systemctl stop irqbalance 2>/dev/null || true
-    echo ">> converging $TUNE_NIC comp-vector IRQ affinity <-> ioutgt io-threads"
+    echo ">> converging $TUNE_NIC comp-vector IRQ affinity <-> iotgt io-threads"
     local qid tid cpus group irqs irq combo eff pushed irqcpu iocpu
     while read -r qid tid cpus group; do
         [ -n "$qid" ] || continue
@@ -309,12 +309,12 @@ EOF
 
 tune_target_nic() {
     [ -n "${TUNE_NIC:-}" ] || { echo "   (TUNE_NIC unset; skipping IRQ affinity sync)"; return 0; }
-    # This tuner reads ioutgt's control socket for per-queue placement, so it only
-    # applies to an ioutgt target — skip it for nvmet/SPDK (no control socket).
-    ioutgt_ctl_ready || { echo "   (no ioutgt control socket; NIC IRQ tuning is ioutgt-only, skipping)"; return 0; }
+    # This tuner reads iotgt's control socket for per-queue placement, so it only
+    # applies to an iotgt target — skip it for nvmet/SPDK (no control socket).
+    iotgt_ctl_ready || { echo "   (no iotgt control socket; NIC IRQ tuning is iotgt-only, skipping)"; return 0; }
     command -v jq >/dev/null 2>&1 || { echo "   (jq not found; skipping IRQ affinity sync)"; return 0; }
     local json rows
-    json="$("$IOUTGT_BIN" ctl --socket "$IOUTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null || true)"
+    json="$("$IOTGT_BIN" ctl --socket "$IOTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null || true)"
     # qid, tid, active CPU, full online CPU group (cpulist), peer ip:port.
     rows="$(printf '%s' "$json" \
         | jq -r '.data.controllers[]?.queues[]? | select(.qid >= 1) | "\(.qid) \(.tid) \(.cpus) \(.group_cpus) \(.peer)"' \
@@ -323,7 +323,7 @@ tune_target_nic() {
         echo "   (no connected IO queues; run 'connect' first)"; return 0
     fi
     systemctl stop irqbalance 2>/dev/null || true
-    echo ">> converging $TUNE_NIC queue IRQ affinity <-> ioutgt io-threads"
+    echo ">> converging $TUNE_NIC queue IRQ affinity <-> iotgt io-threads"
     local qid tid cpus group peer sport nicq irqs irq combo eff pushed xcpu xps irqcpu iocpu
     while read -r qid tid cpus group peer; do
         [ -n "$qid" ] || continue
@@ -390,7 +390,7 @@ EOF
         nicq=$((qid - 1)); sport="${peer##*:}"
         case "$sport" in ''|*[!0-9]*) echo "   q$nicq: no peer port ($peer); skipped"; continue ;; esac
         if nic_exec ethtool -N "$TUNE_NIC" flow-type tcp4 \
-                src-port "$sport" dst-port "$IOUTGT_PORT" action "$nicq" >/dev/null 2>&1; then
+                src-port "$sport" dst-port "$IOTGT_PORT" action "$nicq" >/dev/null 2>&1; then
             echo "   q$nicq: src-port $sport -> rx queue $nicq (hardware)"
         else
             echo "   q$nicq: ntuple rule (src-port $sport) rejected"
@@ -429,18 +429,18 @@ mq_debug_dir() {
 tune_initiator_tcp() {
     [ -n "${TUNE_NIC_INI:-}" ] ||
         { echo "   (TUNE_NIC_INI unset; skipping initiator RX steering)"; return 0; }
-    # Steers RX by ioutgt's per-queue peer ports (needs its control socket + NQN),
-    # so it only applies to an ioutgt target — skip for nvmet/SPDK.
-    { ioutgt_ctl_ready && [ -n "${IOUTGT_NQN:-}" ]; } ||
-        { echo "   (no ioutgt control socket; initiator RX steering is ioutgt-only, skipping)"; return 0; }
+    # Steers RX by iotgt's per-queue peer ports (needs its control socket + NQN),
+    # so it only applies to an iotgt target — skip for nvmet/SPDK.
+    { iotgt_ctl_ready && [ -n "${IOTGT_NQN:-}" ]; } ||
+        { echo "   (no iotgt control socket; initiator RX steering is iotgt-only, skipping)"; return 0; }
     command -v jq >/dev/null 2>&1 ||
         { echo "   (jq not found; skipping initiator RX steering)"; return 0; }
     local rows dev mqdir
-    rows="$("$IOUTGT_BIN" ctl --socket "$IOUTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null \
+    rows="$("$IOTGT_BIN" ctl --socket "$IOTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null \
         | jq -r '.data.controllers[]?.queues[]? | select(.qid >= 1) | "\(.qid) \(.peer)"' \
             2>/dev/null | sort -n -u || true)"
     [ -n "$rows" ] || { echo "   (no connected IO queues; run 'connect' first)"; return 0; }
-    dev="$(find_dev "$IOUTGT_NQN" || true)"
+    dev="$(find_dev "$IOTGT_NQN" || true)"
     mqdir="$([ -n "$dev" ] && mq_debug_dir "$dev" || true)"
     [ -n "$mqdir" ] ||
         { echo "   (no blk-mq debugfs map for ${dev:-?}; skipping initiator RX steering)"; return 0; }
@@ -468,7 +468,7 @@ tune_initiator_tcp() {
         [ -n "$rxcpu" ] || { echo "   q$nicq: empty hctx$nicq CPU set; skipped"; continue; }
         echo "$rxcpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
         if ini_exec ethtool -N "$TUNE_NIC_INI" flow-type tcp4 \
-                src-port "$IOUTGT_PORT" dst-port "$sport" action "$nicq" >/dev/null 2>&1; then
+                src-port "$IOTGT_PORT" dst-port "$sport" action "$nicq" >/dev/null 2>&1; then
             echo "   q$nicq: dst-port $sport -> rx queue $nicq, irq$irq -> cpu $rxcpu (hctx $(echo $hcpus | tr ' ' ','))"
         else
             echo "   q$nicq: ntuple rule (dst-port $sport) rejected"
@@ -523,25 +523,25 @@ tune_initiator_rdma() {
     done
 }
 
-# Show, per IO queue, the io-thread's LIVE affinity (from `ioutgt list`) beside
+# Show, per IO queue, the io-thread's LIVE affinity (from `iotgt list`) beside
 # its $TUNE_NIC RX IRQ effective CPU, with the separation verdict (OK = io-thread
 # on a different logical CPU than its RX IRQ; SAME-CPU = the capping
-# co-location). Reads only globals (/proc/irq, /proc/interrupts, ioutgt ctl).
+# co-location). Reads only globals (/proc/irq, /proc/interrupts, iotgt ctl).
 # With TUNE_COMP_VECTOR=1 (the RDMA driver), a queue's IRQ index is its CQ
 # completion vector (= qid, the mlx5_comp<qid> IRQ); default (TCP) is the
 # netdev channel (= qid-1).
 tune_status() {
     [ -n "${TUNE_NIC:-}" ] || return 0
-    # Live IRQ-vs-io-thread affinity readout reads ioutgt's control socket; it
-    # only applies to an ioutgt target — skip for nvmet/SPDK.
-    ioutgt_ctl_ready || return 0
+    # Live IRQ-vs-io-thread affinity readout reads iotgt's control socket; it
+    # only applies to an iotgt target — skip for nvmet/SPDK.
+    iotgt_ctl_ready || return 0
     local what="queue"
     [ "${TUNE_COMP_VECTOR:-0}" = 1 ] && what="comp-vector"
-    echo "== $TUNE_NIC $what IRQ vs ioutgt io-thread (live) affinity =="
+    echo "== $TUNE_NIC $what IRQ vs iotgt io-thread (live) affinity =="
     # `is-active` exits non-zero (and still prints the state) when not running.
     echo "  irqbalance: $(systemctl is-active irqbalance 2>/dev/null || true)"
     local rows
-    rows="$("$IOUTGT_BIN" ctl --socket "$IOUTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null \
+    rows="$("$IOTGT_BIN" ctl --socket "$IOTGT_SOCK" '{"op":"LIST_CONTROLLER"}' 2>/dev/null \
         | jq -r '.data.controllers[]?.queues[]? | select(.qid >= 1) | "\(.qid) \(.tid) \(.cpus) \(.group_cpus)"' \
             2>/dev/null | sort -n -u || true)"
     if [ -z "$rows" ]; then

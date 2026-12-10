@@ -5,23 +5,23 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use ioutgt_nvme::fabrics::{ConnectCommand, ConnectData};
-use ioutgt_nvme::pdu::{self, PduDecoder, PduKind};
-use ioutgt_nvme::{digest, spec};
+use iotgt_nvme::fabrics::{ConnectCommand, ConnectData};
+use iotgt_nvme::pdu::{self, PduDecoder, PduKind};
+use iotgt_nvme::{digest, spec};
 use zerocopy::{FromBytes, IntoBytes};
 
 fn start_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory("nqn.2026-06.io.ioutgt:test", 16);
+    let mut config = iotgt_nvme::config::single_memory("nqn.2026-06.io.iotgt:test", 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// Build the 64-byte Connect SQE + 1024-byte data for qid 0.
 fn connect_capsule(cid: u16) -> (spec::Sqe, ConnectData) {
     let mut cmd: ConnectCommand = zerocopy::FromZeros::new_zeroed();
     cmd.opcode = spec::admin_opcode::FABRICS;
-    cmd.fctype = ioutgt_nvme::fabrics::fctype::CONNECT;
+    cmd.fctype = iotgt_nvme::fabrics::fctype::CONNECT;
     cmd.cid.set(cid);
     cmd.qid.set(0);
     cmd.sqsize.set(31); // 32 entries, 0-based
@@ -31,7 +31,7 @@ fn connect_capsule(cid: u16) -> (spec::Sqe, ConnectData) {
 
     let mut data = ConnectData::zeroed();
     data.cntlid.set(0xFFFF);
-    let subnqn = b"nqn.2026-06.io.ioutgt:test";
+    let subnqn = b"nqn.2026-06.io.iotgt:test";
     data.subsysnqn[..subnqn.len()].copy_from_slice(subnqn);
     let hostnqn = b"nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555555";
     data.hostnqn[..hostnqn.len()].copy_from_slice(hostnqn);
@@ -56,7 +56,7 @@ fn handshake(stream: &mut TcpStream, want_hdgst: bool, want_ddgst: bool) -> (boo
     };
     assert_eq!(icresp.pfv.get(), pdu::PFV_1_0);
     assert_eq!(icresp.cpda, 0);
-    assert_eq!(icresp.maxdata.get(), ioutgt_nvme::tcp::MAX_H2C_DATA);
+    assert_eq!(icresp.maxdata.get(), iotgt_nvme::tcp::MAX_H2C_DATA);
     (
         icresp.digest & pdu::DIGEST_HDGST != 0,
         icresp.digest & pdu::DIGEST_DDGST != 0,
@@ -112,7 +112,7 @@ fn icreq_icresp_and_connect_pipeline() {
         assert_eq!(cqe.cid.get(), 0x77);
         assert_eq!(
             cqe.status.get() >> 1,
-            ioutgt_nvme::status::SUCCESS,
+            iotgt_nvme::status::SUCCESS,
             "connect status"
         );
         assert!(cqe.result.get() >= 1, "cntlid allocated");

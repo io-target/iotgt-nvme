@@ -19,7 +19,7 @@ SPDK_HUGEMEM="${SPDK_HUGEMEM:-2048}"     # MiB of 2M hugepages for DPDK/nvmf_tgt
 # where hugepages can't be reserved, set SPDK_EAL_EXTRA="--no-huge -s 512" to
 # run nvmf_tgt on regular memory (fine for TCP; RDMA wants hugepages).
 SPDK_EAL_EXTRA="${SPDK_EAL_EXTRA:-}"
-# Backend bdev type: aio (libaio over the file/bdev; maps like nvmet/ioutgt),
+# Backend bdev type: aio (libaio over the file/bdev; maps like nvmet/iotgt),
 # malloc[:MiB] (RAM — no BACKEND needed), uring (io_uring; needs SPDK built
 # --with-uring), or nvme:<PCI-BDF> (SPDK's userspace NVMe driver, the polled
 # fast path — unbinds that device from the kernel).
@@ -160,7 +160,7 @@ _spdk_bdev_json() {
 
 # spdk_start NQN PORT IP BACKEND — write the JSON startup config and launch one
 # nvmf_tgt with it (SPDK is the single target here, one subsystem). A re-'start'
-# while it is already up is a no-op. Same signature as nvmet_setup/ioutgt_start.
+# while it is already up is a no-op. Same signature as nvmet_setup/iotgt_start.
 spdk_start() {
     local nqn="$1" port="$2" ip="$3" backend="$4"
     [ -x "$SPDK_BIN" ] || {

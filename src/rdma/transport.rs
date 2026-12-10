@@ -11,7 +11,7 @@
 //! reaping) stays in [`run_conn`], invoked from `run_queue` on a queue thread.
 //! The cm_id crosses CM-thread → control-thread → queue-thread as `Send` data
 //! ([`RdmaRaw`]/[`RdmaConn`]); `cm::Identifier` is `Send + Sync` (librdmacm
-//! cm_id operations are thread-safe). The listener is `ioutgt::rdma`'s,
+//! cm_id operations are thread-safe). The listener is `iotgt::rdma`'s,
 //! admitting connect requests by the NVMe rule ([`NvmeAdmit`]).
 
 use std::io;
@@ -20,12 +20,12 @@ use std::sync::Arc;
 
 use crate::event::CtrlEvent;
 use crate::subsystem::TransportType;
-use ioutgt::backend::AnyBackend;
-use ioutgt::control::server::CtlOps;
-use ioutgt::engine::permit::ConnPermit;
-use ioutgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
-use ioutgt::rdma::listener::{RdmaListener, RdmaRaw};
-use ioutgt::uring::{QueueRuntime, RingConfig};
+use iotgt::backend::AnyBackend;
+use iotgt::control::server::CtlOps;
+use iotgt::engine::permit::ConnPermit;
+use iotgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
+use iotgt::rdma::listener::{RdmaListener, RdmaRaw};
+use iotgt::uring::{QueueRuntime, RingConfig};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::TargetConfig;
@@ -71,7 +71,7 @@ impl Transport for RdmaTransport {
         let (accept_tx, accept_rx) = mpsc::channel::<RdmaRaw<CmReq>>(ACCEPT_BACKLOG);
         let (ready_tx, ready_rx) = oneshot::channel::<io::Result<()>>();
         let cm_thread = std::thread::Builder::new()
-            .name("ioutgt-rdma-cm".into())
+            .name("iotgt-rdma-cm".into())
             .spawn(move || cm_thread_main(listen, accept_tx, ready_tx))
             .map_err(|e| io::Error::other(format!("spawn CM thread: {e}")))?;
         // Block bind until the CM thread reports its bind result (rxe GID retry

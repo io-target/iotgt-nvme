@@ -2,8 +2,8 @@
 
 This note explains the kernel networking knobs that decide which CPU
 handles an NVMe/TCP target's packets, and how the repo's tuning helpers
-use them. The helpers live in `ioutgt-nvme/testing/common/nic.sh` and run from the
-two-NIC drivers (`ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`).
+use them. The helpers live in `iotgt-nvme/testing/common/nic.sh` and run from the
+two-NIC drivers (`iotgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`).
 Measurements are in [`perf-notes.md`](perf-notes.md).
 
 ## The goal
@@ -164,7 +164,7 @@ different logical CPU on the same physical core, so they share L1/L2
 and the data stays warm.
 
 Measured 2026-06-23 (commit `b74055b`): bnxt_en 10GbE, one connection,
-64K, qd128, one ioutgt instance, only the io-thread moved:
+64K, qd128, one iotgt instance, only the io-thread moved:
 
 | io-thread vs its RX IRQ | 64K randwrite | 64K randread |
 |---|---|---|
@@ -180,10 +180,10 @@ separation is what matters.
 
 ## 6. What the repo's helpers do
 
-All helpers are in `ioutgt-nvme/testing/common/nic.sh`. The `tune_*` helpers run
+All helpers are in `iotgt-nvme/testing/common/nic.sh`. The `tune_*` helpers run
 after `connect`, when the queues exist. All of them except
-`tune_initiator_rdma` read placement from ioutgt's control socket
-(`LIST_CONTROLLER`, the data behind `ioutgt list`), so they skip nvmet
+`tune_initiator_rdma` read placement from iotgt's control socket
+(`LIST_CONTROLLER`, the data behind `iotgt list`), so they skip nvmet
 and SPDK targets. `NIC_TUNE=0` turns all NIC changes off.
 
 | Helper | Called from | Does |
@@ -191,7 +191,7 @@ and SPDK targets. `NIC_TUNE=0` turns all NIC changes off.
 | `nic_offloads` | `up` (TCP, SPDK) | `gro`/`gso`/`tso` on for both NICs |
 | `nic_size_queues` | `up` (TCP, SPDK) | default: `NR_QUEUES` = the NIC's current channels (capped at nproc), NIC not retuned. `NR_QUEUES` set by the user: min(request, nproc, max Combined), clears ntuple rules and retunes Combined to match; a NIC without combined channels is capped at its current count and not retuned. Persisted either way |
 | `tune_target_nic` | after `connect` (TCP, SPDK) | per IO queue: see diagram below |
-| `tune_initiator_tcp` | after `connect` (TCP) | initiator ntuple rule per connection (`src-port $IOUTGT_PORT dst-port <ephemeral>`) to queue qid−1; IRQ → 2nd-lowest CPU of that blk-mq hctx; RPS/RFS off (`ec82c16`) |
+| `tune_initiator_tcp` | after `connect` (TCP) | initiator ntuple rule per connection (`src-port $IOTGT_PORT dst-port <ephemeral>`) to queue qid−1; IRQ → 2nd-lowest CPU of that blk-mq hctx; RPS/RFS off (`ec82c16`) |
 | `tune_target_rdma` | after `connect` (RDMA) | IRQ of CQ vector = qid (`mlx5_comp<qid>@pci:<bdf>`) ← io-thread group; io-thread → HT sibling; no ntuple/XPS/RPS (RoCE skips netdev queues) |
 | `tune_initiator_rdma` | after `connect` (RDMA) | initiator CQ vector i (qid i+1) IRQ → HT sibling of the lowest hctx CPU (`bef9102`) |
 | `tune_status` | `status` | per queue: io-thread affinity vs IRQ effective CPU; verdict `OK`, `SAME-CPU`, or `NO-IRQ` |
@@ -199,7 +199,7 @@ and SPDK targets. `NIC_TUNE=0` turns all NIC changes off.
 `tune_target_nic`, per IO queue (NIC queue i = qid i+1 = io-thread i):
 
 ```text
- ioutgt LIST_CONTROLLER: qid, tid, group_cpus, peer ip:port
+ iotgt LIST_CONTROLLER: qid, tid, group_cpus, peer ip:port
    │
    ├─1─► stop irqbalance; rx/tx IRQ smp_affinity_list := group_cpus
    ├─2─► read effective CPU C' ─► iothread_cpu(): HT sibling of C'
@@ -207,7 +207,7 @@ and SPDK targets. `NIC_TUNE=0` turns all NIC changes off.
    ├─3─► xps_cpus[tx-i] := io-thread CPU
    ├─4─► RPS/RFS off (rps_sock_flow_entries, rps_flow_cnt, rps_cpus = 0)
    └─5─► ntuple on; clear old rules;
-         flow-type tcp4 src-port <host port> dst-port $IOUTGT_PORT
+         flow-type tcp4 src-port <host port> dst-port $IOTGT_PORT
          action i
 ```
 

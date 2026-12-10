@@ -13,8 +13,8 @@ use crate::controller::CcEffect;
 use crate::dispatch::{ConnCtx, Outcome, Role};
 use crate::liveness::granted_kato_ms;
 use crate::registry::QueueInfo;
-use ioutgt::cpus::thread::{current_cpus, current_tid};
-use ioutgt::engine::backend::Backend;
+use iotgt::cpus::thread::{current_cpus, current_tid};
+use iotgt::engine::backend::Backend;
 
 /// NUL/space-trimmed string from a fixed NQN field.
 pub fn nqn_str(raw: &[u8]) -> &str {

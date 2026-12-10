@@ -1,29 +1,29 @@
 #!/bin/bash
-# vmtest-desc: ioutgt NVMe/RDMA `nvme connect` bring-up over soft-RoCE (rxe)
+# vmtest-desc: iotgt NVMe/RDMA `nvme connect` bring-up over soft-RoCE (rxe)
 # vmtest-requires: root
 # vmtest-prepare: common/prepare_rdma_connect.sh
 #
-# Brings up a soft-RoCE device on the guest NIC, starts the ioutgt-nvme (rdma)
+# Brings up a soft-RoCE device on the guest NIC, starts the iotgt-nvme (rdma)
 # target binary on it, and drives the in-kernel nvme-rdma host through
 # discover -> connect -> identify -> a namespace read -> disconnect. The
 # write-data path is not implemented yet (RD4), so IO here is read-only.
 set -u
-# Run by path from the ioutgt tree, so we can locate ourselves: this file
-# is ioutgt-nvme/testing/vmtest/<me>, making the testing dir one level up
+# Run by path from the iotgt tree, so we can locate ourselves: this file
+# is iotgt-nvme/testing/vmtest/<me>, making the testing dir one level up
 # and the workspace root two more. The target binary is built on the host
-# by ioutgt-nvme/testing/run_rdma_connect.sh and reached over 9p at its
+# by iotgt-nvme/testing/run_rdma_connect.sh and reached over 9p at its
 # host path.
 TESTING="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_TOP="$(cd "$TESTING/../.." && pwd)"
-BIN="$REPO_TOP/target/debug/ioutgt-nvme"
+BIN="$REPO_TOP/target/debug/iotgt-nvme"
 [ -x "$BIN" ] || {
     echo "[rdma] RESULT: FAIL (no target binary at $BIN)"
-    echo "       run ioutgt-nvme/testing/run_rdma_connect.sh, which builds it"
+    echo "       run iotgt-nvme/testing/run_rdma_connect.sh, which builds it"
     exit 1
 }
-NQN="nqn.2025-01.io.ioutgt:rdma"
+NQN="nqn.2025-01.io.iotgt:rdma"
 PORT=4420
-LOG=/tmp/ioutgt-rdma.log
+LOG=/tmp/iotgt-rdma.log
 
 fail() { echo "[rdma] RESULT: FAIL ($*)"; exit 1; }
 

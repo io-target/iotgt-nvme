@@ -1,17 +1,17 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: ioutgt NVMe/TCP recv-ring A/B perf probe (target on host)
+# vmtest-desc: iotgt NVMe/TCP recv-ring A/B perf probe (target on host)
 # vmtest-requires: root nvme-cli fio
 #
-# Connects to the host ioutgt target with a single IO queue and runs a
+# Connects to the host iotgt target with a single IO queue and runs a
 # fixed fio perf matrix (no verify), writing per-run JSON into the 9p
 # shared dir so the HOST can parse iops/bw/clat. The host drives the ring
 # ON vs OFF distinction by restarting the target between boots (the
 # --recv-ring-mb knob); this guest test is identical across both arms:
 #
-#   ioutgt-nvme/testing/run_interop.sh ioutgt_recvab                    # ring off
-#   IOUTGT_RECV_BUF_MB=64 ioutgt-nvme/testing/run_vmtest.sh \
-#       ioutgt-nvme/testing/vmtest/ioutgt_recvab.sh                     # ring on
+#   iotgt-nvme/testing/run_interop.sh iotgt_recvab                    # ring off
+#   IOTGT_RECV_BUF_MB=64 iotgt-nvme/testing/run_vmtest.sh \
+#       iotgt-nvme/testing/vmtest/iotgt_recvab.sh                     # ring on
 #
 # Tunables: RECVAB_RUNTIME (15s), RECVAB_RAMP (3s), RECVAB_RUNS (2).
 set -eu
@@ -21,8 +21,8 @@ vt_require_root
 vt_install_trap
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-. "$HERE/../common/ioutgt_connect.sh"
-. "$HERE/../common/ioutgt_guest.sh"
+. "$HERE/../common/iotgt_connect.sh"
+. "$HERE/../common/iotgt_guest.sh"
 
 vt_require_cmd fio
 
@@ -38,7 +38,7 @@ vt_atexit "nvme disconnect -n $NQN >/dev/null 2>&1 || true"
 
 # By NQN, not the last device nvme list prints: a controller left over
 # from an aborted run would otherwise be measured instead of this one.
-dev=$(ioutgt_guest_wait_ns "$NQN")
+dev=$(iotgt_guest_wait_ns "$NQN")
 ctrl=$(basename "$dev"); ctrl=${ctrl%n*}
 qc=$(cat "/sys/class/nvme/$ctrl/queue_count" 2>/dev/null || echo '?')
 vt_log "perf dev=$dev ctrl=$ctrl queue_count=$qc"
@@ -69,5 +69,5 @@ for spec in $JOBS; do
     done
 done
 
-ioutgt_mark "PASS recvab"
-vt_pass "ioutgt recv-ring A/B perf matrix (JSON in \$VMTEST_DATA_DIR/tmp/recvab-*.json)"
+iotgt_mark "PASS recvab"
+vt_pass "iotgt recv-ring A/B perf matrix (JSON in \$VMTEST_DATA_DIR/tmp/recvab-*.json)"

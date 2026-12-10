@@ -5,9 +5,9 @@
 mod common;
 
 use common::{Client, NQN};
-use ioutgt_nvme::fabrics::{self, ConnectCommand, ConnectData, fctype};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::fabrics::{self, ConnectCommand, ConnectData, fctype};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 const HOSTNQN: &str = "nqn.2014-08.org.nvmexpress:uuid:dddddddd-1111-2222-3333-444444444444";
@@ -66,10 +66,10 @@ fn get_disc_log(client: &mut Client, cid: u16, offset: u64, len: u32) -> Vec<u8>
 
 #[test]
 fn discovery_log_is_intact_with_sqflow_disabled() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut client = Client::handshake(addr, false, false);
     connect_discovery(&mut client);

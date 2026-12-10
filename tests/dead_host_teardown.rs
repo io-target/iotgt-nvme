@@ -15,7 +15,7 @@ use std::net::Shutdown;
 use std::time::Duration;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::spec;
+use iotgt_nvme::spec;
 
 const BLOCK: u64 = 512;
 const BIG: u32 = 131_072;
@@ -23,10 +23,10 @@ const DEPTH: u16 = 32;
 
 #[test]
 fn unacked_data_is_purged_not_orphaned() {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);

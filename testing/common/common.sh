@@ -17,10 +17,10 @@
 #                         `bash -c ...` for local_tgt). Used by nvmet_setup/
 #                         nvmet_teardown; configfs itself is a global singleton,
 #                         only the enabling step is netns-sensitive.
-#   IOUTGT_NETNS          array launch-prefix for the ioutgt target process
+#   IOTGT_NETNS          array launch-prefix for the iotgt target process
 #                         (`(ip netns exec NS_T)` for realwire; `()` for
-#                         local_tgt). Used by ioutgt_start.
-#   IOUTGT_PORT/_NQN, NVMET_PORT/_NQN, HOSTNQN   per-target addressing
+#                         local_tgt). Used by iotgt_start.
+#   IOTGT_PORT/_NQN, NVMET_PORT/_NQN, HOSTNQN   per-target addressing
 #
 # The target-start functions additionally set a caller-local BACKEND that
 # ensure_backing/fio see via bash dynamic scope.
@@ -34,9 +34,9 @@
 HOSTID="${HOSTID:-2e3b0c44-1c2e-4f3a-9b6d-000000000001}"
 
 # Fabric: tcp (NVMe/TCP) or rdma (NVMe/RDMA over RoCEv2). One knob selects the
-# ioutgt binary, the nvmet kernel modules + port addr_trtype, the `nvme -t`
+# iotgt binary, the nvmet kernel modules + port addr_trtype, the `nvme -t`
 # type, and — for rdma — forces digests and zero-copy-send OFF (neither exists
-# on the RDMA fabric, and the ioutgt-nvme binary rejects them with --transport rdma).
+# on the RDMA fabric, and the iotgt-nvme binary rejects them with --transport rdma).
 TRANSPORT="${TRANSPORT:-tcp}"
 case "$TRANSPORT" in
     tcp|rdma) ;;
@@ -47,26 +47,26 @@ esac
 # a driver's 'up' may auto-size it from the NIC (nic_size_queues) only when
 # the user did not choose. Read by nic.sh's nrq_state_init/nic_size_queues.
 NRQ_USER_SET="${NR_QUEUES+1}"
-NR_QUEUES="${NR_QUEUES:-4}"          # IO queues  (ioutgt --io-threads; connect -i)
-QUEUE_SIZE="${QUEUE_SIZE:-128}"      # IO qdepth   (ioutgt --io-queue-size; connect -q)
+NR_QUEUES="${NR_QUEUES:-4}"          # IO queues  (iotgt --io-threads; connect -i)
+QUEUE_SIZE="${QUEUE_SIZE:-128}"      # IO qdepth   (iotgt --io-queue-size; connect -q)
 BACKEND_GB="${BACKEND_GB:-2}"        # size of an auto-created backing file
 # TCP digest negotiation (CRC32C), coupled across both ends so the two
 # targets stay aligned: =1 asks the host to negotiate it (nvme connect
-# --hdr-digest / --data-digest) and lets ioutgt accept it; =0 keeps it off
-# and makes ioutgt refuse it (--no-hdgst / --no-ddgst). nvmet has no target
+# --hdr-digest / --data-digest) and lets iotgt accept it; =0 keeps it off
+# and makes iotgt refuse it (--no-hdgst / --no-ddgst). nvmet has no target
 # knob — it just honours the host request — so coupling the host request and
-# the ioutgt stance here is what keeps nvmet and ioutgt identical.
+# the iotgt stance here is what keeps nvmet and iotgt identical.
 HDGST="${HDGST:-0}"   # header digest (TCP only)
 DDGST="${DDGST:-0}"   # data digest (TCP only)
-# Host-side request flags (used by connect/discover) and the matching ioutgt
-# target refuse flags (used by each driver's ioutgt start). RDMA has no PDU
-# digests — leave both arrays empty (ioutgt-nvme rejects --no-hdgst/--no-ddgst
+# Host-side request flags (used by connect/discover) and the matching iotgt
+# target refuse flags (used by each driver's iotgt start). RDMA has no PDU
+# digests — leave both arrays empty (iotgt-nvme rejects --no-hdgst/--no-ddgst
 # with --transport rdma) and note any ignored request.
 CONNECT_DGST=()
-IOUTGT_DGST=()
+IOTGT_DGST=()
 if [ "$TRANSPORT" = tcp ]; then
-    if [ "$HDGST" = 1 ]; then CONNECT_DGST+=(--hdr-digest);  else IOUTGT_DGST+=(--no-hdgst); fi
-    if [ "$DDGST" = 1 ]; then CONNECT_DGST+=(--data-digest); else IOUTGT_DGST+=(--no-ddgst); fi
+    if [ "$HDGST" = 1 ]; then CONNECT_DGST+=(--hdr-digest);  else IOTGT_DGST+=(--no-hdgst); fi
+    if [ "$DDGST" = 1 ]; then CONNECT_DGST+=(--data-digest); else IOTGT_DGST+=(--no-ddgst); fi
 elif [ "$HDGST" = 1 ] || [ "$DDGST" = 1 ]; then
     echo "   note: TRANSPORT=rdma has no PDU digests; ignoring HDGST/DDGST" >&2
 fi
@@ -75,30 +75,30 @@ require_root() { [ "$(id -u)" -eq 0 ] || { echo "must run as root (use sudo)"; e
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# The target kinds a driver compares, in order. Defaults to the ioutgt-vs-nvmet
+# The target kinds a driver compares, in order. Defaults to the iotgt-vs-nvmet
 # pair; the spdk driver overrides it (e.g. TARGET_KINDS="spdk nvmet") before
 # sourcing. Drives run_for_targets' "act on all" case and the selector check.
-TARGET_KINDS="${TARGET_KINDS:-ioutgt nvmet}"
+TARGET_KINDS="${TARGET_KINDS:-iotgt nvmet}"
 
 # Target identity: NQN namespace + port/NQN per kind, shared by every driver
 # so the selector verbs, usage text, and start/stop agree. The two_nic
 # drivers use the realwire defaults; local_tgt.sh overrides NQN_BASE (and
-# SPDK_PORT, so all three kinds can share one IP). ioutgt and spdk share a
+# SPDK_PORT, so all three kinds can share one IP). iotgt and spdk share a
 # default port: no driver serves both kinds at once.
 NQN_BASE="${NQN_BASE:-nqn.2026-06.io.realwire}"
-IOUTGT_PORT="${IOUTGT_PORT:-14420}"
-IOUTGT_NQN="${IOUTGT_NQN:-$NQN_BASE:ioutgt}"
+IOTGT_PORT="${IOTGT_PORT:-14420}"
+IOTGT_NQN="${IOTGT_NQN:-$NQN_BASE:iotgt}"
 NVMET_PORT="${NVMET_PORT:-24420}"
 NVMET_NQN="${NVMET_NQN:-$NQN_BASE:nvmet}"
 SPDK_PORT="${SPDK_PORT:-14420}"
 SPDK_NQN="${SPDK_NQN:-$NQN_BASE:spdk}"
 HOSTNQN="${HOSTNQN:-$NQN_BASE:host}"
 
-# Map a target kind ('nvmet'|'ioutgt'|'spdk') to its "PORT NQN" pair. Only the
+# Map a target kind ('nvmet'|'iotgt'|'spdk') to its "PORT NQN" pair. Only the
 # kinds a given driver defines the PORT/NQN vars for are usable.
 target_params() {
     case "${1:-}" in
-        ioutgt) echo "$IOUTGT_PORT $IOUTGT_NQN" ;;
+        iotgt) echo "$IOTGT_PORT $IOTGT_NQN" ;;
         nvmet)  echo "$NVMET_PORT $NVMET_NQN" ;;
         spdk)   echo "$SPDK_PORT $SPDK_NQN" ;;
         *) echo "specify target: one of [$TARGET_KINDS]" >&2; return 1 ;;
@@ -142,8 +142,8 @@ guard_no_sessions() {
 start_one() {
     guard_no_sessions start "$1"
     case "$1" in
-        ioutgt) ioutgt_start "$IOUTGT_NQN" "$IOUTGT_PORT" "$TARGET_IP" \
-                    "${IOUTGT_BACKEND:?set IOUTGT_BACKEND to the ioutgt target backing file or block device}" ;;
+        iotgt) iotgt_start "$IOTGT_NQN" "$IOTGT_PORT" "$TARGET_IP" \
+                    "${IOTGT_BACKEND:?set IOTGT_BACKEND to the iotgt target backing file or block device}" ;;
         nvmet)  nvmet_setup  "$NVMET_NQN"  "$NVMET_PORT"  "$TARGET_IP" \
                     "${NVMET_BACKEND:?set NVMET_BACKEND to the nvmet target backing file or block device}" ;;
         spdk)   spdk_start   "$SPDK_NQN"   "$SPDK_PORT"   "$TARGET_IP" \
@@ -152,7 +152,7 @@ start_one() {
 }
 stop_one() {
     case "$1" in
-        ioutgt) ioutgt_stop ;;
+        iotgt) iotgt_stop ;;
         nvmet)  nvmet_teardown "$NVMET_NQN" ;;
         spdk)   spdk_stop ;;
     esac
@@ -259,7 +259,7 @@ wait_dev() {
 }
 
 # ---- initiator verbs (transport via ini_exec + TARGET_IP) ------------
-# Each takes a 'nvmet'|'ioutgt' selector. The nvme-cli command that creates
+# Each takes a 'nvmet'|'iotgt' selector. The nvme-cli command that creates
 # the host socket runs through ini_exec (so realwire egresses NIC_I); the
 # sysfs device lookups run in the current process (device nodes are global).
 discover_one() {
@@ -376,7 +376,7 @@ realwire_netns_delete() {
 # above.
 _common_dir="$(dirname "${BASH_SOURCE[0]}")"
 . "$_common_dir/nvmet.sh"
-. "$_common_dir/ioutgt.sh"
+. "$_common_dir/iotgt.sh"
 . "$_common_dir/spdk.sh"
 . "$_common_dir/fio.sh"
 . "$_common_dir/nic.sh"

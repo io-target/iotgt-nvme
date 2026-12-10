@@ -11,7 +11,7 @@
 //!   generic function called with a turbofish (`size_of::<T>`), or a lint
 //!   tool (`clippy`).
 //!
-//! Anything else (`tokio`, `ioutgt`, `libc`, `crate::tcp`) fails, so a
+//! Anything else (`tokio`, `iotgt`, `libc`, `crate::tcp`) fails, so a
 //! dependency added to the package later is rejected without editing this
 //! test. `use` trees are flattened first: a grouped path hides nothing.
 
@@ -306,7 +306,7 @@ fn scan_rejects_what_the_allowlist_does_not_name() {
         "use crate::*;",
         "extern crate tokio;",
         "fn f() { tokio::spawn(g()); }",
-        "fn f() -> ioutgt::engine::X { std::fs::read(p) }",
+        "fn f() -> iotgt::engine::X { std::fs::read(p) }",
         "#[tokio::main] fn main() {}",
         "struct S { c: crate::config::NvmeConfig }",
     ] {
@@ -315,7 +315,7 @@ fn scan_rejects_what_the_allowlist_does_not_name() {
     let ok = "use zerocopy::{FromBytes, little_endian::{self as le, U16}};\n\
               use crate::digest; use crate::spec::{Cqe, Sqe};\n\
               // tokio::spawn and crate::tcp in a comment\n\
-              /* crate::ctl /* nested */ ioutgt::uring */\n\
+              /* crate::ctl /* nested */ iotgt::uring */\n\
               pub mod fes { pub const X: u8 = 1; }\n\
               #[allow(clippy::cast_possible_truncation)]\n\
               fn f<'a>(b: &'a [u8]) -> u32 {\n\

@@ -1,15 +1,15 @@
-# ioutgt vs kernel nvmet — feature gaps
+# iotgt vs kernel nvmet — feature gaps
 
-This file lists what ioutgt lacks compared with kernel nvmet, ranked by
-importance, and where ioutgt is ahead. For how the two designs map onto
+This file lists what iotgt lacks compared with kernel nvmet, ranked by
+importance, and where iotgt is ahead. For how the two designs map onto
 each other, see [`nvmet-comparison.md`](nvmet-comparison.md); this file
 does not repeat that.
 
-- **Snapshot:** ioutgt `main` @ `e12c64b` (2026-08-30) vs Linux
+- **Snapshot:** iotgt `main` @ `e12c64b` (2026-08-30) vs Linux
   `drivers/nvme/target/` @ v7.4-rc2-717-g8f4b24882877.
 - **Method:** every row below was checked by hand against both trees.
-- **Path shorthand:** N = `ioutgt-nvme/src`,
-  T = `ioutgt-nvme/src/tcp`, R = `ioutgt-nvme/src/rdma`,
+- **Path shorthand:** N = `iotgt-nvme/src`,
+  T = `iotgt-nvme/src/tcp`, R = `iotgt-nvme/src/rdma`,
   K = `drivers/nvme/target`.
 - **Effort:** S = days, M = one to two weeks, L = a month or more.
 - Planned work lives in [`roadmap.md`](../../docs/roadmap.md).
@@ -38,7 +38,7 @@ does not repeat that.
   secure concatenation. TLS 1.3 PSK through the kernel keyring
   (`nvmet_tcp_tls_handshake`, `nvmet_tcp_tls_key_lookup`), with plaintext
   fallback (`nvmet_tcp_try_peek_pdu`) when `addr_treq` allows it.
-- **ioutgt:** none. The only Connect-time check is the host ACL
+- **iotgt:** none. The only Connect-time check is the host ACL
   (`Subsystem::admits`, `N/fabrics_exec.rs`).
 
 ### 2. ANA
@@ -47,13 +47,13 @@ does not repeat that.
   (optimized / non-optimized / inaccessible / persistent-loss / change),
   `NVME_LOG_ANA`, ANA-change AEN, `nvmet_check_ana_state` on the IO path,
   CMIC includes ANA.
-- **ioutgt:** CMIC ANA bit clear, `anagrpid = 0`, no ANA log
+- **iotgt:** CMIC ANA bit clear, `anagrpid = 0`, no ANA log
   (`N/admin.rs`). The nvmetcli parser drops `ana_groups`. Every path is
   "optimized" forever.
 
 ### 3. Controller error handling and lifecycle
 
-| Item | nvmet | ioutgt |
+| Item | nvmet | iotgt |
 |---|---|---|
 | KA expiry / fatal error | `nvmet_ctrl_fatal_error` sets CSTS.CFS; `ops->delete_ctrl` kills all queues | the admin queue closes and marks the controller's `Liveness` gone; every IO queue (TCP and RDMA) closes on its next liveness tick (`N/liveness.rs`). Never sets CSTS.CFS, and there is no fatal-error path besides keep-alive expiry |
 | Error log | 128 slots filled by `nvmet_set_error`; CQE "more" bit | zero-filled |
@@ -70,7 +70,7 @@ does not repeat that.
 
 ### 4. Admin surface
 
-| Item | nvmet | ioutgt |
+| Item | nvmet | iotgt |
 |---|---|---|
 | Identify CNS | 00, 01, 02, 03, 05, 06, 07, 08, 19h | 00, 01, 02, 03 |
 | NS descriptors | UUID, NGUID, CSI | UUID only |
@@ -80,7 +80,7 @@ does not repeat that.
 | Get Features | ASYNC_EVENT, VOLATILE_WC, NUM_QUEUES, KATO, HOST_ID, WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC, VOLATILE_WC |
 | Set Features | NUM_QUEUES, KATO, ASYNC_EVENT, HOST_ID (PCI only; fabrics → `CMD_SEQ_ERROR`), WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC; HOST_ID accepted as a no-op |
 | Size revalidate | `nvmet_ns_revalidate` → changed-NS AEN | none |
-| Model number | `attr_model`, default "Linux" | hard-coded "ioutgt"; the nvmetcli `model` attr is parsed into `Subsystem::model` but unused |
+| Model number | `attr_model`, default "Linux" | hard-coded "iotgt"; the nvmetcli `model` attr is parsed into `Subsystem::model` but unused |
 | VID / SSVID / IEEE OUI / FR | configfs attrs; FR = `UTS_RELEASE` | 0 / 0 / 0 / "1.0" |
 | VER / VS | `NVMET_DEFAULT_VS` = 2.1.0 | 1.3.0. The topology fields (NPWG, NPDG, NOWS, NSFEAT OPTPERF) are 1.4 fields: Linux reads them anyway, a strict host may not |
 | CAP | CSS bits 37 + 43, TO 7.5 s, no CQR | no CSS bits, TO 15 s, CQR set |
@@ -88,7 +88,7 @@ does not repeat that.
 
 ### 5. Discovery and control plane
 
-| Item | nvmet | ioutgt |
+| Item | nvmet | iotgt |
 |---|---|---|
 | Live config | ports, subsystems, links, `hosts/`, `referrals/`, root `discovery_nqn` | frozen per port at startup; restart the port's process to change it |
 | Discovery genctr / change AEN | `nvmet_genctr` bumped on change; `nvmet_port_disc_changed` | static genctr 1; no DISC_CHANGE AEN; OAES advertises NS_ATTR even on discovery controllers (namespace-change AENs themselves are no longer delivered to them) |
@@ -99,7 +99,7 @@ does not repeat that.
 
 ### 6. Sizing limits
 
-| Item | nvmet | ioutgt |
+| Item | nvmet | iotgt |
 |---|---|---|
 | MDTS | TCP: 0 (no limit) unless `param_mdts`; RDMA: 1 MiB (`NVMET_RDMA_MAX_MDTS` = 8) | 128 KiB (`MDTS_BYTES`) |
 | MQES | TCP: 1023 (`NVMET_MAX_QUEUE_SIZE` − 1); RDMA: 127 by default (`NVME_RDMA_DEFAULT_QUEUE_SIZE`) | 255 (`MAX_QUEUE_ENTRIES` − 1); MAXCMD = `io_queue_size` (default 128) |
@@ -112,7 +112,7 @@ does not repeat that.
   (`K/zns.c`, automatic on a zoned bdev); PI (T10 DIF, extended LBA). PI is
   RDMA-only: `nvmet_enable_port` rejects it on transports without
   `NVMF_METADATA_SUPPORTED`, and TCP does not set that flag.
-- **ioutgt:** none. ms = 0; mc, dpc, dps = 0; ONCS = DSM | WRITE_ZEROES.
+- **iotgt:** none. ms = 0; mc, dpc, dps = 0; ONCS = DSM | WRITE_ZEROES.
 
 ### 8. Observability
 
@@ -120,7 +120,7 @@ does not repeat that.
   `nvmet_async_event` (`K/trace.h`); debugfs per controller (`port`,
   `hostnqn`, `kato`, `state`, `host_traddr`, `tls_key`), and writing
   "fatal" to `state` forces `nvmet_ctrl_fatal_error`.
-- **ioutgt:** `GET_STATS` (per-queue counters, per-thread ring stats,
+- **iotgt:** `GET_STATS` (per-queue counters, per-thread ring stats,
   RDMA WR stats), `LIST_CONTROLLER`, and `RUST_LOG` tracing. No
   structured per-command trace, no way to force a controller down.
 
@@ -131,28 +131,28 @@ does not repeat that.
 | Gap (as first found) | nvmet reference | Closed by |
 |---|---|---|
 | VWC not advertised → the Linux host never sent Flush or FUA (a durability bug on volatile-cache disks) | `id->vwc = NVME_CTRL_VWC_PRESENT` unconditionally; Get Features VOLATILE_WC = 1 | `741b221`: VWC present + VOLATILE_WC = 1 on IO controllers; `tests/write_cache.rs`; the guest fio stage asserts `write back` / `fua=1` |
-| bdev DSM discard was a no-op while ONCS advertised DSM | `__blkdev_issue_discard` | `31335fc`: `BLOCK_URING_CMD_DISCARD`; `ioutgt_bdev_discard.sh` |
+| bdev DSM discard was a no-op while ONCS advertised DSM | `__blkdev_issue_discard` | `31335fc`: `BLOCK_URING_CMD_DISCARD`; `iotgt_bdev_discard.sh` |
 | bdev Write Zeroes did not reach the device | `__blkdev_issue_zeroout` | `31335fc`: `ZERO_RANGE` → `blkdev_issue_zeroout` |
-| LBA size hard-coded to 512 B (4Kn devices got `EINVAL`) | `bdev_logical_block_size()`, file `i_blkbits` | `60d4f33`: probed from the store; `ioutgt_bdev_discard.sh --sector-size 4096` |
-| No IO topology in Identify Namespace | `nvmet_bdev_set_limits` | `d3e8027`: `Backend::topology`; `ioutgt_bdev_topology.sh` |
+| LBA size hard-coded to 512 B (4Kn devices got `EINVAL`) | `bdev_logical_block_size()`, file `i_blkbits` | `60d4f33`: probed from the store; `iotgt_bdev_discard.sh --sector-size 4096` |
+| No IO topology in Identify Namespace | `nvmet_bdev_set_limits` | `d3e8027`: `Backend::topology`; `iotgt_bdev_topology.sh` |
 | Host ACL only a flag check | `nvmet_host_allowed` | `f4793da`: `Subsystem::admits`, deny unless listed |
 | Queue-depth overrun terminated the connection | nvmet *also* drops the connection when `nvmet_tcp_get_cmd` runs dry | `4a652e5`: TCP parks recv until a tag frees. RDMA parks up to the slot count, then drops |
 
-The guest tests are in `ioutgt-nvme/testing/vmtest/`. Details of each fix are in its
+The guest tests are in `iotgt-nvme/testing/vmtest/`. Details of each fix are in its
 commit message.
 
-## 3. Where ioutgt is ahead
+## 3. Where iotgt is ahead
 
-| Area | nvmet | ioutgt |
+| Area | nvmet | iotgt |
 |---|---|---|
 | TCP protocol errors | never sends C2HTermReq; does not parse H2CTermReq; every error is `kernel_sock_shutdown` or `nvmet_ctrl_fatal_error` | C2HTermReq with typed FES codes: `INVALID_PDU_HDR`, `PDU_SEQ_ERR`, `DATA_OUT_OF_RANGE`, `DATA_LIMIT_EXCEEDED`, `HDR_DIGEST_ERR` (`T/recv.rs`, `N/pdu.rs`) |
 | TCP DDGST mismatch | `CMD_SEQ_ERROR`, then the connection is torn down before the CQE is sent (`nvmet_tcp_try_recv_ddgst` → `-EPROTO`) | that one command fails with `DATA_XFER_ERROR`; the connection stays |
 | TCP command-slot exhaustion | connection error (`-ENOMEM`) | backpressure (see §2) |
-| Per-queue stats | none | `GET_STATS`, `ioutgt stat -i`, no atomics on the IO path |
+| Per-queue stats | none | `GET_STATS`, `iotgt stat -i`, no atomics on the IO path |
 | RDMA completion polling | interrupt-driven CQ (`IB_POLL_WORKQUEUE`) | adaptive busy-poll (`--poll`) |
 
 **Not ahead: zero-copy send.** nvmet already sends read data by page
-reference (`sock_sendmsg` with `MSG_SPLICE_PAGES`). ioutgt's default send
+reference (`sock_sendmsg` with `MSG_SPLICE_PAGES`). iotgt's default send
 copies. `--send-zc` (`SENDMSG_ZC`) closes that gap for batches that
 average ≥ 12 KiB; smaller ones are cheaper to copy.
 
@@ -163,7 +163,7 @@ FC / fcloop, loop and pci-epf transports; `p2pmem`; PCI-only features
 
 ## 5. Known nvmet limits (for reference)
 
-These hold on both sides, or only on nvmet, so they are not ioutgt gaps:
+These hold on both sides, or only on nvmet, so they are not iotgt gaps:
 no EUI64 descriptor; no PTPL; no Compare / Verify / Copy / Write
 Uncorrectable; no namespace management, firmware or format commands;
 Abort is a no-op; one R2T per command; no CQ-full accounting; CC.SHN does

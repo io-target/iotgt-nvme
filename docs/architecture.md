@@ -1,11 +1,11 @@
-# ioutgt-nvme Architecture Specification
+# iotgt-nvme Architecture Specification
 
 Status: as-built spec of the NVMe target through M17 (§9). It covers
-what `ioutgt-nvme` adds on the protocol-neutral `ioutgt` library: the
+what `iotgt-nvme` adds on the protocol-neutral `iotgt` library: the
 NVMe model, command execution, and the NVMe/TCP and NVMe/RDMA
 transports. The engine, reactor, queue lifetime, harness, control plane
 and transport contract are specified in
-[`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md)
+[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md)
 ("library spec" below). Per-transport detail: [`nvme-tcp.md`](nvme-tcp.md),
 [`nvme-rdma.md`](nvme-rdma.md). Next steps: [`roadmap.md`](../../docs/roadmap.md).
 
@@ -22,24 +22,24 @@ engine is built on that bound (library spec §1). In NVMe terms:
 ## 2. Process and thread model
 
 One process serves one port (N subsystems), on the library's thread
-model (library spec §2): the control thread, `ioutgt-admin`, and
-`ioutgt-io0..N-1`. The routing key is the NVMe queue id: qid 0 → the
+model (library spec §2): the control thread, `iotgt-admin`, and
+`iotgt-io0..N-1`. The routing key is the NVMe queue id: qid 0 → the
 admin thread (`Route::Admin`), qid n → IO thread `(n-1) % N`
 (`Route::Io(n - 1)`), so the admin thread holds the admin queues of all
 controllers. The qid is known only after transport setup (the first
 Connect capsule on TCP, the CM CONNECT_REQUEST private data on RDMA),
 which is why the handshake runs on the control thread.
 
-NVMe/RDMA adds a thread `ioutgt-rdma-cm` for the `rdma_cm` event
+NVMe/RDMA adds a thread `iotgt-rdma-cm` for the `rdma_cm` event
 channel (its fd parks on io_uring `POLL_ADD`, which plain Tokio cannot
-do); it runs `ioutgt::rdma`'s CM listener. Its accepted queues go to the
+do); it runs `iotgt::rdma`'s CM listener. Its accepted queues go to the
 same admin/IO threads.
 
 ## 3. Package map, cross-module call flow
 
-`ioutgt-nvme` is one package: `src/lib.rs` plus one binary
-`ioutgt-nvme --transport tcp|rdma`. It depends on `ioutgt` with default
-features off and turns `ioutgt/rdma` on only from its own `rdma`
+`iotgt-nvme` is one package: `src/lib.rs` plus one binary
+`iotgt-nvme --transport tcp|rdma`. It depends on `iotgt` with default
+features off and turns `iotgt/rdma` on only from its own `rdma`
 feature (default-on), so its `--no-default-features` (TCP-only) build
 needs neither rdma-core nor libclang.
 
@@ -53,8 +53,8 @@ needs neither rdma-core nor libclang.
 
 - The codec modules are **sans-IO**: no sockets, no async. They share a
   package with the transports, so no crate boundary enforces this;
-  `ioutgt-nvme/tests/layering.rs` scans them for IO and transport
-  imports (`tokio`, `ioutgt::uring`, `ioutgt::stream`, …) instead.
+  `iotgt-nvme/tests/layering.rs` scans them for IO and transport
+  imports (`tokio`, `iotgt::uring`, `iotgt::stream`, …) instead.
 - The structural model (subsystems, namespaces, registry, `CtrlEvent`)
   is reached by the harness only through the `Transport` associated
   types (`Config = NvmeConfig`, `Port = NvmePort`, `Event = CtrlEvent`),
@@ -62,15 +62,15 @@ needs neither rdma-core nor libclang.
 - The `nvme_rdma_cm_*` private-data formats and the NVMe admission rule
   (`NvmeAdmit`) are this package's (`rdma::cmproto`, `rdma::admit`); the
   CM channel, listener, CQ reaping and WR helpers they plug into are
-  `ioutgt::rdma` (library spec §6).
+  `iotgt::rdma` (library spec §6).
 
 ### 3.1 Assembly: the binary on the harness
 
 `main()` parses flags (and optional `--config`) into an
-`ioutgt_nvme::TargetConfig` (`ioutgt::harness::TargetConfig<NvmeConfig>`:
+`iotgt_nvme::TargetConfig` (`iotgt::harness::TargetConfig<NvmeConfig>`:
 engine knobs plus `proto: NvmeConfig`), then calls `spawn_target()`
 ([`tcp/mod.rs`](../src/tcp/mod.rs)): a `--send-zc` kernel
-probe plus `ioutgt::harness::spawn::<TcpTransport>()`.
+probe plus `iotgt::harness::spawn::<TcpTransport>()`.
 `rdma::spawn_target()` ([`rdma/mod.rs`](../src/rdma/mod.rs))
 passes `RdmaTransport` through the same `Transport` trait. Both set
 `Config = NvmeConfig`, `Port = NvmePort`, `Event = CtrlEvent`,
@@ -91,7 +91,7 @@ already in the port model).
 
 ### 3.2 Queue thread: the NVMe task set
 
-Each transport's `run_queue()` installs an `ioutgt::queue::Queue<Sqe,
+Each transport's `run_queue()` installs an `iotgt::queue::Queue<Sqe,
 W>` (library spec §3.1) and reaches it through its own type
 (`NvmeTcpQueue` / `RdmaQueue`): a recv loop and a send task (TCP), or
 one reap loop that does both (RDMA). Slot tasks run
@@ -153,10 +153,10 @@ library's (library spec §5).
 
 ### 4.1 NVMe/RDMA on the refactored base
 
-The `ioutgt-nvme::rdma` module reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
+The `iotgt-nvme::rdma` module reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
 controller model and discovery; `PortConfig.trtype =
 TransportType::Rdma` sets the discovery TRTYPE. Its verbs/CM plumbing is
-`ioutgt::rdma` (CM channel and listener, CQ reaping, wr_id and WR
+`iotgt::rdma` (CM channel and listener, CQ reaping, wr_id and WR
 posting helpers, WR stats); NVMe admits connect requests through
 `NvmeAdmit`. Details: [`nvme-rdma.md`](nvme-rdma.md).
 
@@ -246,9 +246,9 @@ so its leases never block.
 ## 7. Control ops and configuration
 
 **Control socket**: the library's server (library spec §9), default
-`$XDG_RUNTIME_DIR/ioutgt.sock` (else `/tmp/ioutgt.sock`; `ioutgt-rdma.sock`
+`$XDG_RUNTIME_DIR/iotgt.sock` (else `/tmp/iotgt.sock`; `iotgt-rdma.sock`
 for `--transport rdma`), `--control-socket` to override. Client:
-`ioutgt-nvme ctl '<json>'`, `ioutgt-nvme list`, `ioutgt-nvme stat [-i N
+`iotgt-nvme ctl '<json>'`, `iotgt-nvme list`, `iotgt-nvme stat [-i N
 | --clear]`.
 
 The NVMe ops are the `ctl` module (`NvmeCtl`, built by
@@ -267,12 +267,12 @@ group, so NIC IRQs can be steered.
 | `GET_STATS` | the library's (library spec §9), plus the fields above |
 
 **Config file**: `--config` takes kernel nvmet's schema (`nvmetcli
-save`, `/etc/nvmet/config.json`), parsed by `ioutgt_nvme::nvmet` and
+save`, `/etc/nvmet/config.json`), parsed by `iotgt_nvme::nvmet` and
 validated before any thread starts.
 
 - Each port of the binary's fabric gives a listen address. Several ports
-  → `ioutgt_nvme::config::apply_file()` forks one process per port
-  (`ioutgt::harness::fork_per_port`), before any thread exists (fork is
+  → `iotgt_nvme::config::apply_file()` forks one process per port
+  (`iotgt::harness::fork_per_port`), before any thread exists (fork is
   only safe single-threaded). The parent
   keeps the lowest portid and the socket path; children use
   `<socket>.port<id>`, disjoint cntlid ranges, and `PDEATHSIG`.
@@ -290,14 +290,14 @@ target cores.
 
 | Layer | What |
 |-------|------|
-| Unit | per module; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`ioutgt-nvme/tests/codec.rs`) |
-| Fuzz | seeded decoder torture (`ioutgt-nvme/tests/decoder_fuzz.rs`) |
-| Layering | sans-IO NVMe codec (`ioutgt-nvme/tests/layering.rs`) |
-| Integration | `ioutgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
-| VM interop (primary) | `ioutgt-nvme/testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
-| Performance | real-wire A/B vs nvmet: `ioutgt-nvme/testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
+| Unit | per module; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`iotgt-nvme/tests/codec.rs`) |
+| Fuzz | seeded decoder torture (`iotgt-nvme/tests/decoder_fuzz.rs`) |
+| Layering | sans-IO NVMe codec (`iotgt-nvme/tests/layering.rs`) |
+| Integration | `iotgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
+| VM interop (primary) | `iotgt-nvme/testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
+| Performance | real-wire A/B vs nvmet: `iotgt-nvme/testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
-The library's own layers (layering of `ioutgt`, reactor, queue, the
+The library's own layers (layering of `iotgt`, reactor, queue, the
 `blk` frontend) are in library spec §11.
 
 ## 9. Milestones
@@ -305,8 +305,8 @@ The library's own layers (layering of `ioutgt`, reactor, queue, the
 | # | Deliverable | Status |
 |---|-------------|--------|
 | M0 | workspace + this doc | done |
-| M1 | `ioutgt::uring` reactor | done — echo 0.065 syscalls/op |
-| M2 | `ioutgt-nvme` codec | done — 1-byte fragmentation torture |
+| M1 | `iotgt::uring` reactor | done — echo 0.065 syscalls/op |
+| M2 | `iotgt-nvme` codec | done — 1-byte fragmentation torture |
 | M3 | core model + handshake | done — end-to-end pipeline test |
 | M4 | fabrics + admin | done — discover/connect from VM, digest matrix |
 | M5 | IO path (R2T, digests) | done — VM fio --verify, both digest modes |
@@ -318,7 +318,7 @@ The library's own layers (layering of `ioutgt`, reactor, queue, the
 | M11 | transport-abstraction refactor | done — `slotq`, generic `QueueCore<C>`, contract (library spec §5) |
 | M12 | shared send harness | done — `StreamSender` |
 | M13 | shared recv byte-source | done — `StreamReader` |
-| M14 | multi-transport harness | done — `ioutgt::harness` + `Transport` trait |
+| M14 | multi-transport harness | done — `iotgt::harness` + `Transport` trait |
 | M15 | NVMe/RDMA transport | done — `sideway` verbs, `rdma-mummy-sys` CM; rxe (VM) and mlx5 interop |
 | M16 | NVMe/RDMA performance | done — fixed-buffer arena, park-probe, in-capsule writes; ≥ nvmet-rdma on every single-job phase (64k +38-44%, 4k within ±3%) |
 | M17 | adaptive `--poll` (RDMA) | done — busy-poll while busy (+200 µs grace); qd1 latency randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs, qd128 unchanged; admin exempt |

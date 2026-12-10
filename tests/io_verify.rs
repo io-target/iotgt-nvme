@@ -10,8 +10,8 @@
 mod common;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 const BLOCK: u64 = 512;
 /// Transfer sizes covering 1 block, inline max boundary, R2T sizes.
@@ -107,7 +107,7 @@ fn run_verify(hdgst: bool, ddgst: bool) {
     run_verify_cfg(hdgst, ddgst, |_| {});
 }
 
-fn run_verify_cfg(hdgst: bool, ddgst: bool, tweak: impl FnOnce(&mut ioutgt_nvme::TargetConfig)) {
+fn run_verify_cfg(hdgst: bool, ddgst: bool, tweak: impl FnOnce(&mut iotgt_nvme::TargetConfig)) {
     run_verify_full(hdgst, ddgst, false, tweak);
 }
 
@@ -115,13 +115,13 @@ fn run_verify_full(
     hdgst: bool,
     ddgst: bool,
     single_h2c: bool,
-    tweak: impl FnOnce(&mut ioutgt_nvme::TargetConfig),
+    tweak: impl FnOnce(&mut iotgt_nvme::TargetConfig),
 ) {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
     tweak(&mut config);
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, hdgst, ddgst);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);

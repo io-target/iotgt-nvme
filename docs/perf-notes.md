@@ -18,7 +18,7 @@ code.
 | 06-12 | Per-thread stats counters | no measurable cost | kept |
 | 06-12 | `--send-zc` on loopback | 4K −6.6%, 128K −29% | kept, opt-in, default off |
 | 06-12 | Drop the 16 KiB ZC threshold (`6a2a46b`) | 4K qd1 p50 +≈5 µs | reversed: size gate `3c7f3c5` |
-| 06-16 | Why ioutgt trails nvmet on loopback C2HData | `init_on_alloc` page zeroing, loopback only | refuted as an ioutgt defect |
+| 06-16 | Why iotgt trails nvmet on loopback C2HData | `init_on_alloc` page zeroing, loopback only | refuted as an iotgt defect |
 | 06-16 | DRAM traffic, copy vs ZC, real NIC | ZC −37% DRAM bytes per IO byte | method kept |
 | 06-17 | Why small-IO ZC loses on a real NIC | per-send IOMMU map (5 maps/IO vs 2) | root cause; avoided for small IO by the ZC size gate (`3c7f3c5`); `b203b79` fixed-buffer ZC, effect not measured |
 
@@ -92,13 +92,13 @@ payloads (arena ≈ sqsize × (64 + threshold)); a one-entry batch could
 use plain `SEND`.
 
 Digests: loadgen does not negotiate them. The interop fio matrix covers
-digests functionally. For an ioutgt-vs-nvmet digest A/B, the two-target
-drivers take `HDGST=1` / `DDGST=1` (`ioutgt-nvme/testing/common/common.sh`).
+digests functionally. For an iotgt-vs-nvmet digest A/B, the two-target
+drivers take `HDGST=1` / `DDGST=1` (`iotgt-nvme/testing/common/common.sh`).
 
 ## 3. Direct-to-slot H2C recv (06-11)
 
 An H2C payload tail with `remaining >= H2C_DIRECT_MIN` (16 KiB,
-`ioutgt-nvme/src/tcp/recv.rs`) is received straight into the slot with
+`iotgt-nvme/src/tcp/recv.rs`) is received straight into the slot with
 `MSG_WAITALL`. In-capsule data and buffered prefixes keep the copy path.
 
 Null backend, 4 IO threads, digests off, loadgen `--rw randwrite --bs
@@ -117,14 +117,14 @@ u32::MAX`. CPU from `perf stat -p <target>`, middle 8 s. Shared dev box
   path re-arms the 64 KiB recv 2–3 times per 128 KiB payload; direct
   parks once.
 - Gates: workspace + ASAN, the 9-test `io_direct_recv` matrix, and
-  `IOUTGT_BACKEND=file ioutgt-nvme/testing/run_interop.sh ioutgt_fio` (128 KiB R2T
+  `IOTGT_BACKEND=file iotgt-nvme/testing/run_interop.sh iotgt_fio` (128 KiB R2T
   writes through the kernel host).
 
 **Verdict:** keep, threshold 16 KiB.
 
 ## 4. Stats counters (06-12)
 
-`Cell<u64>` adds on the owning thread (GET_STATS `threads`, `ioutgt
+`Cell<u64>` adds on the owning thread (GET_STATS `threads`, `iotgt
 stat`). Null backend, 4 threads, 4K randread conns=4 qd=32, 3
 interleaved reps: 409.4K (393–416K) without vs 408.1K (408–410K) with.
 p50 ~172 µs both. Within noise.
@@ -151,15 +151,15 @@ qd=32, default 8 MiB `ulimit -l`:
 - These runs had a 16 KiB per-batch ZC threshold. `6a2a46b` dropped it;
   a spot check then showed 4K qd1 p50 15.8 → 20.4 µs. **Later:**
   `3c7f3c5` (06-28) added a size gate. A batch whose average payload is
-  below `IOUTGT_ZC_MIN_BYTES` (default 12288) is copied. See §8.
+  below `IOTGT_ZC_MIN_BYTES` (default 12288) is copied. See §8.
 
 **Verdict:** `--send-zc` stays opt-in.
 
 ## 6. Loopback C2HData gap vs nvmet: `init_on_alloc` (06-16)
 
 Report: two namespaces, same config (one Samsung 9100 PRO each, 16 IO
-threads × qd128), one on ioutgt and one on nvmet, `t/io_uring -p0
--b65536`. ioutgt reached 1/2–1/3 of nvmet. `--send-zc` did not help.
+threads × qd128), one on iotgt and one on nvmet, `t/io_uring -p0
+-b65536`. iotgt reached 1/2–1/3 of nvmet. `--send-zc` did not help.
 
 Reproduced on an AMD Zen4 box, kernel 7.1.0, bdev backends, one fio
 thread on one CPU, so one NVMe/TCP queue and one io-thread:
@@ -167,10 +167,10 @@ thread on one CPU, so one NVMe/TCP queue and one io-thread:
 | Config | IOPS | BW | Where io-thread CPU goes |
 |---|---|---|---|
 | nvmet | 64.6K | 4.04 GiB/s | `skb_splice_from_iter` ~1%, no zeroing |
-| ioutgt copy | 35K | 2.2 GiB/s | **50% `kernel_init_pages`** ← `skb_page_frag_refill` ← `tcp_sendmsg` |
-| ioutgt `--send-zc` | 18.5K | 1.15 GiB/s | **37% `kernel_init_pages`** ← `skb_copy_ubufs` (loopback RX) |
+| iotgt copy | 35K | 2.2 GiB/s | **50% `kernel_init_pages`** ← `skb_page_frag_refill` ← `tcp_sendmsg` |
+| iotgt `--send-zc` | 18.5K | 1.15 GiB/s | **37% `kernel_init_pages`** ← `skb_copy_ubufs` (loopback RX) |
 
-The ioutgt io-thread is at ~90% of a core; it is the limit.
+The iotgt io-thread is at ~90% of a core; it is the limit.
 
 ```text
  copy path, loopback:
@@ -186,7 +186,7 @@ The ioutgt io-thread is at ~90% of a core; it is the limit.
   MSG_SPLICE_PAGES donates bio pages by refcount ─► no alloc, no copy
 ```
 
-ioutgt cannot use `MSG_SPLICE_PAGES`: its payload buffers are reused
+iotgt cannot use `MSG_SPLICE_PAGES`: its payload buffers are reused
 preallocated slots, which need a TX-completion signal that splice does
 not give (see [`nvme-tcp.md`](nvme-tcp.md)).
 
@@ -194,7 +194,7 @@ On a real NIC the gap disappears (the reporter's real-NIC A/B showed
 none): DMA completion frees the frag in µs, so it is reused, and both
 targets hit the wire limit (~1.1 GiB/s on that 10GbE rig).
 
-**Verdict:** a loopback artifact, not an ioutgt defect. Do not tune for
+**Verdict:** a loopback artifact, not an iotgt defect. Do not tune for
 loopback C2HData. To measure the artifact, boot with
 `init_on_alloc=0` (not run).
 
@@ -247,7 +247,7 @@ perf stat -a -e "$EV" -- sleep 8 2>df.txt
   a limit. The saving is mostly on the read side.
 - `perf record -g` confirms: copy shows `tcp_sendmsg_locked →
   _copy_from_iter`; ZC shows `skb_zerocopy_iter_stream →
-  __zerocopy_sg_from_iter → iov_iter_get_pages2`, and ioutgt cycles
+  __zerocopy_sg_from_iter → iov_iter_get_pages2`, and iotgt cycles
   drop ~24%.
 - Pitfalls: loopback always copies; raise `RLIMIT_MEMLOCK` first;
   count only the channels that exist.
@@ -299,10 +299,10 @@ but not the per-send IOMMU map.
   (`ZC_GATHER_CAP`).
 - `iommu=pt` A/B: never run. `iommu=pt` (or `amd_iommu=off`) gives
   static identity DMA maps and should remove the per-send map cost for
-  small-IO ZC. The cost is a system (IOMMU) effect, not an ioutgt bug.
+  small-IO ZC. The cost is a system (IOMMU) effect, not an iotgt bug.
 
 Details of the current send path: [`nvme-tcp.md`](nvme-tcp.md),
-[`stream-sender.md`](../../ioutgt/docs/stream-sender.md).
+[`stream-sender.md`](../../iotgt/docs/stream-sender.md).
 
 ## Old next-steps list (06-11), status
 

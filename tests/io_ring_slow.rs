@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 const BLOCK: u64 = 512;
 /// Whole-transfer sizes; the larger ones (> 16 KiB inline limit) take the R2T
@@ -195,12 +195,12 @@ fn drive_connection(
 }
 
 fn run(recv_buf_bytes: usize, write_delay_us: u64, hdgst: bool, ddgst: bool) {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 1024);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 1024);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.recv_buf_bytes = recv_buf_bytes;
     config.proto.mem_write_delay_us = write_delay_us;
-    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, hdgst, ddgst);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);

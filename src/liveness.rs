@@ -8,7 +8,7 @@
 //! Each queue's transport calls [`ConnCtx::liveness_tick`] every
 //! [`ConnCtx::liveness_interval`], passing whether the queue took commands
 //! since the last tick
-//! ([`SlotArray::take_activity`](ioutgt::engine::slotq::SlotArray::take_activity)),
+//! ([`SlotArray::take_activity`](iotgt::engine::slotq::SlotArray::take_activity)),
 //! and closes the queue on any verdict but [`Verdict::Alive`]:
 //!
 //! ```text
@@ -54,7 +54,7 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ioutgt::engine::backend::Backend;
+use iotgt::engine::backend::Backend;
 use tracing::info;
 
 use crate::dispatch::{AdminState, ConnCtx, Role};
@@ -304,7 +304,7 @@ impl<B: Backend> ConnCtx<B> {
 /// before its normal [`ConnCtx::retire`]; a no-op once that has run.
 ///
 /// The future leaks its queue on that path, by design (see
-/// `ioutgt::queue`), but must not leave a live controller behind. Dropping
+/// `iotgt::queue`), but must not leave a live controller behind. Dropping
 /// this marks the controller gone, so its IO queues close on their next
 /// tick, and removes it from the registry with
 /// [`Registry::try_remove`](crate::registry::Registry::try_remove),

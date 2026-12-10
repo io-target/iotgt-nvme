@@ -2,7 +2,7 @@
 #
 # two_nic/realwire_tcp.sh — run an NVMe/TCP target and initiator on ONE host
 # but force the traffic across two real NICs (real network hardware),
-# for either the Linux kernel nvmet-tcp target or ioutgt.
+# for either the Linux kernel nvmet-tcp target or iotgt.
 #
 # THE TRICK
 # ---------
@@ -31,26 +31,26 @@
 #
 # Each target has its own hardcoded port + NQN + backend, so both can run at
 # once on the same target IP and a single env setup drives everything:
-#   ioutgt : 14420  nqn...:ioutgt   IOUTGT_BACKEND
+#   iotgt : 14420  nqn...:iotgt   IOTGT_BACKEND
 #   nvmet : 24420  nqn...:nvmet   NVMET_BACKEND
 #
-# USAGE (one env block, then subcommands; selector verbs take nvmet|ioutgt)
+# USAGE (one env block, then subcommands; selector verbs take nvmet|iotgt)
 #   export NIC_T=enp1s0f0 NIC_I=enp1s0f1
-#   export IOUTGT_BACKEND=/dev/sdb NVMET_BACKEND=/dev/sdc
+#   export IOTGT_BACKEND=/dev/sdb NVMET_BACKEND=/dev/sdc
 #   sudo -E ./two_nic/realwire_tcp.sh up
 #   sudo -E ./two_nic/realwire_tcp.sh start                # both (omit selector)
-#   sudo -E ./two_nic/realwire_tcp.sh connect ioutgt       # or just one
+#   sudo -E ./two_nic/realwire_tcp.sh connect iotgt       # or just one
 #   sudo -E ./two_nic/realwire_tcp.sh fio                  # both, back to back
 #   sudo -E ./two_nic/realwire_tcp.sh disconnect
 #   sudo -E ./two_nic/realwire_tcp.sh stop                 # stop targets, then
 #   sudo -E ./two_nic/realwire_tcp.sh down                 # remove netns
 #
 # KNOBS (env vars)
-#   IOUTGT_BACKEND / NVMET_BACKEND   each target's file or block device
+#   IOTGT_BACKEND / NVMET_BACKEND   each target's file or block device
 #   BACKEND_GB=2        size of an auto-created backing file
-#   NR_QUEUES=4         IO queues   (ioutgt --io-threads;    connect -i)
-#   QUEUE_SIZE=128      IO qdepth    (ioutgt --io-queue-size; connect -q)
-#   IOUTGT_SENDZC=0     ioutgt zero-copy send (--send-zc); 1 to enable
+#   NR_QUEUES=4         IO queues   (iotgt --io-threads;    connect -i)
+#   QUEUE_SIZE=128      IO qdepth    (iotgt --io-queue-size; connect -q)
+#   IOTGT_SENDZC=0     iotgt zero-copy send (--send-zc); 1 to enable
 #   HDGST=0 / DDGST=0   negotiate TCP header/data digest (CRC32C); 1 to enable
 #
 set -euo pipefail
@@ -68,7 +68,7 @@ PREFIX="${PREFIX:-24}"
 # the small-IO path. Both NICs (cabled back-to-back) must agree. Override
 # MTU=1500 for a NIC/link that cannot do jumbo.
 MTU="${MTU:-9000}"
-# Ports/NQNs/HOSTNQN come from common.sh's shared identity block (ioutgt
+# Ports/NQNs/HOSTNQN come from common.sh's shared identity block (iotgt
 # 14420, nvmet 24420, distinct NQNs, so both run at once on one target IP).
 
 # Transport context consumed by common.sh: the target listens on IP_T and
@@ -79,8 +79,8 @@ ini_exec() { ip netns exec "$NS_I" "$@"; }
 
 # Shared helpers + knob defaults: target_params, run_for_targets,
 # ensure_backing, find_dev/find_ctrl/wait_dev, the discover/connect/
-# disconnect/fio verbs, plus NR_QUEUES, QUEUE_SIZE, BACKEND_GB, IOUTGT_BIN,
-# IOUTGT_SENDZC and the FIO_* knobs.
+# disconnect/fio verbs, plus NR_QUEUES, QUEUE_SIZE, BACKEND_GB, IOTGT_BIN,
+# IOTGT_SENDZC and the FIO_* knobs.
 
 # TCP fabric: pin it before common.sh (which otherwise honors an inherited
 # TRANSPORT via ${TRANSPORT:-tcp}), mirroring realwire_rdma.sh's export=rdma, so
@@ -90,10 +90,10 @@ export TRANSPORT=tcp
 . "$(dirname "$0")/../common/common.sh"
 
 # Adopt the NR_QUEUES persisted by the last 'up' (nic.sh nrq_state_init),
-# and the control socket the ioutgt target binds (queried by the
-# post-connect IRQ-affinity sync via `ioutgt list`).
+# and the control socket the iotgt target binds (queried by the
+# post-connect IRQ-affinity sync via `iotgt list`).
 nrq_state_init
-IOUTGT_SOCK="${IOUTGT_SOCK:-/tmp/ioutgt-realwire.sock}"
+IOTGT_SOCK="${IOTGT_SOCK:-/tmp/iotgt-realwire.sock}"
 
 # Whether to touch any NIC hardware setting. NIC_TUNE=0 makes the harness only
 # create the netns, move the NICs in and address them -- no offloads toggle, no
@@ -106,18 +106,18 @@ NIC_TUNE="${NIC_TUNE:-1}"
 # missing non-/dev path is auto-created at BACKEND_GB; a /dev/* path must
 # already exist. Each is validated only when its target is started.
 NVMET_BACKEND="${NVMET_BACKEND:-}"   # nvmet device_path
-IOUTGT_BACKEND="${IOUTGT_BACKEND:-}"   # ioutgt --backend (BACKEND_GB from common.sh)
+IOTGT_BACKEND="${IOTGT_BACKEND:-}"   # iotgt --backend (BACKEND_GB from common.sh)
 
 # Queueing is capped TARGET-side on both targets and also requested by the
 # initiator, so each side grants min(host request, target cap):
-#   ioutgt : --io-threads / --io-queue-size
+#   iotgt : --io-threads / --io-queue-size
 #   nvmet  : subsystem attr_qid_max / port param_max_queue_size
 #   connect: --nr-io-queues / --queue-size
 # NR_QUEUES / QUEUE_SIZE come from common.sh.
 
-# ioutgt target-process knobs (IOUTGT_BIN / IOUTGT_SENDZC from common.sh).
-IOUTGT_PIDFILE="${IOUTGT_PIDFILE:-/tmp/ioutgt-realwire.pid}"
-IOUTGT_LOG="${IOUTGT_LOG:-/tmp/ioutgt-realwire.log}"
+# iotgt target-process knobs (IOTGT_BIN / IOTGT_SENDZC from common.sh).
+IOTGT_PIDFILE="${IOTGT_PIDFILE:-/tmp/iotgt-realwire.pid}"
+IOTGT_LOG="${IOTGT_LOG:-/tmp/iotgt-realwire.log}"
 
 usage() {
     cat <<EOF
@@ -125,40 +125,40 @@ two_nic/realwire_tcp.sh — drive an NVMe/TCP target + initiator across two real
 NICs on one host, isolating each NIC in its own netns to force the wire.
 
 Targets (same target IP $IP_T, distinct port/NQN/backend):
-  ioutgt   :$IOUTGT_PORT   $IOUTGT_NQN   (IOUTGT_BACKEND)
+  iotgt   :$IOTGT_PORT   $IOTGT_NQN   (IOTGT_BACKEND)
   nvmet    :$NVMET_PORT   $NVMET_NQN   (NVMET_BACKEND)
 
-Usage: $0 <subcommand> [nvmet|ioutgt]
+Usage: $0 <subcommand> [nvmet|iotgt]
        (selector verbs act on BOTH targets when the selector is omitted)
 
   up                            create netns, move NICs in, address, prove wire
   down                          remove netns, return NICs (run 'stop' first)
-  start         [nvmet|ioutgt]  start the target(s) (nvmet = in-kernel)
-  stop          [nvmet|ioutgt]  stop the target(s)
-  discover      [nvmet|ioutgt]  nvme discover
-  connect       [nvmet|ioutgt]  nvme connect; wait for the namespace device
-  disconnect    [nvmet|ioutgt]  nvme disconnect
-  fio           [nvmet|ioutgt]  fio on the connected device(s)
-  fio_verify    [nvmet|ioutgt]  data-integrity gate: mixed-size (4k-128k) writes
+  start         [nvmet|iotgt]  start the target(s) (nvmet = in-kernel)
+  stop          [nvmet|iotgt]  stop the target(s)
+  discover      [nvmet|iotgt]  nvme discover
+  connect       [nvmet|iotgt]  nvme connect; wait for the namespace device
+  disconnect    [nvmet|iotgt]  nvme disconnect
+  fio           [nvmet|iotgt]  fio on the connected device(s)
+  fio_verify    [nvmet|iotgt]  data-integrity gate: mixed-size (4k-128k) writes
                                 + crc32c read-back verify (FIO_VERIFY_MB/job)
   iperf                         raw-TCP iperf3 over the wire (server@NIC_T, client@NIC_I);
                                 link-only baseline, run before 'fio_perf'
-  fio_perf      [nvmet|ioutgt]  perf sweep: randread/randwrite x bs={4k,64k},
+  fio_perf      [nvmet|iotgt]  perf sweep: randread/randwrite x bs={4k,64k},
                                 one line per combo (iops/BW/fio_cpu)
   status                        netns, addresses, listeners, connected devices
   help                          this message
 
 Required env: NIC_T, NIC_I (two dedicated NICs cabled back-to-back) and the
-started target's backend (IOUTGT_BACKEND / NVMET_BACKEND, a file or bdev).
-Knobs: BACKEND_GB=$BACKEND_GB NR_QUEUES=$NR_QUEUES QUEUE_SIZE=$QUEUE_SIZE IOUTGT_SENDZC=$IOUTGT_SENDZC
+started target's backend (IOTGT_BACKEND / NVMET_BACKEND, a file or bdev).
+Knobs: BACKEND_GB=$BACKEND_GB NR_QUEUES=$NR_QUEUES QUEUE_SIZE=$QUEUE_SIZE IOTGT_SENDZC=$IOTGT_SENDZC
   HDGST=$HDGST DDGST=$DDGST
   NIC_TUNE=$NIC_TUNE   (0 = netns + addressing only; no offloads/channel/affinity tuning)
   IP_T=$IP_T IP_I=$IP_I PREFIX=$PREFIX MTU=$MTU  FIO_RW/BS/QD/JOBS/SECS
 
 Example:
-  export NIC_T=enp1s0f0 NIC_I=enp1s0f1 IOUTGT_BACKEND=/dev/sdb
-  sudo -E $0 up && sudo -E $0 start ioutgt
-  sudo -E $0 connect ioutgt && sudo -E $0 fio ioutgt
+  export NIC_T=enp1s0f0 NIC_I=enp1s0f1 IOTGT_BACKEND=/dev/sdb
+  sudo -E $0 up && sudo -E $0 start iotgt
+  sudo -E $0 connect iotgt && sudo -E $0 fio iotgt
 EOF
 }
 
@@ -173,13 +173,13 @@ case "${1:-}" in help|usage|-h|--help) usage; exit 0 ;; esac
 # in_net / NSDIR (nsenter --net into a namespace, keeping the mount ns so
 # configfs stays visible) live in common.sh, shared with two_nic/realwire_rdma.
 
-# Target context for common.sh's nvmet_setup/ioutgt_start. nvmet's configfs
+# Target context for common.sh's nvmet_setup/iotgt_start. nvmet's configfs
 # script runs via in_net (nsenter --net, keeping the mount ns so configfs stays
-# visible) so the listener socket is born in NS_T. ioutgt is pure userspace (no
+# visible) so the listener socket is born in NS_T. iotgt is pure userspace (no
 # configfs), so plain `ip netns exec` is enough for its launch prefix.
 nvmet_exec() { in_net "$NS_T" bash -c "$1"; }
-# shellcheck disable=SC2034  # consumed by common.sh's ioutgt_start
-IOUTGT_NETNS=(ip netns exec "$NS_T")
+# shellcheck disable=SC2034  # consumed by common.sh's iotgt_start
+IOTGT_NETNS=(ip netns exec "$NS_T")
 
 # Target NIC tuning context for common.sh's nic_default_queues / nic_offloads /
 # tune_target_nic / tune_status: the target NIC and the netns it lives in (the
@@ -256,9 +256,9 @@ cmd_status() {
     echo "== namespaces =="; ip netns list | grep -E "$NS_T|$NS_I" || echo "(none)"
     echo "== $NS_T link/addr =="; ip netns exec "$NS_T" ip -br addr 2>/dev/null || true
     echo "== $NS_I link/addr =="; ip netns exec "$NS_I" ip -br addr 2>/dev/null || true
-    echo "== $NS_T listeners =="; ip netns exec "$NS_T" ss -ltn 2>/dev/null | grep -E ":$IOUTGT_PORT|:$NVMET_PORT" || echo "(none)"
+    echo "== $NS_T listeners =="; ip netns exec "$NS_T" ss -ltn 2>/dev/null | grep -E ":$IOTGT_PORT|:$NVMET_PORT" || echo "(none)"
     echo "== connected devices =="
-    echo "  ioutgt ($IOUTGT_NQN): $(find_dev "$IOUTGT_NQN" || echo none)"
+    echo "  iotgt ($IOTGT_NQN): $(find_dev "$IOTGT_NQN" || echo none)"
     echo "  nvmet ($NVMET_NQN): $(find_dev "$NVMET_NQN" || echo none)"
     # NIC IRQ <-> io-thread separation table (common.sh; no-op if TUNE_NIC unset).
     tune_status
@@ -289,9 +289,9 @@ cmd_iperf() {
 }
 
 # IRQ affinity sync needs the IO queues connected (their pthread tids
-# appear in `ioutgt list`).
+# appear in `iotgt list`).
 post_connect_tune() {
-    case "$1" in ioutgt|"") tune_target_nic; tune_initiator_tcp ;; esac
+    case "$1" in iotgt|"") tune_target_nic; tune_initiator_tcp ;; esac
 }
 # Handled verbs exit with their command's status (dispatch contract).
 extra_verbs() { case "$1" in iperf) cmd_iperf; exit ;; *) return 1 ;; esac; }

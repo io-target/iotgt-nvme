@@ -1,9 +1,9 @@
 #!/bin/bash
 # Capture a real kernel-host <-> kernel-nvmet NVMe/TCP session on loopback
-# for byte-exact codec fixtures (ioutgt-nvme/docs/fixtures/). Run as root:
+# for byte-exact codec fixtures (iotgt-nvme/docs/fixtures/). Run as root:
 #
-#   sudo ioutgt-nvme/testing/capture-nvmet-fixtures.sh
-#   sudo BACKING=/dev/nvme0n1 NR_QUEUES=8 ioutgt-nvme/testing/capture-nvmet-fixtures.sh
+#   sudo iotgt-nvme/testing/capture-nvmet-fixtures.sh
+#   sudo BACKING=/dev/nvme0n1 NR_QUEUES=8 iotgt-nvme/testing/capture-nvmet-fixtures.sh
 #
 # Knobs are env vars (set them before the command; sudo passes them on):
 #   BACKING     backing file/bdev; default a fresh /tmp temp file we own
@@ -21,7 +21,7 @@
 # claims a free configfs port id (never touches an existing port) and
 # tears down its own :fixture subsystem left by a prior aborted run. The
 # file backend is opened O_DIRECT. Produces
-# ioutgt-nvme/docs/fixtures/nvmet-session.pcap.
+# iotgt-nvme/docs/fixtures/nvmet-session.pcap.
 # Requires: nvmet-tcp and nvme-tcp modules, nvme-cli, tcpdump.
 set -euo pipefail
 
@@ -29,7 +29,7 @@ SIZE_MB=${SIZE_MB:-64}
 NR_QUEUES=${NR_QUEUES:-16}
 QUEUE_SIZE=${QUEUE_SIZE:-128}
 PORT=${PORT:-4420}
-NQN="nqn.2026-06.io.ioutgt:fixture"
+NQN="nqn.2026-06.io.iotgt:fixture"
 CFG=/sys/kernel/config/nvmet
 OUT="$(dirname "$0")/../docs/fixtures"
 PORTDIR=""
@@ -39,7 +39,7 @@ PORTDIR=""
 if [ -n "${BACKING:-}" ]; then
     OWN_BACKING=0
 else
-    BACKING=$(mktemp /tmp/ioutgt-fixture-XXXX.img)
+    BACKING=$(mktemp /tmp/iotgt-fixture-XXXX.img)
     OWN_BACKING=1
     truncate -s "${SIZE_MB}M" "$BACKING"
 fi

@@ -1,9 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: ioutgt block-device backend: DSM discard frees space, Write Zeroes zeroes
+# vmtest-desc: iotgt block-device backend: DSM discard frees space, Write Zeroes zeroes
 # vmtest-requires: root nvme-cli util-linux
 #
-# Runs its own ioutgt target inside the guest on a loop device (the only
+# Runs its own iotgt target inside the guest on a loop device (the only
 # place a block device is available without root on the host), then drives
 # the two ONCS operations the file backend used to treat as no-ops on
 # bdevs and checks their *effect* on the backing store:
@@ -16,9 +16,9 @@
 # Either verb silently succeeding without touching the store is exactly the
 # bug this test pins, so both effects are asserted, not just exit status.
 #
-#   ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/ioutgt_bdev_discard.sh
-#   ioutgt-nvme/testing/run_vmtest.sh \
-#       ioutgt-nvme/testing/vmtest/ioutgt_bdev_discard.sh --sector-size 4096
+#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh
+#   iotgt-nvme/testing/run_vmtest.sh \
+#       iotgt-nvme/testing/vmtest/iotgt_bdev_discard.sh --sector-size 4096
 #
 # --sector-size N formats the loop device with an N-byte logical sector (a
 # 4Kn drive stand-in) and additionally asserts the host sees an N-byte LBA:
@@ -44,13 +44,13 @@ vt_require_cmd blkdiscard
 vt_require_cmd losetup
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-. "$HERE/../common/ioutgt_guest.sh"
+. "$HERE/../common/iotgt_guest.sh"
 
 PORT=14421
-NQN="nqn.2026-06.io.ioutgt:bdev"
+NQN="nqn.2026-06.io.iotgt:bdev"
 SIZE_MB=64
-IMG=/tmp/ioutgt-bdev.img
-PAT=/tmp/ioutgt-bdev.pat
+IMG=/tmp/iotgt-bdev.img
+PAT=/tmp/iotgt-bdev.pat
 MB=$((1024 * 1024))
 
 # Sparse backing file on a filesystem that can punch holes, so a discard
@@ -66,9 +66,9 @@ dmax=$(cat "/sys/block/$lname/queue/discard_max_bytes" 2>/dev/null || echo 0)
 
 alloc_bytes() { echo $(( $(stat -c %b "$IMG") * $(stat -c %B "$IMG") )); }
 
-ioutgt_guest_start "$LOOP" "$NQN" "$PORT"
-ioutgt_guest_connect "$NQN" "$PORT"
-NS=$(ioutgt_guest_wait_ns "$NQN")
+iotgt_guest_start "$LOOP" "$NQN" "$PORT"
+iotgt_guest_connect "$NQN" "$PORT"
+NS=$(iotgt_guest_wait_ns "$NQN")
 vt_log "namespace: $NS"
 
 # Geometry: the LBA the host was told must be the loop device's logical
@@ -114,4 +114,4 @@ cmp -n "$q" -i $((3 * q)) "$NS" "$PAT" ||
     vt_die "data beyond the Write Zeroes range was clobbered"
 vt_log "write zeroes: range zeroed, neighbour intact"
 
-vt_pass "ioutgt bdev discard + write zeroes reach the block device"
+vt_pass "iotgt bdev discard + write zeroes reach the block device"

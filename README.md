@@ -1,22 +1,22 @@
-# ioutgt-nvme
+# iotgt-nvme
 
-A userspace NVMe target on the [`ioutgt`](../ioutgt/) storage-target
+A userspace NVMe target on the [`iotgt`](../iotgt/) storage-target
 library: the sans-IO NVMe codec, the target model (subsystems,
 namespaces, controller registry), NVMe command execution, and the
 NVMe/TCP and NVMe/RDMA transports, shipped as one binary,
-`ioutgt-nvme --transport tcp|rdma`. Protocol behavior mirrors the Linux
+`iotgt-nvme --transport tcp|rdma`. Protocol behavior mirrors the Linux
 kernel target (nvmet); interop is validated against the kernel NVMe/TCP
 and NVMe/RDMA host drivers.
 
 ## Building
 
 ```sh
-cargo build --release -p ioutgt-nvme                         # ./target/release/ioutgt-nvme
-cargo build --release -p ioutgt-nvme --no-default-features   # NVMe/TCP only
+cargo build --release -p iotgt-nvme                         # ./target/release/iotgt-nvme
+cargo build --release -p iotgt-nvme --no-default-features   # NVMe/TCP only
 ```
 
 The `rdma` feature (default-on) builds the NVMe/RDMA transport and turns
-on `ioutgt/rdma`; it needs the rdma-core headers (`libibverbs-dev`,
+on `iotgt/rdma`; it needs the rdma-core headers (`libibverbs-dev`,
 `librdmacm-dev`) and clang libs ≤ 19 (set `LIBCLANG_PATH` when the
 system clang is newer; see
 [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24)).
@@ -26,14 +26,14 @@ system clang is newer; see
 
 ```sh
 # NVMe/TCP, one subsystem, one 1 GiB memory namespace
-ioutgt-nvme --listen 0.0.0.0:4420 --io-threads 4 --backend memory --mem-size-mb 1024
+iotgt-nvme --listen 0.0.0.0:4420 --io-threads 4 --backend memory --mem-size-mb 1024
 # NVMe/RDMA on an RDMA-capable NIC's address
-ioutgt-nvme --transport rdma --listen <rdma-ip>:4420 --backend /dev/nvme0n1
+iotgt-nvme --transport rdma --listen <rdma-ip>:4420 --backend /dev/nvme0n1
 # the target model from a kernel-nvmet JSON save (nvmetcli)
-ioutgt-nvme --config /etc/nvmet/config.json --io-threads 4
+iotgt-nvme --config /etc/nvmet/config.json --io-threads 4
 # runtime control
-ioutgt-nvme list
-ioutgt-nvme stat -i 1
+iotgt-nvme list
+iotgt-nvme stat -i 1
 ```
 
 Every flag, the config file, the control API and host connection:
@@ -43,7 +43,7 @@ Every flag, the config file, the control API and host connection:
 
 **NVMe/RDMA** (mlx5 100 GbE HCA, RoCEv2, looped inside the HCA)
 
-| phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
+| phase | iotgt IOPS | iotgt BW | nvmet IOPS | nvmet BW | iotgt vs nvmet |
 |-------|------------|-----------|------------|----------|-----------------|
 | 4k randread | 254.2k | 993 MiB/s | 228.7k | 894 MiB/s | **+11.1%** |
 | 4k randwrite | 259.6k | 1014 MiB/s | 261.0k | 1020 MiB/s | −0.5% |
@@ -52,7 +52,7 @@ Every flag, the config file, the control API and host connection:
 
 **NVMe/TCP** (same NIC, over the cable)
 
-| phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
+| phase | iotgt IOPS | iotgt BW | nvmet IOPS | nvmet BW | iotgt vs nvmet |
 |-------|------------|-----------|------------|----------|-----------------|
 | 4k randread | 239.5k | 936 MiB/s | 111.0k | 434 MiB/s | **+115.8%** |
 | 4k randwrite | 249.3k | 974 MiB/s | 116.0k | 453 MiB/s | **+114.9%** |
@@ -74,16 +74,16 @@ to one HCA, which loops RoCE internally, so those numbers exercise the
 HCA but are not bounded by the 100 GbE link. fio ran
 as a single job at qd 128, 15 s/phase, on real NVMe SSD backends, pinned
 with `taskset`; post-connect the harness pins the RX/CQ IRQ placement, so
-ioutgt's single-job numbers are reproducible across reconnects instead
+iotgt's single-job numbers are reproducible across reconnects instead
 of an RSS/vector placement lottery. This tuning is not symmetric: for
 nvmet only the RDMA initiator CQ IRQs are placed, and its TCP runs keep
 default RSS. To reproduce:
 
 ```sh
 export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
-export IOUTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
+export IOTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
 export NR_QUEUES=16 QUEUE_SIZE=128 FIO_JOBS=1 FIO_QD=128 FIO_SECS=15
-W=ioutgt-nvme/testing/two_nic/realwire_tcp.sh   # or realwire_rdma.sh
+W=iotgt-nvme/testing/two_nic/realwire_tcp.sh   # or realwire_rdma.sh
 $W up
 $W start && $W connect
 taskset -c <cpu> $W fio_perf
@@ -94,14 +94,14 @@ $W down
 ## Testing
 
 ```sh
-cargo test -p ioutgt-nvme                # codec, fuzz, in-process integration suites
-ioutgt-nvme/testing/run_interop.sh       # VM: discover/connect, fio --verify, fs stage
-ioutgt-nvme/testing/run_interop.sh ioutgt_fio   # only the fio data-integrity stage
-ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/   # every guest test
-ioutgt-nvme/testing/run_affinity.sh      # multi-NUMA guest: spread_cpus placement
-ioutgt-nvme/testing/run_rdma_loopback.sh # rxe: verbs/CM + NVMe/RDMA loopback tests
-ioutgt-nvme/testing/run_rdma_connect.sh  # rxe: kernel nvme-rdma host bring-up
-ioutgt-nvme/testing/ioutgt_xfstests.sh   # xfstests -g quick over TCP and RDMA
+cargo test -p iotgt-nvme                # codec, fuzz, in-process integration suites
+iotgt-nvme/testing/run_interop.sh       # VM: discover/connect, fio --verify, fs stage
+iotgt-nvme/testing/run_interop.sh iotgt_fio   # only the fio data-integrity stage
+iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/   # every guest test
+iotgt-nvme/testing/run_affinity.sh      # multi-NUMA guest: spread_cpus placement
+iotgt-nvme/testing/run_rdma_loopback.sh # rxe: verbs/CM + NVMe/RDMA loopback tests
+iotgt-nvme/testing/run_rdma_connect.sh  # rxe: kernel nvme-rdma host bring-up
+iotgt-nvme/testing/iotgt_xfstests.sh   # xfstests -g quick over TCP and RDMA
 ```
 
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)
@@ -115,7 +115,7 @@ nvmet need two cabled NIC ports: `testing/run_fio_perf.sh` and
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md) — as-built spec of the
-  NVMe side (the engine underneath: [`ioutgt/docs/architecture.md`](../ioutgt/docs/architecture.md)).
+  NVMe side (the engine underneath: [`iotgt/docs/architecture.md`](../iotgt/docs/architecture.md)).
 - [`docs/usage.md`](docs/usage.md) — command line, config file, control
   API, host connection, test harnesses.
 - [`docs/nvme-tcp.md`](docs/nvme-tcp.md) — the NVMe/TCP transport: PDU

@@ -12,9 +12,9 @@ use std::io::Write;
 use std::time::Duration;
 
 use common::{Client, NQN, pattern, rw_sqe};
-use ioutgt_nvme::pdu::{self, PduKind};
-use ioutgt_nvme::tcp::H2C_DIRECT_MIN;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::{self, PduKind};
+use iotgt_nvme::tcp::H2C_DIRECT_MIN;
+use iotgt_nvme::{spec, status};
 
 /// The direct-path gate, taken from the target crate so a retuned
 /// threshold cannot silently de-fang the edge tests.
@@ -24,10 +24,10 @@ const THRESHOLD: usize = H2C_DIRECT_MIN as usize;
 const DELAY: Duration = Duration::from_millis(30);
 
 fn start_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// Admin + IO queue pair; the admin connection must outlive the IO one

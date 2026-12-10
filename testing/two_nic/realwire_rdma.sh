@@ -3,7 +3,7 @@
 # two_nic/realwire_rdma.sh — the NVMe/RDMA (RoCEv2) sibling of
 # two_nic/realwire_tcp.sh: run an NVMe/RDMA target and initiator on ONE host but
 # force the traffic across two real RoCE NICs (real hardware offload), for both
-# the in-kernel nvmet-rdma target and ioutgt-nvme (rdma), so the two can be
+# the in-kernel nvmet-rdma target and iotgt-nvme (rdma), so the two can be
 # compared back to back on the same wire.
 #
 # TOPOLOGY — asymmetric, unlike the TCP sibling
@@ -19,7 +19,7 @@
 #   ┌───────────────────────────┐    ┌────────────────────────────┐
 #   │ NIC_T  IP_T  + ibdev_T     │    │ NIC_I  IP_I  + ibdev_I      │
 #   │ nvmet-rdma :24420          │    │ nvme connect -t rdma        │
-#   │ ioutgt-nvme (rdma) :14420    │    │                             │
+#   │ iotgt-nvme (rdma) :14420    │    │                             │
 #   └─────────────┬─────────────┘    └─────────────┬──────────────┘
 #                 │      physical cable/switch       │
 #                 └──────────────────────────────────┘
@@ -42,15 +42,15 @@
 #   cannot be split across netns).
 #
 # Two targets, distinct port/NQN/backend, both reachable on the same target IP:
-#   ioutgt : 14420  nqn...:ioutgt   IOUTGT_BACKEND   (ioutgt-nvme (rdma))
+#   iotgt : 14420  nqn...:iotgt   IOTGT_BACKEND   (iotgt-nvme (rdma))
 #   nvmet  : 24420  nqn...:nvmet    NVMET_BACKEND    (in-kernel nvmet-rdma)
 #
-# USAGE (one env block, then subcommands; selector verbs take nvmet|ioutgt)
+# USAGE (one env block, then subcommands; selector verbs take nvmet|iotgt)
 #   export NIC_T=mlx5p1 NIC_I=mlx5p2
-#   export IOUTGT_BACKEND=/dev/nvme0n1 NVMET_BACKEND=/dev/nvme1n1
+#   export IOTGT_BACKEND=/dev/nvme0n1 NVMET_BACKEND=/dev/nvme1n1
 #   sudo -E ./two_nic/realwire_rdma.sh up
 #   sudo -E ./two_nic/realwire_rdma.sh start                # both targets
-#   sudo -E ./two_nic/realwire_rdma.sh connect ioutgt       # or just one
+#   sudo -E ./two_nic/realwire_rdma.sh connect iotgt       # or just one
 #   sudo -E ./two_nic/realwire_rdma.sh fio                  # both, back to back
 #   sudo -E ./two_nic/realwire_rdma.sh fio_perf             # perf sweep, both
 #   sudo -E ./two_nic/realwire_rdma.sh disconnect
@@ -58,15 +58,15 @@
 #   sudo -E ./two_nic/realwire_rdma.sh down
 #
 # KNOBS (env vars; see also common.sh)
-#   IOUTGT_BACKEND / NVMET_BACKEND   each target's file or block device
+#   IOTGT_BACKEND / NVMET_BACKEND   each target's file or block device
 #   BACKEND_GB=2        size of an auto-created backing file
-#   NR_QUEUES=4         IO queues   (ioutgt --io-threads; connect -i)
-#   QUEUE_SIZE=128      IO qdepth    (ioutgt --io-queue-size; connect -q)
+#   NR_QUEUES=4         IO queues   (iotgt --io-threads; connect -i)
+#   QUEUE_SIZE=128      IO qdepth    (iotgt --io-queue-size; connect -q)
 #   IP_T/IP_I/PREFIX/MTU             addressing (jumbo MTU 9000 by default)
 #   FIO_RW/BS/QD/JOBS/SECS           fio / fio_perf parameters
 set -euo pipefail
 
-# RDMA fabric: selects ioutgt-nvme (rdma), nvmet-rdma, `nvme -t rdma`, and (in
+# RDMA fabric: selects iotgt-nvme (rdma), nvmet-rdma, `nvme -t rdma`, and (in
 # common.sh) forces digests + send-zc off. Must be set before common.sh.
 export TRANSPORT=rdma
 
@@ -78,7 +78,7 @@ PREFIX="${PREFIX:-24}"
 # Jumbo by default; RoCE large-IO benefits from fewer, bigger frames. Both NICs
 # (cabled back-to-back) must agree. Override MTU=1500 for a link that can't.
 MTU="${MTU:-9000}"
-# Ports/NQNs/HOSTNQN come from common.sh's shared identity block (ioutgt
+# Ports/NQNs/HOSTNQN come from common.sh's shared identity block (iotgt
 # 14420, nvmet 24420, distinct NQNs, so both run at once on one target IP).
 
 # Transport context consumed by common.sh: the target listens on IP_T in the
@@ -93,7 +93,7 @@ ini_exec() { ip netns exec "$NS_I" "$@"; }
 # Per-target backend (file or block device); each target has its OWN, so one env
 # block drives both. Validated only when its target is started.
 NVMET_BACKEND="${NVMET_BACKEND:-}"
-IOUTGT_BACKEND="${IOUTGT_BACKEND:-}"
+IOTGT_BACKEND="${IOTGT_BACKEND:-}"
 
 # Whether to touch IRQ affinity after connect. NIC_TUNE=0 skips the
 # comp-vector IRQ <-> io-thread convergence (same knob as the TCP driver;
@@ -107,10 +107,10 @@ TUNE_NIC="${NIC_T:-}"
 # shellcheck disable=SC2034
 TUNE_COMP_VECTOR=1
 
-# ioutgt target-process knobs.
-IOUTGT_SOCK="${IOUTGT_SOCK:-/tmp/ioutgt-realwire-rdma.sock}"
-IOUTGT_PIDFILE="${IOUTGT_PIDFILE:-/tmp/ioutgt-realwire-rdma.pid}"
-IOUTGT_LOG="${IOUTGT_LOG:-/tmp/ioutgt-realwire-rdma.log}"
+# iotgt target-process knobs.
+IOTGT_SOCK="${IOTGT_SOCK:-/tmp/iotgt-realwire-rdma.sock}"
+IOTGT_PIDFILE="${IOTGT_PIDFILE:-/tmp/iotgt-realwire-rdma.pid}"
+IOTGT_LOG="${IOTGT_LOG:-/tmp/iotgt-realwire-rdma.log}"
 
 usage() {
     cat <<EOF
@@ -118,32 +118,32 @@ two_nic/realwire_rdma.sh — NVMe/RDMA target + initiator across two real RoCE
 NICs on one host. The target (NIC_T + its rdma device) stays in the ROOT netns
 (nvmet-rdma can only listen there); only the initiator (NIC_I) is isolated in
 its own netns, which still forces hardware-offloaded RoCE over the wire.
-Compares ioutgt-nvme (rdma) vs the in-kernel nvmet-rdma target.
+Compares iotgt-nvme (rdma) vs the in-kernel nvmet-rdma target.
 
 Targets (same target IP $IP_T, distinct port/NQN/backend):
-  ioutgt   :$IOUTGT_PORT   $IOUTGT_NQN   (IOUTGT_BACKEND)
+  iotgt   :$IOTGT_PORT   $IOTGT_NQN   (IOTGT_BACKEND)
   nvmet    :$NVMET_PORT   $NVMET_NQN   (NVMET_BACKEND)
 
-Usage: $0 <subcommand> [nvmet|ioutgt]
+Usage: $0 <subcommand> [nvmet|iotgt]
        (selector verbs act on BOTH targets when the selector is omitted)
 
   up                            rdma-exclusive; address NIC_T in root, isolate
                                 NIC_I (+ its rdma dev) in $NS_I; prove wire
   down                          remove $NS_I (returns NIC_I + its rdma dev to root)
-  start         [nvmet|ioutgt]  start the target(s) (nvmet = in-kernel)
-  stop          [nvmet|ioutgt]  stop the target(s)
-  discover      [nvmet|ioutgt]  nvme discover -t rdma
-  connect       [nvmet|ioutgt]  nvme connect -t rdma; wait for the namespace
-  disconnect    [nvmet|ioutgt]  nvme disconnect
-  fio           [nvmet|ioutgt]  fio on the connected device(s)
-  fio_verify    [nvmet|ioutgt]  data-integrity gate: mixed-size (4k-128k) writes
+  start         [nvmet|iotgt]  start the target(s) (nvmet = in-kernel)
+  stop          [nvmet|iotgt]  stop the target(s)
+  discover      [nvmet|iotgt]  nvme discover -t rdma
+  connect       [nvmet|iotgt]  nvme connect -t rdma; wait for the namespace
+  disconnect    [nvmet|iotgt]  nvme disconnect
+  fio           [nvmet|iotgt]  fio on the connected device(s)
+  fio_verify    [nvmet|iotgt]  data-integrity gate: mixed-size (4k-128k) writes
                                 + crc32c read-back verify (FIO_VERIFY_MB/job)
   ibperf                        RDMA link baseline over the wire (perftest
                                 ib_send/write/read_bw); needs only 'up' — run
                                 before 'fio_perf', like the TCP driver's iperf
-  fio_perf      [nvmet|ioutgt]  perf sweep: randread/randwrite x bs={4k,64k}
+  fio_perf      [nvmet|iotgt]  perf sweep: randread/randwrite x bs={4k,64k}
   status                        netns, rdma links, addresses, connected devices
-  stat          [args...]       ioutgt per-queue counters (passthrough to the
+  stat          [args...]       iotgt per-queue counters (passthrough to the
                                 binary's stat client; e.g. 'stat --clear',
                                 'stat -i 1'). WR + batch-histogram rows
                                 show submission (wr/doorbell) + completion
@@ -151,13 +151,13 @@ Usage: $0 <subcommand> [nvmet|ioutgt]
   help                          this message
 
 Required env: NIC_T, NIC_I (two SEPARATE RoCE cards cabled back-to-back) and the
-started target's backend (IOUTGT_BACKEND / NVMET_BACKEND, a file or bdev).
+started target's backend (IOTGT_BACKEND / NVMET_BACKEND, a file or bdev).
 Knobs: BACKEND_GB=$BACKEND_GB NR_QUEUES=$NR_QUEUES QUEUE_SIZE=$QUEUE_SIZE
   IP_T=$IP_T IP_I=$IP_I PREFIX=$PREFIX MTU=$MTU  FIO_RW/BS/QD/JOBS/SECS
   NIC_TUNE=$NIC_TUNE (0 = skip the post-connect comp-vector IRQ affinity sync)
 
 Example:
-  export NIC_T=mlx5p1 NIC_I=mlx5p2 IOUTGT_BACKEND=/dev/nvme0n1 NVMET_BACKEND=/dev/nvme1n1
+  export NIC_T=mlx5p1 NIC_I=mlx5p2 IOTGT_BACKEND=/dev/nvme0n1 NVMET_BACKEND=/dev/nvme1n1
   sudo -E $0 up && sudo -E $0 start
   sudo -E $0 connect && sudo -E $0 fio_perf && sudo -E $0 disconnect
   sudo -E $0 stop && sudo -E $0 down
@@ -170,13 +170,13 @@ case "${1:-}" in help|usage|-h|--help) usage; exit 0 ;; esac
 [ "$(id -u)" -eq 0 ] || { echo "must run as root (use sudo)"; exit 1; }
 command -v rdma >/dev/null 2>&1 || { echo "the 'rdma' tool is required (install iproute2/rdma-core)"; exit 1; }
 
-# Target context for common.sh's nvmet_setup/ioutgt_start: BOTH targets run in
-# the ROOT netns (nvmet-rdma's listener is pinned to init_net; ioutgt-nvme (rdma)
+# Target context for common.sh's nvmet_setup/iotgt_start: BOTH targets run in
+# the ROOT netns (nvmet-rdma's listener is pinned to init_net; iotgt-nvme (rdma)
 # binds IP_T on NIC_T's rdma device, which also stays in root). So no netns
-# wrapper for either — a plain subshell and an empty ioutgt launch prefix.
+# wrapper for either — a plain subshell and an empty iotgt launch prefix.
 nvmet_exec() { bash -c "$1"; }
-# shellcheck disable=SC2034  # consumed by common.sh's ioutgt_start
-IOUTGT_NETNS=()
+# shellcheck disable=SC2034  # consumed by common.sh's iotgt_start
+IOTGT_NETNS=()
 
 # =====================================================================
 # The whole one-host topology (target stays in root, initiator isolated,
@@ -193,9 +193,9 @@ cmd_status() {
     echo "== $NS_I rdma link (initiator) =="; ip netns exec "$NS_I" rdma link show 2>/dev/null || echo "(none)"
     echo "== root addr (target) =="; ip -br addr 2>/dev/null | grep -E "${NIC_T:-NoSuchNic}" || echo "($NIC_T not in root?)"
     echo "== $NS_I addr (initiator) =="; ip netns exec "$NS_I" ip -br addr 2>/dev/null || true
-    echo "== listeners (root :$IOUTGT_PORT/:$NVMET_PORT) =="; ss -ltn 2>/dev/null | grep -E ":$IOUTGT_PORT|:$NVMET_PORT" || echo "(RDMA listeners are not TCP sockets; check rdma resource)"
+    echo "== listeners (root :$IOTGT_PORT/:$NVMET_PORT) =="; ss -ltn 2>/dev/null | grep -E ":$IOTGT_PORT|:$NVMET_PORT" || echo "(RDMA listeners are not TCP sockets; check rdma resource)"
     echo "== connected devices =="
-    echo "  ioutgt ($IOUTGT_NQN): $(find_dev "$IOUTGT_NQN" || echo none)"
+    echo "  iotgt ($IOTGT_NQN): $(find_dev "$IOTGT_NQN" || echo none)"
     echo "  nvmet ($NVMET_NQN): $(find_dev "$NVMET_NQN" || echo none)"
     tune_status
 }
@@ -291,13 +291,13 @@ cmd_ibperf() {
 # IRQ affinity sync needs the IO queues connected (their pthread tids
 # appear in `list`).
 post_connect_tune() {
-    case "$1" in ioutgt|"") tune_target_rdma ;; esac
+    case "$1" in iotgt|"") tune_target_rdma ;; esac
     # Initiator CQ vectors are per connected controller; both connections
     # share hctx maps, so idempotent.
     case "$1" in
-        ioutgt) tune_initiator_rdma "$IOUTGT_NQN" ;;
+        iotgt) tune_initiator_rdma "$IOTGT_NQN" ;;
         nvmet)  tune_initiator_rdma "$NVMET_NQN" ;;
-        "")     tune_initiator_rdma "$IOUTGT_NQN"
+        "")     tune_initiator_rdma "$IOTGT_NQN"
                 tune_initiator_rdma "$NVMET_NQN" ;;
     esac
 }
@@ -305,7 +305,7 @@ post_connect_tune() {
 extra_verbs() {
     case "$1" in
         ibperf) cmd_ibperf; exit ;;
-        stat)   shift; exec "$IOUTGT_BIN" stat --socket "$IOUTGT_SOCK" "$@" ;;
+        stat)   shift; exec "$IOTGT_BIN" stat --socket "$IOTGT_SOCK" "$@" ;;
         *)      return 1 ;;
     esac
 }

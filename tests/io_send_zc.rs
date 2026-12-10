@@ -10,19 +10,19 @@ mod common;
 use std::time::Duration;
 
 use common::{Client, NQN, rw_sqe};
-use ioutgt_nvme::pdu::PduKind;
-use ioutgt_nvme::{spec, status};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::{spec, status};
 
 const BLOCK: u64 = 512;
 /// 128 KiB: a full-size slot payload riding the ZC path.
 const BIG: u32 = 131_072;
 
 fn spawn_zc_target() -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.proto.send_zc = true;
-    ioutgt_nvme::tcp::spawn_target(config).expect("target start")
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 fn fill_pattern(buf: &mut [u8], seed: u8) {

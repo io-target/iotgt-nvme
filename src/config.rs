@@ -1,5 +1,5 @@
 //! NVMe target configuration: [`NvmeConfig`], the protocol half of the
-//! harness [`TargetConfig`](ioutgt::harness::TargetConfig), and the
+//! harness [`TargetConfig`](iotgt::harness::TargetConfig), and the
 //! target-model structures an nvmetcli-format config file
 //! ([`crate::nvmet`]) loads into.
 
@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use crate::registry::CNTLID_MAX;
 use crate::subsystem::TransportType;
-use ioutgt::control::config::BackendConfig;
+use iotgt::control::config::BackendConfig;
 
 /// The NVMe-owned part of the target configuration, carried in
-/// [`TargetConfig::proto`](ioutgt::harness::TargetConfig::proto).
+/// [`TargetConfig::proto`](iotgt::harness::TargetConfig::proto).
 #[derive(Debug, Clone)]
 pub struct NvmeConfig {
     /// Accept a host's header-digest request (TCP).
@@ -49,7 +49,7 @@ pub struct NvmeConfig {
 /// The full NVMe target configuration: the harness engine knobs plus
 /// [`NvmeConfig`]. Built from CLI flags — optionally overlaid with an
 /// nvmetcli-format file ([`apply_file`]) — or [`single_memory`] in tests.
-pub type TargetConfig = ioutgt::harness::TargetConfig<NvmeConfig>;
+pub type TargetConfig = iotgt::harness::TargetConfig<NvmeConfig>;
 
 /// One subsystem, one memory namespace — the test/bring-up shape.
 pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
@@ -57,7 +57,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
         listen: "0.0.0.0:4420".parse().expect("static addr"),
         io_threads: 2,
         pin_threads: false,
-        queue_buf_bytes: ioutgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024,
+        queue_buf_bytes: iotgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024,
         control_socket: None,
         idle_teardown: Some(Duration::from_secs(30)),
         proto: NvmeConfig {
@@ -92,7 +92,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
 ///
 /// A file defining several ports for `trtype` is served one
 /// process per port: this call forks the extra port processes
-/// ([`ioutgt::harness::fork_per_port`]) and returns in every one of them
+/// ([`iotgt::harness::fork_per_port`]) and returns in every one of them
 /// with its own port's model. The calling (foreground) process keeps
 /// the lowest portid and its configured control socket; each forked
 /// port derives `<socket>.port<id>` and dies with the parent
@@ -103,7 +103,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
 pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) -> io::Result<()> {
     let targets = crate::nvmet::load(path, trtype).map_err(io::Error::other)?;
     let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
-    let (index, mine) = ioutgt::harness::fork_per_port(targets)?;
+    let (index, mine) = iotgt::harness::fork_per_port(targets)?;
     cfg.listen = mine.listen;
     cfg.proto.subsystems = mine.subsystems;
     // Disjoint cntlid slice per port process: cntlids are unique
@@ -142,11 +142,11 @@ pub struct SubsystemConfig {
 }
 
 pub(crate) fn default_serial() -> String {
-    "IOUTGT0001".into()
+    "IOTGT0001".into()
 }
 
 pub(crate) fn default_model() -> String {
-    "ioutgt".into()
+    "iotgt".into()
 }
 
 /// One namespace.
@@ -200,7 +200,7 @@ mod tests {
 
     fn subsystem(namespaces: Vec<NamespaceConfig>) -> SubsystemConfig {
         SubsystemConfig {
-            nqn: "nqn.2026-06.io.ioutgt:a".into(),
+            nqn: "nqn.2026-06.io.iotgt:a".into(),
             serial: default_serial(),
             model: default_model(),
             allow_any_host: true,

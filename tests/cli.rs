@@ -1,12 +1,12 @@
-//! Command-line validation of the single `ioutgt-nvme` binary.
+//! Command-line validation of the single `iotgt-nvme` binary.
 
 use std::process::{Command, Output};
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ioutgt-nvme"))
+    Command::new(env!("CARGO_BIN_EXE_iotgt-nvme"))
         .args(args)
         .output()
-        .expect("run ioutgt-nvme")
+        .expect("run iotgt-nvme")
 }
 
 fn stderr(out: &Output) -> String {
@@ -47,7 +47,7 @@ fn rdma_without_feature_is_a_clear_error() {
 /// validation must not reject it, whatever transport or flags are named.
 #[test]
 fn client_subcommands_skip_server_flag_validation() {
-    let sock = "/nonexistent/ioutgt-nvme-cli-test.sock";
+    let sock = "/nonexistent/iotgt-nvme-cli-test.sock";
     let out = run(&["--transport", "rdma", "--send-zc", "stat", "--socket", sock]);
     let err = stderr(&out);
     assert!(!out.status.success());

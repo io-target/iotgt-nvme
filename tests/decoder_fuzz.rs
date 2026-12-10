@@ -6,7 +6,7 @@
 //! libFuzzer target later; this seeded version runs in every `cargo
 //! test`.)
 
-use ioutgt_nvme::pdu::PduDecoder;
+use iotgt_nvme::pdu::PduDecoder;
 
 struct XorShift(u64);
 
@@ -91,13 +91,13 @@ fn mutated_valid_frames_never_panic() {
     // A valid little session: ICReq + capsule cmd with payload + R2T.
     let mut session = Vec::new();
     let mut buf = [0u8; 256];
-    let n = ioutgt_nvme::pdu::encode_icreq(&mut buf, true, true, 4);
+    let n = iotgt_nvme::pdu::encode_icreq(&mut buf, true, true, 4);
     session.extend_from_slice(&buf[..n]);
-    let sqe = ioutgt_nvme::spec::Sqe::zeroed();
-    let n = ioutgt_nvme::pdu::encode_capsule_cmd(&mut buf, &sqe, false, 512, false);
+    let sqe = iotgt_nvme::spec::Sqe::zeroed();
+    let n = iotgt_nvme::pdu::encode_capsule_cmd(&mut buf, &sqe, false, 512, false);
     session.extend_from_slice(&buf[..n]);
     session.extend_from_slice(&[0xA5; 512]);
-    let n = ioutgt_nvme::pdu::encode_r2t(&mut buf, 1, 2, 0, 4096, false);
+    let n = iotgt_nvme::pdu::encode_r2t(&mut buf, 1, 2, 0, 4096, false);
     session.extend_from_slice(&buf[..n]);
 
     for _ in 0..20_000 {

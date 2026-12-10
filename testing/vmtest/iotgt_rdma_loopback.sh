@@ -1,29 +1,29 @@
 #!/bin/bash
-# vmtest-desc: ioutgt RDMA verbs/CM + NVMe/RDMA rxe-loopback functional tests
+# vmtest-desc: iotgt RDMA verbs/CM + NVMe/RDMA rxe-loopback functional tests
 # vmtest-requires: root
 # vmtest-prepare: common/prepare_rdma_loopback.sh
 set -u
-# Run by path from the ioutgt tree: this file is
-# ioutgt-nvme/testing/vmtest/<me>, so the testing dir is one level up.
+# Run by path from the iotgt tree: this file is
+# iotgt-nvme/testing/vmtest/<me>, so the testing dir is one level up.
 TESTING="$(cd "$(dirname "$0")/.." && pwd)"
-# The lib test harnesses (`ioutgt`'s for the neutral verbs/CM layer,
-# `ioutgt-nvme`'s for the NVMe/RDMA transport) cannot be picked out in
+# The lib test harnesses (`iotgt`'s for the neutral verbs/CM layer,
+# `iotgt-nvme`'s for the NVMe/RDMA transport) cannot be picked out in
 # here: cargo drops several <crate>-<hash> executables into
 # target/debug/deps and they all answer --list, so only cargo's own
 # metadata distinguishes them. The host side selects them and publishes
 # the paths, one per line, through the marker dir, the same channel
 # run_interop.sh uses for the t/io_uring probe.
 # Read it from the marker, not from the environment: only a fixed set of
-# variables crosses into the guest (the runner's GUEST_ENV), so an IOUTGT_*
+# variables crosses into the guest (the runner's GUEST_ENV), so an IOTGT_*
 # override set here would never arrive. The launcher honours
-# IOUTGT_RDMA_TEST_BIN on the host and writes the result below.
-BINS="$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/ioutgt_rdma_test_bin" 2>/dev/null || true)"
+# IOTGT_RDMA_TEST_BIN on the host and writes the result below.
+BINS="$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/iotgt_rdma_test_bin" 2>/dev/null || true)"
 for BIN in ${BINS:-<none>}; do
     [ -x "$BIN" ] && continue
     echo "[rdma] RESULT: FAIL (no test binary published at"
-    echo "       \$VMTEST_DATA_DIR/tmp/ioutgt_rdma_test_bin, or $BIN missing)"
-    echo "       run ioutgt-nvme/testing/run_rdma_loopback.sh -- it selects the lib test"
-    echo "       harnesses with cargo and publishes them; IOUTGT_RDMA_TEST_BIN"
+    echo "       \$VMTEST_DATA_DIR/tmp/iotgt_rdma_test_bin, or $BIN missing)"
+    echo "       run iotgt-nvme/testing/run_rdma_loopback.sh -- it selects the lib test"
+    echo "       harnesses with cargo and publishes them; IOTGT_RDMA_TEST_BIN"
     echo "       overrides that choice, set on the HOST."
     exit 1
 done
@@ -39,10 +39,10 @@ rxe_setup || echo "[rdma] rxe bring-up incomplete (no netdev/IP?) — proceeding
 ibv_devinfo 2>&1 | grep -E "hca_id|state:|link_layer" | head -6
 # The CM loopback test connects to the rxe netdev's own IP; publish it.
 if [ -n "${RXE_IP:-}" ]; then
-	IOUTGT_RXE_IP="$RXE_IP"
-	export IOUTGT_RXE_IP
+	IOTGT_RXE_IP="$RXE_IP"
+	export IOTGT_RXE_IP
 fi
-echo "[rdma] rxe ip=${IOUTGT_RXE_IP:-<none>}"
+echo "[rdma] rxe ip=${IOTGT_RXE_IP:-<none>}"
 rc=0
 for BIN in $BINS; do
 	echo "[rdma] === running rxe_ tests: $(basename "$BIN") ==="

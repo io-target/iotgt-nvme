@@ -1,9 +1,9 @@
 #!/bin/bash
-# Generic runner for the guest tests in ioutgt-nvme/testing/vmtest/.
+# Generic runner for the guest tests in iotgt-nvme/testing/vmtest/.
 #
-#   ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/ioutgt_tbkas.sh
-#   ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/ioutgt_fio.sh
-#   ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/  # every test
+#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_tbkas.sh
+#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/iotgt_fio.sh
+#   iotgt-nvme/testing/run_vmtest.sh iotgt-nvme/testing/vmtest/  # every test
 #
 # Takes a script's path, and anything after it is passed to that test; or
 # a directory, in which case every runnable script under it is run in
@@ -12,10 +12,10 @@
 # to every test.
 #
 # "Runnable" means the file carries a `# vmtest-desc:` header: the
-# libraries under ioutgt-nvme/testing/common/ are sourced by an entry
+# libraries under iotgt-nvme/testing/common/ are sourced by an entry
 # script, and a directory sweep must not try to execute one.
 #
-# Like run_interop.sh, this stands up a host-side ioutgt target for the
+# Like run_interop.sh, this stands up a host-side iotgt target for the
 # guest to connect to at 10.0.2.2:$PORT and publishes the marker files
 # the guest reads (env does not cross into the VM). Tests that run their
 # own target inside the guest (affinity, rdma_*, spdk) simply ignore it.
@@ -24,10 +24,10 @@
 # matrix with its own soak mode and RSS gate. This one is the general
 # launcher, and where integration tests will hang off.
 #
-# Knobs: IOUTGT_BACKEND=memory|null|file, IOUTGT_FILE_MB, IOUTGT_PORT,
-#   IOUTGT_IO_THREADS, IOUTGT_SEND_ZC=1, IOUTGT_IO_QUEUE_SIZE,
-#   IOUTGT_RECV_BUF_MB, IOUTGT_ENABLE_KILL=1; VM config in
-#   ioutgt-nvme/testing/common/vmtest.sh (VMTEST_KERNEL, VMTEST_RWDIR,
+# Knobs: IOTGT_BACKEND=memory|null|file, IOTGT_FILE_MB, IOTGT_PORT,
+#   IOTGT_IO_THREADS, IOTGT_SEND_ZC=1, IOTGT_IO_QUEUE_SIZE,
+#   IOTGT_RECV_BUF_MB, IOTGT_ENABLE_KILL=1; VM config in
+#   iotgt-nvme/testing/common/vmtest.sh (VMTEST_KERNEL, VMTEST_RWDIR,
 #   VMTEST_NUMA_NODES).
 set -eu
 
@@ -40,11 +40,11 @@ TOP="$(cd "$TESTING/../.." && pwd)"         # workspace root: Cargo.toml, target
 runnable() { grep -q '^# vmtest-desc:' "$1" 2>/dev/null; }
 
 [ $# -ge 1 ] || {
-    echo "usage: $0 ioutgt-nvme/testing/vmtest/<test>.sh [args...]" >&2
-    echo "       $0 ioutgt-nvme/testing/vmtest/            # run them all" >&2
+    echo "usage: $0 iotgt-nvme/testing/vmtest/<test>.sh [args...]" >&2
+    echo "       $0 iotgt-nvme/testing/vmtest/            # run them all" >&2
     echo "runnable tests:" >&2
     for f in "$TESTING"/vmtest/*.sh; do
-        runnable "$f" && echo "  ioutgt-nvme/testing/vmtest/$(basename "$f")" >&2
+        runnable "$f" && echo "  iotgt-nvme/testing/vmtest/$(basename "$f")" >&2
     done
     exit 2
 }
@@ -68,43 +68,43 @@ else
     runnable "$TARGET_ARG" || {
         echo "not a runnable test (no '# vmtest-desc:' header): $TARGET_ARG" >&2
         echo "sourced libraries are run through an entry script in" \
-            "ioutgt-nvme/testing/vmtest/" >&2
+            "iotgt-nvme/testing/vmtest/" >&2
         exit 2
     }
     TESTS=("$TARGET_ARG")
 fi
 
-PORT="${IOUTGT_PORT:-14420}"
-LOG="$TOP/target/ioutgt-vmtest.log"
-CTL_SOCK="$TOP/target/ioutgt-vmtest.sock"
-PID_FILE="$TOP/target/ioutgt-vmtest.pid"
+PORT="${IOTGT_PORT:-14420}"
+LOG="$TOP/target/iotgt-vmtest.log"
+CTL_SOCK="$TOP/target/iotgt-vmtest.sock"
+PID_FILE="$TOP/target/iotgt-vmtest.pid"
 MARKER_DIR="$VMTEST_DATA_DIR/tmp"
 
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
 BACKEND_ARGS=()
-case "${IOUTGT_BACKEND:-memory}" in
+case "${IOTGT_BACKEND:-memory}" in
 memory) BACKEND_ARGS=(--backend memory) ;;
 null) BACKEND_ARGS=(--backend null) ;;
 file)
-    BACKING="$TOP/target/ioutgt-vmtest-backing.img"
-    truncate -s "${IOUTGT_FILE_MB:-256}M" "$BACKING"
+    BACKING="$TOP/target/iotgt-vmtest-backing.img"
+    truncate -s "${IOTGT_FILE_MB:-256}M" "$BACKING"
     BACKEND_ARGS=(--backend "$BACKING")
     ;;
-*) echo "unknown IOUTGT_BACKEND" >&2; exit 1 ;;
+*) echo "unknown IOTGT_BACKEND" >&2; exit 1 ;;
 esac
-ZC_ARGS=(); [ "${IOUTGT_SEND_ZC:-0}" = "1" ] && ZC_ARGS=(--send-zc)
-IOQS_ARGS=(); [ -n "${IOUTGT_IO_QUEUE_SIZE:-}" ] && IOQS_ARGS=(--io-queue-size "$IOUTGT_IO_QUEUE_SIZE")
-RECV_BUF_ARGS=(); [ -n "${IOUTGT_RECV_BUF_MB:-}" ] && RECV_BUF_ARGS=(--recv-buf-mb "$IOUTGT_RECV_BUF_MB")
+ZC_ARGS=(); [ "${IOTGT_SEND_ZC:-0}" = "1" ] && ZC_ARGS=(--send-zc)
+IOQS_ARGS=(); [ -n "${IOTGT_IO_QUEUE_SIZE:-}" ] && IOQS_ARGS=(--io-queue-size "$IOTGT_IO_QUEUE_SIZE")
+RECV_BUF_ARGS=(); [ -n "${IOTGT_RECV_BUF_MB:-}" ] && RECV_BUF_ARGS=(--recv-buf-mb "$IOTGT_RECV_BUF_MB")
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or, worse, kill nothing and leave a target
 # squatting 14420 for every run after. Fail with a plain message instead
 # of an "Address already in use" thirty seconds later.
-exec 9>"$TOP/target/ioutgt-hosttarget.lock"
+exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
-    echo "another host-target run is in progress (lock: target/ioutgt-hosttarget.lock)" >&2
+    echo "another host-target run is in progress (lock: target/iotgt-hosttarget.lock)" >&2
     exit 2
 }
 
@@ -126,24 +126,24 @@ cleanup() {
         [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
     done
     [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null || true
-    # ioutgt_rdma_test_bin is published by a vmtest-prepare step; leaving
+    # iotgt_rdma_test_bin is published by a vmtest-prepare step; leaving
     # it behind would let a later direct run silently use a stale harness.
-    rm -f "$PID_FILE" "$MARKER_DIR/ioutgt_top" "$MARKER_DIR/ioutgt_rdma_test_bin"
+    rm -f "$PID_FILE" "$MARKER_DIR/iotgt_top" "$MARKER_DIR/iotgt_rdma_test_bin"
 }
 trap cleanup EXIT
 trap 'exit 129' INT TERM
 
 mkdir -p "$MARKER_DIR"
-rm -f "$MARKER_DIR/ioutgt_want_ns2" "$MARKER_DIR/ioutgt_want_kill" \
-    "$MARKER_DIR/ioutgt_kill_enabled"
-echo "$PORT" > "$MARKER_DIR/ioutgt_port"
-echo "$TOP" > "$MARKER_DIR/ioutgt_top"
-[ "${IOUTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/ioutgt_kill_enabled"
+rm -f "$MARKER_DIR/iotgt_want_ns2" "$MARKER_DIR/iotgt_want_kill" \
+    "$MARKER_DIR/iotgt_kill_enabled"
+echo "$PORT" > "$MARKER_DIR/iotgt_port"
+echo "$TOP" > "$MARKER_DIR/iotgt_top"
+[ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
 : > "$LOG"
 
 start_target() {
-    "$TOP/target/release/ioutgt-nvme" --listen "0.0.0.0:$PORT" \
-        --io-threads "${IOUTGT_IO_THREADS:-2}" --control-socket "$CTL_SOCK" \
+    "$TOP/target/release/iotgt-nvme" --listen "0.0.0.0:$PORT" \
+        --io-threads "${IOTGT_IO_THREADS:-2}" --control-socket "$CTL_SOCK" \
         "${BACKEND_ARGS[@]}" "${ZC_ARGS[@]}" "${IOQS_ARGS[@]}" "${RECV_BUF_ARGS[@]}" \
         >>"$LOG" 2>&1 &
     echo $! >"$PID_FILE"
@@ -161,14 +161,14 @@ TARGET_PID=$(cat "$PID_FILE")
     cur=$TARGET_PID
     while :; do
         sleep 0.5
-        if [ -f "$MARKER_DIR/ioutgt_want_ns2" ]; then
-            rm -f "$MARKER_DIR/ioutgt_want_ns2"
-            "$TOP/target/release/ioutgt-nvme" ctl --socket "$CTL_SOCK" \
+        if [ -f "$MARKER_DIR/iotgt_want_ns2" ]; then
+            rm -f "$MARKER_DIR/iotgt_want_ns2"
+            "$TOP/target/release/iotgt-nvme" ctl --socket "$CTL_SOCK" \
                 '{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":32}}' ||
                 echo "ctl hot-add failed" >>"$LOG"
         fi
-        if [ -f "$MARKER_DIR/ioutgt_want_kill" ]; then
-            rm -f "$MARKER_DIR/ioutgt_want_kill"
+        if [ -f "$MARKER_DIR/iotgt_want_kill" ]; then
+            rm -f "$MARKER_DIR/iotgt_want_kill"
             echo "watcher: kill -9 target" >>"$LOG"
             kill -9 "$cur" 2>/dev/null || true
             sleep 2
@@ -186,7 +186,7 @@ for _ in $(seq 50); do
     kill -0 $TARGET_PID 2>/dev/null || { cat "$LOG"; echo "target died"; exit 1; }
     sleep 0.1
 done
-echo "ioutgt up (pid $TARGET_PID); ${#TESTS[@]} test(s) to run"
+echo "iotgt up (pid $TARGET_PID); ${#TESTS[@]} test(s) to run"
 
 # Sweeping a directory, each test's output goes to its own file rather
 # than the console. Not just for tidiness: vmtest's VM writes its console

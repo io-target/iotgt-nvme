@@ -1,11 +1,11 @@
-# NVMe/TCP transport (`ioutgt-nvme::tcp`)
+# NVMe/TCP transport (`iotgt-nvme::tcp`)
 
 This doc covers only the TCP layer. Shared parts: the library spec
-[`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md) §2,
+[`iotgt/docs/architecture.md`](../../iotgt/docs/architecture.md) §2,
 §4, §5 (threads, reactor, slots, transport contract), this package's
 [`architecture.md`](architecture.md) §4 (how the NVMe transports fill
-in the contract), [`stream-sender.md`](../../ioutgt/docs/stream-sender.md)
-(gather send), [`stream-reader.md`](../../ioutgt/docs/stream-reader.md)
+in the contract), [`stream-sender.md`](../../iotgt/docs/stream-sender.md)
+(gather send), [`stream-reader.md`](../../iotgt/docs/stream-reader.md)
 (recv byte source), [`usage.md`](usage.md) (flags). The protocol mirrors kernel
 nvmet (`drivers/nvme/target/tcp.c`); see
 [`nvmet-comparison.md`](nvmet-comparison.md). After the handshake,
@@ -34,7 +34,7 @@ moves with the socket and becomes the queue's first command.
 
 ## Per-connection task set
 
-`run_queue()` (`connection.rs`) installs an `ioutgt::queue::Queue<Sqe,
+`run_queue()` (`connection.rs`) installs an `iotgt::queue::Queue<Sqe,
 SendWork>` (`QueueCore<Sqe>` + `SendList<SendWork>`, the pool's
 fixed-buffer registration, the slot tasks) and wraps its core and send
 list as `NvmeTcpQueue` for the recv and send paths. Tasks never call
@@ -120,8 +120,8 @@ Rules:
 
 ### Recv wiring (`recv.rs`)
 
-How this transport drives `ioutgt::stream::StreamReader`
-([`stream-reader.md`](../../ioutgt/docs/stream-reader.md)).
+How this transport drives `iotgt::stream::StreamReader`
+([`stream-reader.md`](../../iotgt/docs/stream-reader.md)).
 
 `drive_recv` builds one reader per connection:
 
@@ -195,7 +195,7 @@ notifications, so tag release never waits for new work.
 
 | Rule | Detail |
 |------|--------|
-| Size gate | average payload per item < `IOUTGT_ZC_MIN_BYTES` (default 12288) → copy. Pinning + IOMMU mapping costs more than copying small IO. |
+| Size gate | average payload per item < `IOTGT_ZC_MIN_BYTES` (default 12288) → copy. Pinning + IOMMU mapping costs more than copying small IO. |
 | Fixed buffer | the send arena is carved from the registered pool, so headers and payloads share one `buf_index` (`IORING_SEND_VECTORIZED`, no per-send pin). First `EINVAL`/`EFAULT`/`EOPNOTSUPP` turns it off for the connection. |
 | Batch cap | stop gathering at 1 MiB payload (`ZC_GATHER_CAP`) |
 | Pin failure | `ENOMEM`/`ENOBUFS` (e.g. `RLIMIT_MEMLOCK`) → copy that batch |
@@ -208,8 +208,8 @@ strips `MSG_SPLICE_PAGES` from user `msg_flags`.)
 
 ### Send wiring (`send.rs`)
 
-How this transport drives `ioutgt::stream::StreamSender`
-([`stream-sender.md`](../../ioutgt/docs/stream-sender.md)):
+How this transport drives `iotgt::stream::StreamSender`
+([`stream-sender.md`](../../iotgt/docs/stream-sender.md)):
 
 | Constant | Value | Covers |
 |---|---|---|
@@ -225,7 +225,7 @@ Setup:
 2. `send_loop` reads `pool.send_arena()`, asserts it is big enough, and
    pairs it with `pool.buf_index()`. If the pool is not registered,
    `pool_arena` is `None`.
-3. `zc_min_avg` = env `IOUTGT_ZC_MIN_BYTES`, else
+3. `zc_min_avg` = env `IOTGT_ZC_MIN_BYTES`, else
    `DEFAULT_ZC_MIN_BYTES`. `send_zc` comes from the `--send-zc` flag.
 
 ```rust
@@ -253,7 +253,7 @@ same list as responses so their wire order is kept.
 
 `stage_send_work` details:
 
-- Encodes with the sans-IO `ioutgt-nvme::pdu` encoders into
+- Encodes with the sans-IO `iotgt-nvme::pdu` encoders into
   `arena_tail()`, then `push_arena()`.
 - Payload: one `push_raw` per slot data segment, then
   `note_payload(data_len)`.
@@ -287,7 +287,7 @@ fixed buffer; best effort). `BackendError` maps to NVMe status in
 ## Zero-copy receive (`--recv-buf-mb`, off by default)
 
 Each IO connection gets its own provided-buffer ring with multishot
-RECV (`ioutgt/src/uring/bufring.rs`). The backend can `WRITE_FIXED` a
+RECV (`iotgt/src/uring/bufring.rs`). The backend can `WRITE_FIXED` a
 payload straight from ring memory. A connection uses ring mode or
 classic mode, never both.
 
@@ -328,13 +328,13 @@ kernel put it (`try_retain_payload` in `recv.rs`):
 | Otherwise | Normal path: copy from the window into the slot's leased buffer |
 
 The borrow is released when the slot's data drops at `release_tag`
-(through the `RingProvider` handle, so `ioutgt::engine` does not depend
-on `ioutgt::uring`).
+(through the `RingProvider` handle, so `iotgt::engine` does not depend
+on `iotgt::uring`).
 
 ## Keep-alive and teardown
 
 Every queue runs one liveness task (`spawn_liveness_task`) around the
-transport-neutral tick in `ioutgt-nvme/src/liveness.rs`, shared with
+transport-neutral tick in `iotgt-nvme/src/liveness.rs`, shared with
 RDMA: sleep `ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s;
 5 s at KATO 0; 250 ms before Connect and on an IO queue without a
 controller; 5 s on an admin queue whose Connect failed), then
@@ -376,7 +376,7 @@ could expire the controller before the IO ticks had reported.
 **Send-task death** shuts the socket down, so recv sees EOF at once.
 
 **Teardown** (`run_queue` after the recv loop, then
-`ioutgt::queue::Queue::shutdown`):
+`iotgt::queue::Queue::shutdown`):
 
 1. Abort the liveness task: it holds the raw fd, so it must be gone
    before the fd can be closed. Nothing is lost: step 2 does its last

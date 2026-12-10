@@ -1,22 +1,22 @@
 #!/bin/bash
-# vmtest-desc: local_tgt.sh fio_perf sweep against ioutgt (all in guest)
+# vmtest-desc: local_tgt.sh fio_perf sweep against iotgt (all in guest)
 # vmtest-requires: root nvme-cli fio
 #
 # Ad-hoc vmtest driver: runs the whole local_tgt.sh flow (start -> connect ->
-# fio_perf -> stop) against the ioutgt target inside the guest over loopback,
+# fio_perf -> stop) against the iotgt target inside the guest over loopback,
 # then checks the fio_perf sweep produced real numbers. Run with:
-#   ioutgt-nvme/testing/common/runner.sh ioutgt-nvme/testing/vmtest/local_fio_perf.sh
-# The ioutgt release binary must be built on the host first (the guest sees
+#   iotgt-nvme/testing/common/runner.sh iotgt-nvme/testing/vmtest/local_fio_perf.sh
+# The iotgt release binary must be built on the host first (the guest sees
 # the repo read-only, so it cannot build).
 #
-# Scoped to the ioutgt target: kernel nvmet's file backend does not work on
+# Scoped to the iotgt target: kernel nvmet's file backend does not work on
 # the guest's tmpfs (host reports "invalid LBA data size 0"), which is a
 # backend quirk unrelated to the fio_perf command under test.
 set -euo pipefail
 
-REPO="${IOUTGT_REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"
+REPO="${IOTGT_REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 cd "$REPO"
-[ -x ./target/release/ioutgt-nvme ] || { echo "FAIL: ./target/release/ioutgt-nvme missing (build on host: cargo build --release -p ioutgt-nvme)"; exit 1; }
+[ -x ./target/release/iotgt-nvme ] || { echo "FAIL: ./target/release/iotgt-nvme missing (build on host: cargo build --release -p iotgt-nvme)"; exit 1; }
 
 # Small + short so the sweep (4 combos) fits the VM and runs fast.
 export FIO_JOBS="${FIO_JOBS:-1}" FIO_QD="${FIO_QD:-64}" FIO_SECS="${FIO_SECS:-3}" BACKEND_GB="${BACKEND_GB:-1}"
@@ -28,15 +28,15 @@ RESULT="${VMTEST_DATA_DIR:-/tmp}/fio_perf_result.txt"
 log() { printf '%s\n' "$*" | tee -a "$RESULT"; }
 
 cleanup() {
-    ./ioutgt-nvme/testing/local_tgt.sh disconnect ioutgt >/dev/null 2>&1 || true
-    ./ioutgt-nvme/testing/local_tgt.sh stop ioutgt >/dev/null 2>&1 || true
+    ./iotgt-nvme/testing/local_tgt.sh disconnect iotgt >/dev/null 2>&1 || true
+    ./iotgt-nvme/testing/local_tgt.sh stop iotgt >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-log "== local_tgt: start ioutgt =="; ./ioutgt-nvme/testing/local_tgt.sh start ioutgt
-log "== local_tgt: connect ioutgt =="; ./ioutgt-nvme/testing/local_tgt.sh connect ioutgt
-log "== local_tgt: fio_perf ioutgt =="
-out="$(./ioutgt-nvme/testing/local_tgt.sh fio_perf ioutgt)"
+log "== local_tgt: start iotgt =="; ./iotgt-nvme/testing/local_tgt.sh start iotgt
+log "== local_tgt: connect iotgt =="; ./iotgt-nvme/testing/local_tgt.sh connect iotgt
+log "== local_tgt: fio_perf iotgt =="
+out="$(./iotgt-nvme/testing/local_tgt.sh fio_perf iotgt)"
 log "$out"
 
 # 4 combo lines (randread/randwrite x 4k/64k), each must report non-zero IOPS.
