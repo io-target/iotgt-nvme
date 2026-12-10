@@ -11,3 +11,5 @@ flamegraph*.svg
 /testing/vmtest/data/
 # Local override pointing the iotgt dependency at a checkout beside this one.
 /.cargo/config.toml
+# Understand-Anything knowledge graph and scratch files.
+/.ua/
