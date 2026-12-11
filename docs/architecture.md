@@ -1,338 +1,500 @@
-# iotgt-nvme Architecture Specification
+# iotgt-nvme Architecture Guide
 
-Status: as-built spec of the NVMe target through M17 (§9). It covers
-what `iotgt-nvme` adds on the protocol-neutral `iotgt` library: the
-NVMe model, command execution, and the NVMe/TCP and NVMe/RDMA
-transports. The engine, reactor, queue lifetime, harness, control plane
-and transport contract are specified in
-[`iotgt/docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md)
-("library spec" below). Per-transport detail: [`nvme-tcp.md`](nvme-tcp.md),
-[`nvme-rdma.md`](nvme-rdma.md). Next steps: [`roadmap.md`](roadmap.md).
+This guide explains how `iotgt-nvme` is built. It is written for a
+reader who is new to the code. It is also the as-built spec: when the
+code changes, this file changes with it.
+
+`iotgt-nvme` is an NVMe target. It adds the NVMe protocol to the
+protocol-neutral `iotgt` library. Read the library's guide first: this
+one only covers what NVMe adds.
+
+Section numbers are stable. Other documents point at them.
+
+| Related document | What it covers |
+|------------------|----------------|
+| [library spec](https://github.com/io-target/iotgt/blob/main/docs/architecture.md) | threads, reactor, slots, queue lifetime, harness, control socket, transport contract ("library spec" below) |
+| [`nvme-tcp.md`](nvme-tcp.md) | the NVMe/TCP transport in detail |
+| [`nvme-rdma.md`](nvme-rdma.md) | the NVMe/RDMA transport in detail |
+| [`usage.md`](usage.md) | how to run the target |
+| [`roadmap.md`](roadmap.md) | what comes next |
+
+## Start here
+
+### What iotgt-nvme is
+
+A host (for example the Linux `nvme` driver) connects over TCP or RDMA
+and sees ordinary NVMe disks. Each disk is a file or a block device on
+the target machine, or a memory or null backend for tests.
+
+```mermaid
+flowchart LR
+    host["Host<br/>Linux nvme-tcp / nvme-rdma"] -- "NVMe/TCP or NVMe/RDMA" --> t
+    subgraph p["iotgt-nvme process (one port)"]
+        t["transport<br/>tcp / rdma"]
+        n["NVMe: codec, commands,<br/>subsystems, controllers"]
+        l["iotgt library"]
+        t --> n --> l
+    end
+    l --> b["Backend<br/>file / block device / null / memory"]
+```
+
+### NVMe words used in this guide
+
+| Word | Meaning |
+|------|---------|
+| Subsystem | a group of disks that a host connects to; named by an NQN |
+| NQN | the unique name of a subsystem or a host |
+| Namespace | one disk inside a subsystem; numbered by `nsid` |
+| Controller | one host's session with one subsystem; numbered by `cntlid` |
+| Admin queue | queue id (`qid`) 0 of a controller: management commands |
+| IO queue | `qid` 1 and up: read and write commands |
+| Connect | the first command on every queue; it creates the controller (admin queue) or joins it (IO queue) |
+| CID | the host's id for one command |
+| Capsule | one command or one response on the wire; small data can travel inside it ("in-capsule") |
+| KATO | keep-alive timeout: how long a host may stay silent |
+| AER / AEN | a request the host parks so the target can notify it later, and that notification |
+| Discovery | a special subsystem that lists the real ones |
+
+### How a host gets a disk
+
+NVMe/TCP is shown.
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant C as control thread
+    participant A as admin thread
+    participant I as IO threads
+    H->>C: connect, Connect command (qid 0)
+    C->>A: mail the connection
+    Note over A: a controller is created
+    H->>A: Identify, Set Features (number of queues), ...
+    H->>C: connect, Connect command (qid 1..n)
+    C->>I: mail each connection to its IO thread
+    H->>I: Read, Write, Flush, ...
+```
+
+On RDMA the queue id comes with the connection request, which arrives
+on the `iotgt-rdma-cm` thread. The Connect command is then read on the
+queue thread.
 
 ## 1. Bounded concurrency, NVMe-shaped
 
-An NVMe queue has a fixed depth, set at Connect; the library's slot
+An NVMe queue has a fixed depth, set at Connect. The library's slot
 engine is built on that bound (library spec §1). In NVMe terms:
 
 | Rule | How |
 |------|-----|
-| Fixed slots | queue install allocates exactly `sqsize` slots |
-| Tag = slot index | the transfer id (TCP TTAG, low 32 bits of the RDMA wr_id) is the slot index; the host CID is stored in the slot and echoed, so no CID→slot map exists |
+| Fixed slots | installing a queue allocates exactly `sqsize` slots |
+| Tag = slot index | the transfer id (TCP TTAG, or the low 32 bits of the RDMA `wr_id`) is the slot index |
+| No lookup map | the host's CID is stored in the slot and echoed back |
 
 ## 2. Process and thread model
 
-One process serves one port (N subsystems), on the library's thread
-model (library spec §2): the control thread, `iotgt-admin`, and
-`iotgt-io0..N-1`. The routing key is the NVMe queue id: qid 0 → the
-admin thread (`Route::Admin`), qid n → IO thread `(n-1) % N`
-(`Route::Io(n - 1)`), so the admin thread holds the admin queues of all
-controllers. The qid is known only after transport setup (the first
-Connect capsule on TCP, the CM CONNECT_REQUEST private data on RDMA),
-which is why the handshake runs on the control thread.
+One process serves one port, with any number of subsystems. It uses the
+library's threads (library spec §2). The routing key is the NVMe queue
+id:
 
-NVMe/RDMA adds a thread `iotgt-rdma-cm` for the `rdma_cm` event
-channel (its fd parks on io_uring `POLL_ADD`, which plain Tokio cannot
-do); it runs `iotgt::rdma`'s CM listener. Its accepted queues go to the
-same admin/IO threads.
+```mermaid
+flowchart TB
+    ctl["iotgt-control<br/>accept, handshake"]
+    ctl -- "qid 0 → Route::Admin" --> admin["iotgt-admin<br/>admin queues of all controllers"]
+    ctl -- "qid n → Route::Io(n - 1)" --> io["iotgt-io0 ... ioN-1<br/>IO thread (n - 1) % N"]
+    cm["iotgt-rdma-cm<br/>(RDMA only)"] -. "accepted queues" .-> ctl
+```
+
+| Question | Answer |
+|----------|--------|
+| When is the qid known? | only after transport setup: the first Connect capsule on TCP, the connect request's private data on RDMA |
+| So where does the handshake run? | on the control thread |
+| What is `iotgt-rdma-cm`? | an extra thread for the RDMA connection manager's event channel. It needs an io_uring reactor, which the Tokio control thread does not have. It runs the library's CM listener. Its accepted queues go to the same admin and IO threads |
 
 ## 3. Package map, cross-module call flow
 
-`iotgt-nvme` is one package: `src/lib.rs` plus one binary
-`iotgt-nvme --transport tcp|rdma`. It depends on `iotgt` with default
-features off and turns `iotgt/rdma` on only from its own `rdma`
-feature (default-on), so its `--no-default-features` (TCP-only) build
-needs neither rdma-core nor libclang.
+`iotgt-nvme` is one package: a library (`src/lib.rs`) plus one binary,
+`iotgt-nvme --transport tcp|rdma`.
 
-| Area | Modules |
-|------|---------|
-| sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`: bytes ↔ structs, shared by target, test client and the decoder fuzz test |
-| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` (CC/CSTS register state), `liveness` (keep-alive, TBKAS, the controller-gone fan-out; it returns a verdict and the transport closes the queue), mirroring kernel nvmet's `core.c` |
-| target model | `subsystem`, `registry`, `event` (`CtrlEvent`) |
-| NVMe side of the harness | `config` (`NvmeConfig` + the nvmetcli loader `nvmet`), `target` (port model `NvmePort`, control ops, qid routing), `ctl` (`NvmeCtl`), `client` (`list`/`stat` renderers) |
-| transports | `tcp` (NVMe/TCP) and `rdma` (NVMe/RDMA, feature `rdma`: `cmproto`, `admit` (`NvmeAdmit`), `sgl`, `flow`, `target`, `transport`) |
+```mermaid
+flowchart TB
+    main["main.rs<br/>flags, --config"] --> tr
+    main --> hs
+    subgraph tr["transports"]
+        tcp["tcp"]
+        rdma["rdma (feature rdma)"]
+    end
+    tr --> exec["command execution<br/>dispatch, admin, io, fabrics_exec,<br/>controller, liveness"]
+    tr --> hs["NVMe side of the harness<br/>config, nvmet, target, ctl, client"]
+    exec --> model["target model<br/>subsystem, registry, event"]
+    hs --> model
+    exec --> codec["codec (no IO)<br/>spec, pdu, identify, fabrics, status, digest"]
+    tr --> codec
+    tr --> lib["iotgt library"]
+    exec --> lib
+    hs --> lib
+```
 
-- The codec modules are **sans-IO**: no sockets, no async. They share a
-  package with the transports, so no crate boundary enforces this;
-  `tests/layering.rs` scans them for IO and transport
-  imports (`tokio`, `iotgt::uring`, `iotgt::stream`, …) instead.
-- The structural model (subsystems, namespaces, registry, `CtrlEvent`)
-  is reached by the harness only through the `Transport` associated
-  types (`Config = NvmeConfig`, `Port = NvmePort`, `Event = CtrlEvent`),
-  and by the control server only through `CtlOps` (`NvmeCtl`).
-- The `nvme_rdma_cm_*` private-data formats and the NVMe admission rule
-  (`NvmeAdmit`) are this package's (`rdma::cmproto`, `rdma::admit`); the
-  CM channel, listener, CQ reaping and WR helpers they plug into are
-  `iotgt::rdma` (library spec §6).
+| Area | Modules | Job |
+|------|---------|-----|
+| Codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest` | bytes ↔ structs. Shared by the target, the test client and the fuzz test |
+| Command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `controller`, `liveness` | run one command. Mirrors kernel nvmet's `core.c` |
+| Target model | `subsystem`, `registry`, `event` | subsystems, namespaces, live controllers, `CtrlEvent` |
+| NVMe side of the harness | `config`, `nvmet`, `target`, `ctl`, `client` | `NvmeConfig`, the nvmetcli config loader, the port model `NvmePort`, control operations, `list` / `stat` output |
+| Transports | `tcp`, `rdma` | the wire. `rdma` has `cmproto`, `admit`, `sgl`, `flow`, `target`, `transport` |
+
+Rules that keep it clean:
+
+- **The codec does no IO**: no sockets, no async. It shares a package
+  with the transports, so `tests/layering.rs` scans it for IO and
+  transport imports (`tokio`, `iotgt::uring`, `iotgt::stream`, ...).
+- **The library names no NVMe type.** The harness reaches the model only
+  through the `Transport` types (`Config = NvmeConfig`,
+  `Port = NvmePort`, `Event = CtrlEvent`). The control server reaches it
+  only through `CtlOps` (`NvmeCtl`).
+- **RDMA split.** The NVMe private-data formats and the admission rule
+  (`rdma::cmproto`, `rdma::admit`) are here. The CM channel, listener,
+  CQ reaping and work-request helpers are `iotgt::rdma` (library spec
+  §6).
+- **Features.** The package takes `iotgt` with default features off. Its
+  own `rdma` feature (on by default) turns `iotgt/rdma` on. A
+  `--no-default-features` build is TCP-only and needs neither rdma-core
+  nor libclang.
 
 ### 3.1 Assembly: the binary on the harness
 
-`main()` parses flags (and optional `--config`) into an
-`iotgt_nvme::TargetConfig` (`iotgt::harness::TargetConfig<NvmeConfig>`:
-engine knobs plus `proto: NvmeConfig`), then calls `spawn_target()`
-([`tcp/mod.rs`](../src/tcp/mod.rs)): a `--send-zc` kernel
-probe plus `iotgt::harness::spawn::<TcpTransport>()`.
-`rdma::spawn_target()` ([`rdma/mod.rs`](../src/rdma/mod.rs))
-passes `RdmaTransport` through the same `Transport` trait. Both set
-`Config = NvmeConfig`, `Port = NvmePort`, `Event = CtrlEvent`,
-`OWNER_KEY = "cntlid"`, and delegate `build_port`/`ctl_ops` to
-[`target.rs`](../src/target.rs).
+```text
+main()
+  parse flags and optional --config
+    → iotgt_nvme::TargetConfig  (= iotgt::harness::TargetConfig<NvmeConfig>)
+  --transport tcp   → tcp::spawn_target()   send-zc kernel probe,
+                                            then harness spawn::<TcpTransport>()
+  --transport rdma  → rdma::spawn_target()  harness spawn::<RdmaTransport>()
+```
 
-What `spawn()` then wires up (control loop, lazy pool, idle teardown,
-dead threads) is the library's (library spec §2.1). The NVMe pieces:
-`T::build_port()` builds the port model and a `Registry::new(cntlid
-range)`; the admin thread offers each `CtrlEvent` to the live admin
-connections, which filter at delivery (`NsChanged`: only the edited
-subsystem). NVMe never returns `Route::Any`: `target::route_of` maps
-qid 0 → `Admin`, qid n → `Io(n - 1)`. The idle grace is 30 s
-(`--idle-teardown-secs`, `0` = never), longer than a host reconnect
-(~10 s). `stat` prints `leaked_connections` when nonzero. While the
-pool is down, a namespace change is a no-op for the threads (the edit is
-already in the port model).
+Both transports set the same `Transport` items:
+
+| Item | Value |
+|------|-------|
+| `Config` | `NvmeConfig` |
+| `Port` | `NvmePort` |
+| `Event` | `CtrlEvent` |
+| `OWNER_KEY` | `"cntlid"` |
+| `build_port`, `ctl_ops` | delegated to [`target.rs`](../src/target.rs) |
+
+What `spawn()` then wires up (control loop, lazy thread pool, idle
+teardown, dead threads) is the library's (library spec §2.1). The NVMe
+pieces:
+
+| Topic | NVMe behavior |
+|-------|---------------|
+| `build_port` | builds the port model and a `Registry` with the port's cntlid range |
+| Routing | `target::route_of`: qid 0 → `Admin`, qid n → `Io(n - 1)`. Never `Route::Any` |
+| Events | the admin thread offers each `CtrlEvent` to the live admin connections. Each filters at delivery (`NsChanged`: only the edited subsystem) |
+| Idle grace | 30 s (`--idle-teardown-secs`, `0` = never). Longer than a host reconnect (about 10 s) |
+| While the pool is down | a namespace change is a no-op for the threads; the edit is already in the port model |
+| Leaks | `stat` prints `leaked_connections` when it is not zero |
 
 ### 3.2 Queue thread: the NVMe task set
 
-Each transport's `run_queue()` installs an `iotgt::queue::Queue<Sqe,
-W>` (library spec §3.1) and reaches it through its own type
-(`NvmeTcpQueue` / `RdmaQueue`): a recv loop and a send task (TCP), or
-one reap loop that does both (RDMA). Slot tasks run
-`dispatch::execute`. On top of the library's task set every queue runs
-the liveness tick:
+Each transport's `run_queue()` installs an `iotgt::queue::Queue<Sqe, W>`
+(library spec §3.1) behind its own type.
 
-```text
- liveness tick, every liveness_interval (TCP: a timer task; RDMA: the
-   reap loop's backstop) → ctx.liveness_tick(take_activity()) → close
-   the queue unless Alive
-```
+| | NVMe/TCP | NVMe/RDMA |
+|---|---------|-----------|
+| Queue type | `NvmeTcpQueue` | `RdmaQueue` |
+| Send work `W` | `SendWork` | `RdmaResp` |
+| Loops | a recv loop and a send task | one reap loop that does both |
+| Slot tasks | `dispatch::execute` | `dispatch::execute` |
+| Liveness tick | a timer task | the reap loop's backstop |
 
-| Seam | What crosses it |
-|------|-----------------|
-| transport → engine | `QueueCore<Sqe>` / `SlotArray` API; send work type (`SendWork`, `RdmaResp`) is transport-owned |
-| tcp → stream | `StreamSender` / `StreamReader`, driven by transport closures |
+On top of the library's tasks, every queue runs the **liveness tick**
+(§5): every `liveness_interval` it calls
+`ctx.liveness_tick(take_activity())` and closes the queue unless the
+answer is `Alive`.
+
+| From → to | What crosses |
+|-----------|--------------|
+| transport → engine | `QueueCore<Sqe>` / `SlotArray` API |
+| tcp → stream | `StreamSender`, `StreamReader` |
+| transport → nvme | `dispatch::execute` and codec types. The codec does no IO; the reactor never sees a PDU |
 | nvme → backend | `Backend` trait behind `Arc<Namespace>` |
-| control → protocol | `CtlOps::handle` / `stats_extra` (`NvmeCtl` → `Registry`, `Subsystem` add/remove) |
-| transport → nvme | `dispatch::execute` + codec types; the codec does no IO, the reactor never sees a PDU |
+| control → protocol | `CtlOps::handle`, `stats_extra` (`NvmeCtl` → `Registry`, `Subsystem` add and remove) |
 
 ## 4. Transports
 
-| Transport | Summary |
-|-----------|---------|
-| NVMe/TCP ([`nvme-tcp.md`](nvme-tcp.md)) | nvmet-style PDU phase machine; in-capsule ≤ 16 KiB, single-R2T writes; CRC32C digests; gather send, opt-in `--send-zc`; opt-in recv ring `--recv-buf-mb` |
-| NVMe/RDMA ([`nvme-rdma.md`](nvme-rdma.md)) | keyed SGLs (target posts RDMA READ/WRITE); in-capsule ≤ 4 KiB; CM thread; batched WR doorbells; adaptive `--poll` |
+| | NVMe/TCP ([`nvme-tcp.md`](nvme-tcp.md)) | NVMe/RDMA ([`nvme-rdma.md`](nvme-rdma.md)) |
+|---|---|---|
+| Shape | nvmet-style PDU phase machine | keyed SGLs: the target posts RDMA READ and WRITE |
+| In-capsule data | up to 16 KiB | up to 4 KiB |
+| Larger writes | one R2T per write | RDMA READ from the host |
+| Integrity | CRC32C digests | the RDMA link's own |
+| Send | gather send; opt-in `--send-zc` | batched work-request doorbells |
+| Receive | opt-in receive ring `--recv-buf-mb` | CM thread; adaptive `--poll` |
 
 Both fill in the library's transport contract (library spec §5) and
-share its NVMe state through the `config` and `target` modules. The
-NVMe-specific parts of each piece:
+share the NVMe state through the `config` and `target` modules. The
+NVMe-specific part of each step:
 
-- **Setup** (piece 1): NVMe/TCP reads qid from the first Connect capsule;
-  NVMe/RDMA from the CM CONNECT_REQUEST private data. Both route by
-  `target::route_of`: qid 0 → `Admin`, qid n → `Io(n - 1)`.
-- **Recv path** (piece 3): tag exhaustion parks (TCP in `await_tag`; RDMA claims
-  with `claim_tag` and parks the command in `parked`). nvmet avoids
-  running dry by allocating 2 × sqsize commands; it does not wait. The
-  liveness tick (§5) reads the queue's activity once per tick, so every
-  submit path, Connect included, counts as traffic. A protocol
-  violation terminates with C2HTermReq (TCP) or closes.
-- **Slot task** (piece 4): a poisoned slot array (an illegal transition) closes
-  the connection with an `error!` log and no C2HTermReq: TCP once per
-  loop iteration, RDMA at the next event, since its `CommandFlow`
-  refuses every call once the queue is poisoned and checks once per CQ
-  poll. RDMA also poisons on a response or write-data READ completion
-  with nothing in flight rather than releasing or resubmitting a slot.
-- **Teardown** (piece 6): stopping intake is `ctx.close()`; on an admin queue
-  this also marks the controller gone, so its IO queues close on their
-  next liveness tick. Last, after `Queue::shutdown`, an admin queue's
-  `ctx.retire()` takes the controller out of the registry, after the
-  drain; a Connect that the drain lets run is refused (the queue is
-  closing), so it cannot create a controller this would miss. A
-  connection future dropped before that (panic, cancellation) still
-  marks the controller gone through the `abandon_on_drop` guard, and
-  removes it if the registry lock is free.
+| Step | NVMe/TCP | NVMe/RDMA |
+|------|----------|-----------|
+| 1. Setup: where the qid comes from | the first Connect capsule | the connect request's private data |
+| 3. Receive: no free tag | parks in `await_tag` | `claim_tag`, then parks the command in `parked` |
+| 3. Receive: protocol violation | C2HTermReq, then close | close |
+| 4. Slot task: poisoned slot array | close with an `error!` log, checked once per loop iteration; no C2HTermReq | close with an `error!` log at the next event: `CommandFlow` refuses every call once poisoned, and checks once per CQ poll |
 
-The sans-IO codec invariant holds for every transport, on top of the
-library's (library spec §5).
+More on these steps:
+
+- **Receive.** nvmet avoids running out of tags by allocating
+  2 × sqsize commands; it does not wait. The liveness tick reads the
+  queue's activity once per tick, so every submit path counts as
+  traffic, Connect included.
+- **Slot task.** RDMA also poisons the queue when a response or a
+  write-data READ completion arrives with nothing in flight. It does not
+  release or resubmit a slot.
+- **Teardown (step 6)** has NVMe additions:
+
+```mermaid
+flowchart LR
+    a["ctx.close()<br/>stop intake"] --> b["Queue::shutdown<br/>(library)"]
+    b --> c["ctx.retire()<br/>admin queue only"]
+    a -. "admin queue" .-> g["controller marked gone:<br/>its IO queues close on<br/>their next liveness tick"]
+```
+
+| Point | Detail |
+|-------|--------|
+| `ctx.retire()` | takes the controller out of the registry, after the drain |
+| A Connect during the drain | is refused (the queue is closing), so it cannot create a controller that `retire` would miss |
+| A dropped connection future (panic, cancellation) | the `abandon_on_drop` guard still marks the controller gone, and removes it if the registry lock is free |
+
+The codec's no-IO rule holds for every transport, on top of the
+library's rules (library spec §5).
 
 ### 4.1 NVMe/RDMA on the refactored base
 
-The `iotgt-nvme::rdma` module reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
-controller model and discovery; `PortConfig.trtype =
-TransportType::Rdma` sets the discovery TRTYPE. Its verbs/CM plumbing is
-`iotgt::rdma` (CM channel and listener, CQ reaping, wr_id and WR
-posting helpers, WR stats); NVMe admits connect requests through
-`NvmeAdmit`. Details: [`nvme-rdma.md`](nvme-rdma.md).
+The `rdma` module reuses the same command type (`Sqe`), `QueueCore<Sqe>`,
+dispatch, controller model and discovery as TCP.
+`PortConfig.trtype = TransportType::Rdma` sets the discovery TRTYPE.
+Connect requests are admitted through `NvmeAdmit`. The verbs and CM
+plumbing is `iotgt::rdma`.
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant T as Target
+    Note over H,T: host write (data larger than in-capsule)
+    H->>T: command with a keyed SGL
+    T->>H: RDMA READ (pull the data into the slot's lease)
+    Note over T: submit on completion, run the command
+    T->>H: SEND (response)
+    Note over H,T: host read
+    H->>T: command with a keyed SGL
+    Note over T: run the command, fill the slot
+    T->>H: RDMA WRITE (push the data)
+    T->>H: SEND (response)
+```
 
 | Topic | As built |
 |-------|----------|
-| Work type | `RdmaResp`; no R2T (data movement is target-posted) |
-| wr_id | `kind << 40 \| tag-or-recv-index` |
-| Host write | keyed SGL → RDMA READ into the slot's pool lease → `submit` on completion; small writes in-capsule; tag/pool exhaustion parks the command |
-| Host read | dispatch fills the slot → RDMA WRITE, then SEND with the CQE (QP ordering) |
+| Send work | `RdmaResp`. There is no R2T: the target posts the data movement |
+| `wr_id` | `kind << 40 \| tag-or-recv-index` |
+| Host write | keyed SGL → RDMA READ into the slot's pool lease → `submit` on completion. Small writes are in-capsule. No tag or no pool pages: the command parks |
+| Host read | dispatch fills the slot → RDMA WRITE, then SEND with the completion (the QP keeps the order) |
 | Release | after both signaled response completions are reaped |
-| Memory | pool arena registered as an io_uring fixed buffer by `Queue::install` and as an MR by `RdmaQueue::new`; an early exit before the queue starts releases both, and after that only a clean `Queue::shutdown` does (a teardown timeout leaks them deliberately) |
-| Wakeup | persistent multishot poll on the completion-channel fd + reactor park-probe |
+| Memory | the pool is registered as an io_uring fixed buffer by `Queue::install` and as a memory region by `RdmaQueue::new`. An early exit before the queue starts releases both. After that only a clean `Queue::shutdown` does; a teardown timeout leaks them on purpose |
+| Wakeup | a persistent multishot poll on the completion channel's fd, plus the reactor park-probe |
 
 ## 5. NVMe model
 
-```text
-Port ──┬── Subsystem (NQN) ──┬── Namespace (nsid → Backend)
-       │                     └── host ACL (allow_any_host, allowed_hosts)
-       └── Discovery subsystem (nqn.2014-08.org.nvmexpress.discovery)
-
-Controller (cntlid), created by fabrics Connect on the admin queue
-  ├── CC/CSTS state machine (enable → ready, shutdown)
-  ├── Liveness (one per controller, in the registry, held by every queue):
-  │   live KATO (Set Features KATO updates it), TBKAS traffic mark, gone
-  │   flag (set on admin close, keep-alive expiry, registry removal);
-  │   control/timer path only
-  ├── liveness tick on every queue (`liveness.rs`, KAS = 10 s units):
-  │   admin expires the controller after 2×KATO + one tick of silence;
-  │   IO publishes its traffic (CTRATT.TBKAS, every NVM controller, TCP
-  │   and RDMA) and closes once the controller is gone
-  ├── AER: AERL = 3 (4 outstanding); Namespace Attribute Changed
-  └── queues: admin + IO; NUM_QUEUES grants min(requested, IO threads)
+```mermaid
+flowchart TB
+    port["Port"] --> sub["Subsystem (NQN)"]
+    port --> disc["Discovery subsystem<br/>nqn.2014-08.org.nvmexpress.discovery"]
+    sub --> ns["Namespace<br/>nsid → Backend"]
+    sub --> acl["Host ACL<br/>allow_any_host, allowed_hosts"]
+    sub -. "Connect on the admin queue" .-> ctrl["Controller (cntlid)"]
+    ctrl --> q["Queues: admin + IO"]
+    ctrl --> st["CC / CSTS state<br/>enable → ready, shutdown"]
+    ctrl --> live["Liveness"]
+    ctrl --> aer["AER: Namespace Attribute Changed"]
 ```
 
-Queue teardown (like nvmet's `percpu_ref`): fail parked AERs first
-(`ConnCtx::close`, like `nvmet_async_events_failall`; missing it leaked
-per disconnect), fail reads parked on the buffer pool (`BufPool::close`;
-missing it leaked the connection whenever a host vanished mid-burst on a
-full pool), drain `executing` to zero, leak if a backend never returns,
-then retire the controller (admin queue only).
+| Controller part | As built |
+|-----------------|----------|
+| Queues | one admin queue plus IO queues. Set Features NUM_QUEUES grants min(requested, IO threads) |
+| CC / CSTS | the enable → ready and shutdown state machine |
+| AER | AERL = 3 (4 outstanding). Event: Namespace Attribute Changed |
+| Liveness | one per controller, in the registry, held by every queue of the controller. Only the control and timer paths touch it; nothing runs per command |
 
-The KATO is granted in whole seconds, rounded up, as nvmet does. The
-liveness interval is KATO/2 clamped to 250 ms..5 s (5 s at KATO 0),
-re-read before every wait. Without a controller it is 250 ms (before
-Connect, and on an IO queue), or 5 s on an admin queue whose Connect
-failed, which has nothing to check. An IO queue follows a gone controller at its
-next tick on TCP, and at its next 1 s backstop on RDMA, which checks the
-gone flag between ticks; an IO-queue Connect to a controller already
-marked gone (it stays in the registry until its admin queue has
-drained) is refused as one to an unknown cntlid. A tick already asleep keeps the interval it
-went to sleep with, so after Set Features KATO the admin tick counts
-silence only from 5 s after the change: an IO tick still asleep on the
-old interval reports its traffic before the new limit applies.
+**Liveness** decides when a silent host is dead (`liveness.rs`). The
+reported KAS is 10 s.
 
-Namespace table: an `Arc` snapshot behind a generation counter; each
-connection checks it with one atomic load per command. A change fires
-the Namespace Attribute Changed AEN (Identify sets OAES.NS_ATTR, or
-Linux never enables it).
+| Item | Meaning |
+|------|---------|
+| KATO | the live value; Set Features KATO updates it. Granted in whole seconds, rounded up, as nvmet does |
+| Traffic mark (TBKAS) | IO traffic counts as keep-alive. Reported for every NVM controller, on TCP and RDMA |
+| Gone flag | set on admin queue close, keep-alive expiry, or registry removal |
+| Admin tick | expires the controller after 2 × KATO plus one tick of silence |
+| IO tick | publishes its traffic, and closes the queue once the controller is gone |
 
-Values follow nvmet where interop needs it (SQES/CQES, AERL, VWC); CAP,
-VS, KAS and MDTS differ, see
-[`nvmet-gap-analysis.md`](nvmet-gap-analysis.md). Identify NS reports
-the backend's `topology()` (library spec §7) like nvmet's
+The tick interval:
+
+| Situation | Interval |
+|-----------|----------|
+| Controller present | KATO / 2, clamped to 250 ms .. 5 s (5 s at KATO 0); re-read before every wait |
+| No controller yet (before Connect, and on an IO queue) | 250 ms |
+| Admin queue whose Connect failed | 5 s (nothing to check) |
+
+Edge cases:
+
+- **A gone controller.** A TCP IO queue follows at its next tick. An
+  RDMA IO queue follows at its next 1 s backstop, which checks the gone
+  flag between ticks.
+- **Connect to a gone controller.** The controller stays in the registry
+  until its admin queue has drained. An IO-queue Connect to it is
+  refused, the same as one to an unknown cntlid.
+- **After Set Features KATO.** A tick that is already asleep keeps its
+  old interval. So the admin tick counts silence only from 5 s after the
+  change: an IO tick still asleep on the old interval reports its
+  traffic before the new limit applies.
+
+**Queue teardown order** (like nvmet's `percpu_ref`):
+
+```mermaid
+flowchart LR
+    a["fail parked AERs<br/>(ConnCtx::close)"] --> b["fail reads waiting<br/>on the buffer pool<br/>(BufPool::close)"]
+    b --> c["drain executing to 0<br/>(leak if a backend<br/>never returns)"]
+    c --> d["retire the controller<br/>(admin queue only)"]
+```
+
+The first two steps each fixed a real leak: parked AERs leaked on every
+disconnect, and reads waiting on a full pool leaked the connection when
+a host vanished mid-burst.
+
+**Namespace table.** It is an `Arc` snapshot behind a generation
+counter. Each connection checks it with one atomic load per command. A
+change fires the Namespace Attribute Changed notification. Identify sets
+OAES.NS_ATTR, or Linux never enables it.
+
+**Identify values.** They follow nvmet where interop needs it
+(SQES/CQES, AERL, VWC). CAP, VS, KAS and MDTS differ; see
+[`nvmet-gap-analysis.md`](nvmet-gap-analysis.md). Identify Namespace
+reports the backend's `topology()` (library spec §7), like nvmet's
 `nvmet_bdev_set_limits`.
+
+**Supported commands:**
 
 | Class | Commands |
 |-------|----------|
 | Admin | Identify CNS 0x00–0x03; Get Features (NUM_QUEUES, KATO, async event config, VWC); Set Features (NUM_QUEUES, KATO, async event config, host ID); Keep Alive; AER; Get Log Page (error, SMART, FW slot, changed NS, discovery) |
-| Fabrics | Connect; Property Get/Set (CAP, VS, CC, CSTS) |
-| IO | Read, Write, Flush, Write Zeroes, DSM deallocate (ONCS); VWC always present |
+| Fabrics | Connect; Property Get / Set (CAP, VS, CC, CSTS) |
+| IO | Read, Write, Flush, Write Zeroes, DSM deallocate (ONCS). VWC is always present |
 
 ## 6. Buffers per transport
 
 The pool itself is the library's (library spec §8). How NVMe uses it:
 
-| Concern | As built |
-|---------|----------|
-| Lease calls | IO reads `lease_await` (parks; refused once teardown closes the pool); write payloads and admin data `lease_or_owned` (heap fallback, never blocks the recv loop); RDMA `try_lease` (command parks) |
-| Recv (TCP) | RECV into a 64 KiB scratch, copy into the slot; H2C tails ≥ 16 KiB (`H2C_DIRECT_MIN`) go **straight to the slot** (`recvmsg` + `MSG_WAITALL`). Opt-in `--recv-buf-mb`: per-connection provided-buffer ring + multishot recv |
-| Send (TCP) | one gather `SENDMSG` per batch; opt-in `--send-zc` (`SENDMSG_ZC`, size-gated, copy fallback) |
-| RDMA | target-posted READ/WRITE on the registered arena; in-capsule ≤ 4 KiB |
+| Command class | Lease call | When the pool is full |
+|---------------|------------|-----------------------|
+| IO read (both transports) | `lease_await` | waits (fails once teardown closes the pool) |
+| Write payload on TCP; admin data (both) | `lease_or_owned` | heap buffer; never blocks the recv loop |
+| Write payload on RDMA (in-capsule and keyed) | `try_lease` | the command parks; the lease must be in the registered pool |
 
-MDTS is 128 KiB (`MDTS_BYTES`). The pool is `--queue-buf-mb` (8 MiB
-default), smaller than depth × MDTS on purpose. The admin pool is sized
-so its leases never block.
+| Path | As built |
+|------|----------|
+| Receive (TCP) | RECV into a 64 KiB scratch buffer, then copy into the slot. Write data tails of 16 KiB or more (`H2C_DIRECT_MIN`) go **straight to the slot** (`recvmsg` + `MSG_WAITALL`). Opt-in `--recv-buf-mb`: a per-connection provided-buffer ring with multishot receive |
+| Send (TCP) | one gather `SENDMSG` per batch. Opt-in `--send-zc`: `SENDMSG_ZC`, only above a size limit, with a copy fallback |
+| RDMA | target-posted READ / WRITE on the registered pool; in-capsule up to 4 KiB |
+
+| Size | Value |
+|------|-------|
+| Largest transfer (MDTS) | 128 KiB (`MDTS_BYTES`) |
+| Pool per queue | `--queue-buf-mb`, default 8 MiB. Smaller than depth × MDTS on purpose |
+| Admin pool | sized so its leases never block |
 
 ## 7. Control ops and configuration
 
-**Control socket**: the library's server (library spec §9), default
-`$XDG_RUNTIME_DIR/iotgt.sock` (else `/tmp/iotgt.sock`; `iotgt-rdma.sock`
-for `--transport rdma`), `--control-socket` to override. Client:
-`iotgt-nvme ctl '<json>'`, `iotgt-nvme list`, `iotgt-nvme stat [-i N
-| --clear]`.
+**Control socket.** The server is the library's (library spec §9).
 
-The NVMe ops are the `ctl` module (`NvmeCtl`, built by
-`target::ctl_ops`), which also adds `controllers`, `controller_info` and
-`subsystems` to the `GET_STATS` reply. Each queue in a thread's
-`GET_STATS` snapshot reports its owner id under `cntlid`
-(`OWNER_KEY`). The `list` and `stat` renderers are the `client` module,
-built on the harness's `ctl_request`; `list` shows each IO thread's CPU
-group, so NIC IRQs can be steered.
+| Property | Value |
+|----------|-------|
+| Default path | `$XDG_RUNTIME_DIR/iotgt.sock`, else `/tmp/iotgt.sock`. For `--transport rdma`: `iotgt-rdma.sock` |
+| Override | `--control-socket` |
+| Client commands | `iotgt-nvme ctl '<json>'`, `iotgt-nvme list`, `iotgt-nvme stat [-i N \| --clear]` |
 
-| Op | Effect |
-|----|--------|
-| `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + typed `CtrlEvent` AEN scoped to the edited subsystem; hosts rescan without reconnect |
+| Operation | Effect |
+|-----------|--------|
+| `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | change at run time. Connected hosts get a notification for the edited subsystem and rescan without reconnecting |
 | `LIST_NAMESPACE` | namespaces per subsystem |
-| `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO (the live value, after any Set Features), namespaces |
-| `GET_STATS` | the library's (library spec §9), plus the fields above |
+| `LIST_CONTROLLER` | live controllers: queues, thread ids, the live KATO, namespaces |
+| `GET_STATS` | the library's, plus `controllers`, `controller_info` and `subsystems`. Each queue reports its owner under `cntlid` |
 
-**Config file**: `--config` takes kernel nvmet's schema (`nvmetcli
-save`, `/etc/nvmet/config.json`), parsed by `iotgt_nvme::nvmet` and
-validated before any thread starts.
+The operations are the `ctl` module (`NvmeCtl`, built by
+`target::ctl_ops`). The `list` and `stat` output is the `client` module.
+`list` shows each IO thread's CPU group, so NIC interrupts can be
+steered to match.
 
-- Each port of the binary's fabric gives a listen address. Several ports
-  → `iotgt_nvme::config::apply_file()` forks one process per port
-  (`iotgt::harness::fork_per_port`), before any thread exists (fork is
-  only safe single-threaded). The parent
-  keeps the lowest portid and the socket path; children use
-  `<socket>.port<id>`, disjoint cntlid ranges, and `PDEATHSIG`.
-- Subsystems carry host ACLs (checked at Connect), serial/model, and
-  file namespaces (`device.path`; `device.uuid` fixes the identity).
-- The file owns the target model; engine tuning (threads, buffers,
-  digests, pinning) stays on CLI flags, like nvmet configfs vs module
-  parameters.
+**Config file.** `--config` takes kernel nvmet's format (`nvmetcli
+save`, `/etc/nvmet/config.json`). It is parsed by `iotgt_nvme::nvmet`
+and checked before any thread starts.
 
-CPU pinning (library spec §10) is on by default; `--no-pin` turns it
-off. With fixed routing `(n-1) % N`, host per-CPU queues meet matching
-target cores.
+| Topic | Behavior |
+|-------|----------|
+| Ports | each port of the binary's transport gives a listen address |
+| Several ports | `config::apply_file()` forks one process per port (`iotgt::harness::fork_per_port`), before any thread exists: fork is only safe in a single-threaded process |
+| Parent process | keeps the lowest portid and the socket path |
+| Child processes | use `<socket>.port<id>`, separate cntlid ranges, and die with the parent (`PDEATHSIG`) |
+| Subsystems | host ACLs (checked at Connect), serial and model, file namespaces (`device.path`; `device.uuid` fixes the identity) |
+| What the file does not set | tuning (threads, buffers, digests, pinning) stays on command-line flags, like nvmet configfs vs module parameters |
+
+**CPU pinning** (library spec §10) is on by default; `--no-pin` turns
+it off. With the fixed routing `(n - 1) % N`, a host's per-CPU queues
+meet matching target cores.
 
 ## 8. Testing strategy
 
 | Layer | What |
 |-------|------|
-| Unit | per module; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`tests/codec.rs`) |
+| Unit | per module. Codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`tests/codec.rs`) |
 | Fuzz | seeded decoder torture (`tests/decoder_fuzz.rs`) |
-| Layering | sans-IO NVMe codec (`tests/layering.rs`) |
-| Integration | `tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
-| VM interop (primary) | `testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See [`testing/README.md`](../testing/README.md) |
-| Performance | real-wire A/B vs nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
+| Layering | the codec does no IO (`tests/layering.rs`) |
+| Integration | `tests/`: a Rust client on the same codec, over localhost. Malformed frames, disconnect in the middle of a write, zero-copy send, receive ring, ACLs, several ports, idle teardown |
+| VM interop (primary) | `testing/run_interop.sh`: a virtme-ng guest runs `nvme discover` / `connect` / `id-*`, fio with `--verify=crc32c`, and disconnect, against `10.0.2.2:14420` (not 4420, which is often taken), for each digest mode and queue count. See [`testing/README.md`](../testing/README.md) |
+| Performance | real-wire comparison with nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
-The library's own layers (layering of `iotgt`, reactor, queue, the
-`blk` frontend) are in library spec §11.
+The library's own tests are in library spec §11.
 
 ## 9. Milestones
 
 | # | Deliverable | Status |
 |---|-------------|--------|
-| M0 | workspace + this doc | done |
-| M1 | `iotgt::uring` reactor | done — echo 0.065 syscalls/op |
-| M2 | `iotgt-nvme` codec | done — 1-byte fragmentation torture |
-| M3 | core model + handshake | done — end-to-end pipeline test |
-| M4 | fabrics + admin | done — discover/connect from VM, digest matrix |
-| M5 | IO path (R2T, digests) | done — VM fio --verify, both digest modes |
-| M6 | file/block backend | done — O_DIRECT on ext4; bdev discard/topology tests (loop, scsi_debug) |
-| M7 | control plane + config | done — hot-add reaches a connected host via AEN |
-| M8 | hardening + fuzz | done — abuse suite, kill-recovery, RSS-gated soak |
-| M9 | performance pass | partly done — batched send 4.2×, gather send +22% 128K read BW, direct-to-slot recv −44% cycles/IOP 128K write |
-| M10 | docs + nvmet benchmark | done — real-wire A/B tables in [`README.md`](../README.md#performance) |
-| M11 | transport-abstraction refactor | done — `slotq`, generic `QueueCore<C>`, contract (library spec §5) |
-| M12 | shared send harness | done — `StreamSender` |
-| M13 | shared recv byte-source | done — `StreamReader` |
-| M14 | multi-transport harness | done — `iotgt::harness` + `Transport` trait |
-| M15 | NVMe/RDMA transport | done — `sideway` verbs, `rdma-mummy-sys` CM; rxe (VM) and mlx5 interop |
-| M16 | NVMe/RDMA performance | done — fixed-buffer arena, park-probe, in-capsule writes; ≥ nvmet-rdma on every single-job phase (64k +38-44%, 4k within ±3%) |
-| M17 | adaptive `--poll` (RDMA) | done — busy-poll while busy (+200 µs grace); qd1 latency randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs, qd128 unchanged; admin exempt |
+| M0 | workspace + this document | done |
+| M1 | `iotgt::uring` reactor | done (echo: 0.065 syscalls per operation) |
+| M2 | NVMe codec | done (1-byte fragmentation torture) |
+| M3 | core model + handshake | done (end-to-end pipeline test) |
+| M4 | fabrics + admin | done (discover and connect from a VM, digest matrix) |
+| M5 | IO path (R2T, digests) | done (VM fio `--verify`, both digest modes) |
+| M6 | file and block backend | done (`O_DIRECT` on ext4; block-device discard and topology tests on loop and scsi_debug) |
+| M7 | control plane + config | done (a hot-added namespace reaches a connected host) |
+| M8 | hardening + fuzz | done (abuse suite, kill-recovery, memory-gated soak) |
+| M9 | performance pass | partly done (batched send 4.2×; gather send +22% 128K read bandwidth; direct-to-slot receive −44% cycles per IO on 128K write) |
+| M10 | docs + nvmet benchmark | done (tables in [`README.md`](../README.md#performance)) |
+| M11 | transport abstraction: `slotq`, `QueueCore<C>`, the contract (library spec §5) | done |
+| M12 | shared send path: `StreamSender` | done |
+| M13 | shared receive path: `StreamReader` | done |
+| M14 | multi-transport harness: `iotgt::harness`, `Transport` | done |
+| M15 | NVMe/RDMA transport | done (`sideway` verbs, `rdma-mummy-sys` CM; rxe in a VM and mlx5 interop) |
+| M16 | NVMe/RDMA performance | done (fixed-buffer pool, park-probe, in-capsule writes; at or above nvmet-rdma on every single-job phase: 64k +38–44%, 4k within ±3%) |
+| M17 | adaptive `--poll` (RDMA) | done (busy-poll while busy, +200 µs grace; QD1 latency: randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs; QD128 unchanged; admin exempt) |
 
 Landed after M17: nvmetcli config, one process per port, host ACLs,
-TBKAS (TCP, later RDMA), volatile write cache, bdev discard / write-zeroes /
-LBA size / topology, recv ring, fixed-buffer disk IO and ZC send.
+TBKAS (TCP, later RDMA), volatile write cache, block-device discard /
+write-zeroes / LBA size / topology, receive ring, fixed-buffer disk IO,
+zero-copy send.
 
 ## 10. Risks
 
 | Risk | Mitigation |
 |------|-----------|
-| Enable sequencing vs real hosts | nvme-cli in the VM matrix |
-| R2T corruption | fragmentation torture; fio --verify; mid-R2T kill tests |
+| Enable sequencing vs real hosts | nvme-cli in the VM test matrix |
+| R2T data corruption | fragmentation torture; fio `--verify`; kill tests in the middle of a write |
 
-The engine's risks (reactor orphans, io-uring crate gaps, DEFER_TASKRUN
-park subtleties) are in library spec §13.
+The library's risks are in library spec §13.
