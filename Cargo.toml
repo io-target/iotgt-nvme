@@ -50,9 +50,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 # The RDMA queue (`rdma::target`) builds its CQ/PD/QP/MRs on sideway and
 # posts RECVs and modifies its QP through the raw FFI (see `iotgt::rdma`).
-# Same versions as the library pins, so the verbs types unify.
+# Same versions as the library pins, so the verbs types unify. At least
+# rdma-mummy-sys 0.2.5: its bindgen (0.72) generates correct bindings with
+# libclang >= 22, which 0.2.4's (0.66) did not.
 sideway = { version = "=0.4.3", optional = true }
-rdma-mummy-sys = { version = "0.2.4", optional = true }
+rdma-mummy-sys = { version = "0.2.6", optional = true }
 
 [dev-dependencies]
 iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", default-features = false, features = ["test-helpers"] }

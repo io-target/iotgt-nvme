@@ -32,12 +32,9 @@ path:
 - Rust ≥ 1.88 stable
 - for the `rdma` feature (default-on; the NVMe/RDMA transport, which
   turns on `iotgt/rdma`): the rdma-core headers (`libibverbs-dev`,
-  `librdmacm-dev`) and clang libs ≤ 19. `rdma-mummy-sys` runs bindgen
-  at build time, which fails against clang-libs-22 (see
-  [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24));
-  point `LIBCLANG_PATH` at a clang-19 install when the system clang is
-  newer. `--no-default-features` builds NVMe/TCP only and needs
-  neither.
+  `librdmacm-dev`) and libclang (`libclang-dev`), since
+  `rdma-mummy-sys` runs bindgen at build time. `--no-default-features`
+  builds NVMe/TCP only and needs neither.
 
 ## Quick start
 
