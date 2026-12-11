@@ -13,3 +13,5 @@ flamegraph*.svg
 /.cargo/config.toml
 # Understand-Anything knowledge graph and scratch files.
 /.ua/
+# Local code-index database.
+/.codegraph/
