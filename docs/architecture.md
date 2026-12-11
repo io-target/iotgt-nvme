@@ -18,6 +18,26 @@ Section numbers are stable. Other documents point at them.
 | [`usage.md`](usage.md) | how to run the target |
 | [`roadmap.md`](roadmap.md) | what comes next |
 
+## Index
+
+- [Start here](#start-here)
+  - [What iotgt-nvme is](#what-iotgt-nvme-is)
+  - [NVMe words used in this guide](#nvme-words-used-in-this-guide)
+  - [How a host gets a disk](#how-a-host-gets-a-disk)
+- [1. Bounded concurrency, NVMe-shaped](#1-bounded-concurrency-nvme-shaped)
+- [2. Process and thread model](#2-process-and-thread-model)
+- [3. Package map, cross-module call flow](#3-package-map-cross-module-call-flow)
+  - [3.1 Assembly: the binary on the harness](#31-assembly-the-binary-on-the-harness)
+  - [3.2 Queue thread: the NVMe task set](#32-queue-thread-the-nvme-task-set)
+- [4. Transports](#4-transports)
+  - [4.1 NVMe/RDMA on the refactored base](#41-nvmerdma-on-the-refactored-base)
+- [5. NVMe model](#5-nvme-model)
+- [6. Buffers per transport](#6-buffers-per-transport)
+- [7. Control ops and configuration](#7-control-ops-and-configuration)
+- [8. Testing strategy](#8-testing-strategy)
+- [9. Milestones](#9-milestones)
+- [10. Risks](#10-risks)
+
 ## Start here
 
 ### What iotgt-nvme is
