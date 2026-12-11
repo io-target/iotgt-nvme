@@ -1,5 +1,12 @@
 # NVMe/RDMA transport (`iotgt-nvme::rdma`)
 
+<!-- Every Mermaid diagram below except the sequence diagrams starts with
+     `config: layout: dagre` front matter. GitHub's renderer defaults to
+     the ELK layout, a 1.5 MB script that each diagram loads in its own
+     iframe; with several diagrams on one page, Firefox can miss GitHub's
+     10-second render deadline and show "Unable to render rich display".
+     Keep the front matter on new diagrams. -->
+
 This guide explains the NVMe/RDMA transport: how a host connects over
 RDMA, how data moves, and how a queue is torn down. It covers only the
 RDMA layer.
@@ -150,6 +157,10 @@ control loop is plain Tokio and has no reactor. So `bind` starts a **CM
 thread** (`iotgt-rdma-cm`) with its own reactor.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     cm["CM thread<br/>iotgt-rdma-cm<br/>own io_uring"] -- "RdmaRaw&lt;CmReq&gt;<br/>bounded channel (256)" --> ctl["control thread<br/>plain Tokio, same as TCP"]
     ctl -- "route by qid" --> q["queue thread<br/>run_conn"]
@@ -224,6 +235,10 @@ multi-SGE bug.
   posts what the flow returns as plain data.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     cq["CQ"] -- "completions" --> shell["RdmaQueue<br/>(verbs shell)"]
     shell -- "events" --> flow["CommandFlow<br/>(no verbs)"]
@@ -399,6 +414,10 @@ included. So a failed response post or a fatal capsule cannot leave a
 ghost controller in the registry.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     a["1. remove the<br/>park probe"] --> b["2. halt:<br/>QP to error state"]
     b --> c["3. ctx.close()"]

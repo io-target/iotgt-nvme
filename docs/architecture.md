@@ -1,5 +1,12 @@
 # iotgt-nvme Architecture Guide
 
+<!-- Every Mermaid diagram below except the sequence diagrams starts with
+     `config: layout: dagre` front matter. GitHub's renderer defaults to
+     the ELK layout, a 1.5 MB script that each diagram loads in its own
+     iframe; with several diagrams on one page, Firefox can miss GitHub's
+     10-second render deadline and show "Unable to render rich display".
+     Keep the front matter on new diagrams. -->
+
 This guide explains how `iotgt-nvme` is built. It is written for a
 reader who is new to the code. It is also the as-built spec: when the
 code changes, this file changes with it.
@@ -47,6 +54,10 @@ and sees ordinary NVMe disks. Each disk is a file or a block device on
 the target machine, or a memory or null backend for tests.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     host["Host<br/>Linux nvme-tcp / nvme-rdma"] -- "NVMe/TCP or NVMe/RDMA" --> t
     subgraph p["iotgt-nvme process (one port)"]
@@ -116,6 +127,10 @@ library's threads (library spec §2). The routing key is the NVMe queue
 id:
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart TB
     ctl["iotgt-control<br/>accept, handshake"]
     ctl -- "qid 0 → Route::Admin" --> admin["iotgt-admin<br/>admin queues of all controllers"]
@@ -135,6 +150,10 @@ flowchart TB
 `iotgt-nvme --transport tcp|rdma`.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart TB
     main["main.rs<br/>flags, --config"] --> tr
     main --> hs
@@ -273,6 +292,10 @@ More on these steps:
 - **Teardown (step 6)** has NVMe additions:
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     a["ctx.close()<br/>stop intake"] --> b["Queue::shutdown<br/>(library)"]
     b --> c["ctx.retire()<br/>admin queue only"]
@@ -325,6 +348,10 @@ sequenceDiagram
 ## 5. NVMe model
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart TB
     port["Port"] --> sub["Subsystem (NQN)"]
     port --> disc["Discovery subsystem<br/>nqn.2014-08.org.nvmexpress.discovery"]
@@ -379,6 +406,10 @@ Edge cases:
 **Queue teardown order** (like nvmet's `percpu_ref`):
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     a["fail parked AERs<br/>(ConnCtx::close)"] --> b["fail reads waiting<br/>on the buffer pool<br/>(BufPool::close)"]
     b --> c["drain executing to 0<br/>(leak if a backend<br/>never returns)"]

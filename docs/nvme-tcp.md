@@ -1,5 +1,12 @@
 # NVMe/TCP transport (`iotgt-nvme::tcp`)
 
+<!-- Every Mermaid diagram below except the sequence diagrams starts with
+     `config: layout: dagre` front matter. GitHub's renderer defaults to
+     the ELK layout, a 1.5 MB script that each diagram loads in its own
+     iframe; with several diagrams on one page, Firefox can miss GitHub's
+     10-second render deadline and show "Unable to render rich display".
+     Keep the front matter on new diagrams. -->
+
 This guide explains the NVMe/TCP transport: how bytes on a TCP socket
 become NVMe commands, and how responses go back. It covers only the TCP
 layer.
@@ -142,6 +149,10 @@ scratch buffer per connection. Any phase can stop in the middle of a PDU
 and resume on the next receive.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 stateDiagram-v2
     Header --> Header: command with no data, or write that needs an R2T
     Header --> Data: in-capsule data, or H2CData
@@ -460,6 +471,10 @@ Teardown runs in `run_queue` after the recv loop, then in
 `iotgt::queue::Queue::shutdown`.
 
 ```mermaid
+---
+config:
+  layout: dagre
+---
 flowchart LR
     a["1. abort the<br/>liveness task"] --> b["2. ctx.close()"]
     b --> c["3. Queue::shutdown"]
