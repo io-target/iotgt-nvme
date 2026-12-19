@@ -89,22 +89,24 @@ vs module parameters).
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
+| `hosts[].dhchap.key`, `hosts[].dhchap.ctrl_key` | a subsystem that would make a host authenticate (not `allow_any_host`, and the host in `allowed_hosts` has either key set) is refused, as with a secure-channel port: iotgt has no in-band authentication yet. Only subsystems a served port exports are checked. nvmetcli 0.8 does not save these keys. |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
 | `subsystems[].attr.model` | parsed but not used: hosts always see `iotgt` |
 | `namespaces[].device.path` | required: file or block device |
 | `namespaces[].device.uuid` | fixes the host-visible UUID (else derived from NQN + nsid) |
 | `namespaces[].enable` | `0` hides the namespace (default `1`) |
 
-Ignored, like nvmetcli's error-skipping restore: `hosts`, `param.*`,
-ANA groups, referrals, PI / cntlid tuning, `nguid`. Config namespaces
-are always device-backed (as in the kernel); for `memory` / `null` use
-`--backend` or `ADD_NAMESPACE`.
+Ignored, like nvmetcli's error-skipping restore: `hosts` (except
+DH-HMAC-CHAP keys), `param.*`, ANA groups, referrals, PI / cntlid
+tuning, `nguid`. Config namespaces are always device-backed (as in the
+kernel); for `memory` / `null` use `--backend` or `ADD_NAMESPACE`.
 
 The file is checked before any thread starts. Errors name the item: no
 port for the fabric, duplicate portid, bad address, a port that requires
-a secure channel or has an unrecognized `treq` / `tsas`, undefined exported
-subsystem, NQN not 1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate,
-missing device path, bad UUID.
+a secure channel or has an unrecognized `treq` / `tsas`, a subsystem that
+would make a host authenticate, undefined exported subsystem, NQN not
+1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate, missing device path,
+bad UUID.
 
 **Several ports = one process per port.** The parent keeps the lowest
 `portid` and the given socket path. It forks one child per extra port;
