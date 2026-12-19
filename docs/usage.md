@@ -85,6 +85,7 @@ vs module parameters).
 | Key | Meaning |
 |-----|---------|
 | `ports[].addr` | only ports whose `trtype` matches the binary (`tcp` / `rdma`) are used; `traddr` + `trsvcid` = listen address |
+| `ports[].addr.treq`, `ports[].addr.tsas` | a port that asks for a secure channel (`treq` = `required`, or `tsas` = `tls1.3` on TCP) is refused: iotgt has no TLS or in-band authentication yet, and serving the port in plaintext would be a silent downgrade. Unrecognized values are refused too. On RDMA `tsas` is the QP type and is not checked. |
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
@@ -100,7 +101,8 @@ are always device-backed (as in the kernel); for `memory` / `null` use
 `--backend` or `ADD_NAMESPACE`.
 
 The file is checked before any thread starts. Errors name the item: no
-port for the fabric, duplicate portid, bad address, undefined exported
+port for the fabric, duplicate portid, bad address, a port that requires
+a secure channel or has an unrecognized `treq` / `tsas`, undefined exported
 subsystem, NQN not 1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate,
 missing device path, bad UUID.
 

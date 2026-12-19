@@ -16,6 +16,70 @@ const UUID_BYTES: [u8; 16] = [
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
 
+/// A config whose port requires TLS must stop the binary before it
+/// serves anything: iotgt has no TLS, and plaintext would be a silent
+/// downgrade. Without the check the target starts and serves forever,
+/// so the wait is bounded and a timeout fails the test.
+#[test]
+fn config_requiring_tls_refuses_to_start() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    // A real backing file and an ephemeral port: the config is
+    // otherwise servable, so only the TLS setting can stop the start.
+    let disk = backing_file(dir.path(), "ns1.img");
+    let json = format!(
+        r#"{{
+          "ports": [
+            {{ "addr": {{ "adrfam": "ipv4", "traddr": "127.0.0.1", "trsvcid": "0",
+                          "trtype": "tcp", "treq": "not required", "tsas": "tls1.3" }},
+               "portid": 1, "subsystems": [ "{NQN}" ] }}
+          ],
+          "subsystems": [
+            {{ "attr": {{ "allow_any_host": "1" }},
+               "namespaces": [ {{ "device": {{ "path": "{}" }}, "enable": 1, "nsid": 1 }} ],
+               "nqn": "{NQN}" }}
+          ]
+        }}"#,
+        disk.display()
+    );
+    let config = dir.path().join("config.json");
+    std::fs::write(&config, json).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_iotgt-nvme"))
+        .args(["--transport", "tcp", "--config"])
+        .arg(&config)
+        .arg("--control-socket")
+        .arg(dir.path().join("ctl.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("iotgt-nvme started serving a config that requires TLS");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(!status.success(), "exit {status}, stderr: {stderr}");
+    assert!(stderr.contains("tls1.3"), "stderr: {stderr}");
+}
+
 #[test]
 fn nvmetcli_config_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
