@@ -15,3 +15,5 @@ flamegraph*.svg
 /.ua/
 # Local code-index database.
 /.codegraph/
+# Claude Code worktrees (one per branch being worked on).
+/.claude/worktrees/
