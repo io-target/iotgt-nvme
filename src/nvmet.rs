@@ -11,10 +11,12 @@
 //!
 //! Attributes with no iotgt counterpart (`param`, `ana_groups`,
 //! `referrals`, PI/cntlid tuning, …) are accepted and ignored, like
-//! nvmetcli's own error-skipping restore. The port security settings
-//! (`addr.treq`, `addr.tsas`) are the exception: ignoring a request
-//! for a secure channel would serve the port in plaintext, so such a
-//! port is refused instead.
+//! nvmetcli's own error-skipping restore. Security settings are the
+//! exception: ignoring a port's request for a secure channel
+//! (`addr.treq`, `addr.tsas`) would serve it in plaintext, and ignoring
+//! a host's DH-HMAC-CHAP key (`hosts[].dhchap`) would admit the host
+//! without authentication, so such a port or subsystem is refused
+//! instead.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -55,7 +57,57 @@ struct NvmetConfig {
     ports: Vec<Port>,
     #[serde(default)]
     subsystems: Vec<Subsystem>,
-    // `hosts` only declares NQNs; `allowed_hosts` entries carry them.
+    /// Read only for DH-HMAC-CHAP keys: `allowed_hosts` entries carry
+    /// the host NQNs the ACL needs.
+    #[serde(default)]
+    hosts: Vec<Host>,
+}
+
+/// A `hosts` entry. nvmetcli 0.8 saves only the NQN; a dump with the
+/// `dhchap` attribute group also holds configfs `dhchap_key`,
+/// `dhchap_ctrl_key`, `dhchap_hash` and `dhchap_dhgroup` under it.
+#[derive(Deserialize)]
+struct Host {
+    #[serde(default)]
+    nqn: String,
+    #[serde(default)]
+    dhchap: BTreeMap<String, String>,
+}
+
+impl Host {
+    /// Whether the host has a DH-HMAC-CHAP secret. Kernel nvmet
+    /// challenges a host with `key`; a lone `ctrl_key` counts too,
+    /// since it asks for bidirectional authentication. `hash` and
+    /// `dhgroup` always show a default, so on their own they ask for
+    /// nothing. configfs shows an unset key as empty.
+    fn has_dhchap_key(&self) -> bool {
+        ["key", "ctrl_key"]
+            .into_iter()
+            .any(|k| self.dhchap.get(k).is_some_and(|v| !v.trim().is_empty()))
+    }
+}
+
+/// Refuse a subsystem that kernel nvmet would make a host authenticate
+/// to: one that does not allow any host and links a host with a
+/// DH-HMAC-CHAP key (`nvmet_setup_auth`). iotgt has no in-band
+/// authentication, so admitting that host on the ACL alone would be a
+/// silent downgrade.
+fn check_host_auth(subsys: &SubsystemConfig, hosts: &[Host]) -> Result<(), String> {
+    if subsys.allow_any_host {
+        return Ok(());
+    }
+    let keyed = subsys
+        .allowed_hosts
+        .iter()
+        .find(|nqn| hosts.iter().any(|h| &h.nqn == *nqn && h.has_dhchap_key()));
+    match keyed {
+        Some(nqn) => Err(format!(
+            "subsystem '{}': host '{nqn}' has a DH-HMAC-CHAP key, \
+             and iotgt does not support in-band authentication",
+            subsys.nqn
+        )),
+        None => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -184,7 +236,9 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             let Some(subsys) = config.subsystems.iter().find(|s| &s.nqn == nqn) else {
                 return Err(format!("port exports undefined subsystem '{nqn}'"));
             };
-            subsystems.push(subsys.to_config()?);
+            let subsys = subsys.to_config()?;
+            check_host_auth(&subsys, &config.hosts)?;
+            subsystems.push(subsys);
         }
         crate::config::validate_subsystems(&subsystems)?;
         targets.push(NvmetTarget {
@@ -530,6 +584,91 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].portid, 2);
         assert!(from_str(doc, TransportType::Tcp).is_err());
+    }
+
+    /// A one-tcp-port document exporting "nqn.a", which admits the
+    /// hosts in `allowed` (`allow_any_host` = `any`), with `hosts` as
+    /// the top-level `hosts` array.
+    fn hosts_doc(hosts: &str, any: &str, allowed: &str) -> String {
+        format!(
+            r#"{{ "hosts": {hosts},
+                 "ports": [ {{ "addr": {{ "traddr": "127.0.0.1", "trsvcid": "4420",
+                              "trtype": "tcp" }}, "subsystems": [ "nqn.a" ] }} ],
+                 "subsystems": [ {{ "nqn": "nqn.a", "attr": {{ "allow_any_host": "{any}" }},
+                   "allowed_hosts": {allowed},
+                   "namespaces": [ {{ "nsid": 1, "device": {{ "path": "/dev/sda" }} }} ] }} ] }}"#
+        )
+    }
+
+    /// The `hosts` array a dump with the `dhchap` attribute group holds
+    /// for host "nqn.h": the two keys as given, `hash` and `dhgroup` at
+    /// the kernel defaults.
+    fn dhchap_host(key: &str, ctrl_key: &str) -> String {
+        format!(
+            r#"[ {{ "nqn": "nqn.h", "dhchap": {{ "ctrl_key": "{ctrl_key}", "dhgroup": "null",
+                                             "hash": "hmac(sha256)", "key": "{key}" }} }} ]"#
+        )
+    }
+
+    const DHCHAP_KEY: &str = "DHHC-1:00:ia6zGodOr4SEG0Zzaw398rpY0wqipUWj4jWjUh4HWUz6aQ2n:";
+
+    #[test]
+    fn host_with_dhchap_key_refused() {
+        // Kernel nvmet would challenge nqn.h; letting it in on the ACL
+        // alone would be a silent downgrade. A lone controller key
+        // counts too: it asks for bidirectional authentication.
+        let cases = [(DHCHAP_KEY, ""), ("", DHCHAP_KEY), (DHCHAP_KEY, DHCHAP_KEY)];
+        for (key, ctrl_key) in cases {
+            let doc = hosts_doc(&dhchap_host(key, ctrl_key), "0", r#"[ "nqn.h" ]"#);
+            let err = parse(&doc, TransportType::Tcp)
+                .err()
+                .unwrap_or_else(|| panic!("key '{key}', ctrl_key '{ctrl_key}': loaded"));
+            assert!(err.contains("'nqn.a'"), "{err}");
+            assert!(err.contains("'nqn.h'"), "{err}");
+            assert!(err.contains("DH-HMAC-CHAP"), "{err}");
+        }
+    }
+
+    #[test]
+    fn host_auth_kernel_would_not_ask_for_accepted() {
+        let cases = [
+            // nvmetcli 0.8: hosts carry only their NQN.
+            (
+                r#"[ { "nqn": "nqn.h" } ]"#.to_owned(),
+                "0",
+                r#"[ "nqn.h" ]"#,
+            ),
+            // A dump with the dhchap group, no key set: hash and
+            // dhgroup always show a default.
+            (dhchap_host("", ""), "0", r#"[ "nqn.h" ]"#),
+            // allow_any_host: nvmet_setup_auth skips authentication.
+            (dhchap_host(DHCHAP_KEY, ""), "1", r#"[ "nqn.h" ]"#),
+            // The keyed host is not linked into the exported subsystem.
+            (dhchap_host(DHCHAP_KEY, ""), "0", r#"[ "nqn.other" ]"#),
+        ];
+        for (hosts, any, allowed) in cases {
+            parse(&hosts_doc(&hosts, any, allowed), TransportType::Tcp)
+                .unwrap_or_else(|e| panic!("{hosts} any={any} {allowed}: {e}"));
+        }
+    }
+
+    #[test]
+    fn only_exported_subsystems_checked_for_host_auth() {
+        // nqn.b makes nqn.h authenticate but no tcp port exports it, so
+        // the tcp process still starts.
+        let doc = format!(
+            r#"{{ "hosts": {},
+                 "ports": [ {{ "addr": {{ "traddr": "127.0.0.1", "trsvcid": "4420",
+                              "trtype": "tcp" }}, "subsystems": [ "nqn.a" ] }} ],
+                 "subsystems": [
+                   {{ "nqn": "nqn.a", "attr": {{ "allow_any_host": "1" }},
+                     "namespaces": [ {{ "nsid": 1, "device": {{ "path": "/dev/sda" }} }} ] }},
+                   {{ "nqn": "nqn.b", "allowed_hosts": [ "nqn.h" ],
+                     "namespaces": [ {{ "nsid": 1, "device": {{ "path": "/dev/sdb" }} }} ] }} ] }}"#,
+            dhchap_host(DHCHAP_KEY, "")
+        );
+        let config = parse(&doc, TransportType::Tcp).unwrap();
+        assert_eq!(config.subsystems.len(), 1);
     }
 
     #[test]
