@@ -29,6 +29,7 @@
 
 pub mod admin;
 pub mod auth;
+pub(crate) mod auth_exec;
 pub mod client;
 pub mod config;
 pub mod controller;

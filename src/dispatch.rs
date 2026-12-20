@@ -91,6 +91,19 @@ pub struct AdminState<B> {
     /// The controller has been retired or abandoned (see
     /// [`ConnCtx::retire`]); neither may run twice.
     pub(crate) retired: Cell<bool>,
+    /// Host authentication state, set at Connect for a keyed host.
+    /// `None`: no authentication is required.
+    pub(crate) auth: RefCell<Option<crate::auth_exec::Session>>,
+}
+
+impl<B> AdminState<B> {
+    /// True while the host must authenticate before using the controller.
+    pub(crate) fn auth_pending(&self) -> bool {
+        self.auth
+            .borrow()
+            .as_ref()
+            .is_some_and(crate::auth_exec::Session::pending)
+    }
 }
 
 /// IO-queue state.
@@ -145,6 +158,7 @@ impl<B: Backend> ConnCtx<B> {
                 ns_changed: Cell::new(false),
                 closing: Cell::new(false),
                 retired: Cell::new(false),
+                auth: RefCell::new(None),
             }),
         })
     }
@@ -335,6 +349,14 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
                     0,
                     sqe.cid.get(),
                     status::CONNECT_CTRL_BUSY | status::DNR,
+                ));
+            }
+            // A keyed host has not authenticated (design §6.6).
+            if admin.auth_pending() {
+                return Outcome::status(ctx.cqe(
+                    0,
+                    sqe.cid.get(),
+                    status::AUTH_REQUIRED | status::DNR,
                 ));
             }
             crate::admin::execute(ctx, admin, tag, sqe).await

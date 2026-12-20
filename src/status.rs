@@ -36,6 +36,8 @@ pub const CONNECT_CTRL_BUSY: u16 = 0x181;
 pub const CONNECT_INVALID_PARAM: u16 = 0x182;
 pub const CONNECT_RESTART_REQ: u16 = 0x183;
 pub const CONNECT_INVALID_HOST: u16 = 0x184;
+/// The host must authenticate first (fabrics, SCT 1).
+pub const AUTH_REQUIRED: u16 = 0x191;
 
 /// Do Not Retry bit.
 pub const DNR: u16 = 0x4000;
