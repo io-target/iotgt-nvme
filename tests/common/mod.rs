@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use iotgt_nvme::fabrics::{AuthCommand, ConnectCommand, ConnectData, fctype};
+use iotgt_nvme::ffdhe::{DhGroup, DhKeyPair};
 use iotgt_nvme::pdu::{self, DecodedPdu, PduDecoder, PduKind};
 use iotgt_nvme::{auth, dhchap, digest, spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
@@ -522,7 +523,8 @@ pub const KEY_XX02: &str =
 pub const KEY_XX03: &str = "DHHC-1:03:13bSioicOGVROYDC/AXiFBL9Q1ByfILWzdISP+5e6khDNzAF7Kn+/HbxDxokMODgO2by3CnnvQFrkEvTjWvhpgZAQRY=:";
 
 /// A single-memory target whose host table is `hosts`. With `restricted`,
-/// the subsystem admits only [`HOSTNQN`]; otherwise it admits any host.
+/// the subsystem admits only [`HOSTNQN`] and the hosts in `hosts`;
+/// otherwise it admits any host.
 fn table_target(
     hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
     restricted: bool,
@@ -533,7 +535,10 @@ fn table_target(
     let subsys = &mut config.proto.subsystems[0];
     subsys.allow_any_host = !restricted;
     if restricted {
-        subsys.allowed_hosts = vec![HOSTNQN.into()];
+        subsys.allowed_hosts = std::iter::once(HOSTNQN)
+            .chain(hosts.keys().map(String::as_str).filter(|&h| h != HOSTNQN))
+            .map(str::to_owned)
+            .collect();
     }
     config.proto.hosts = std::sync::Arc::new(iotgt_nvme::subsystem::HostTable::new(hosts));
     iotgt_nvme::tcp::spawn_target(config).expect("target start")
@@ -546,6 +551,29 @@ pub fn auth_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::Soc
         [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
         true,
     )
+}
+
+/// A target where [`HOSTNQN`] must authenticate with `key`, `hash` and the
+/// DH group `group`.
+pub fn group_target(
+    key: &str,
+    hash: iotgt_nvme::dhchap::HashId,
+    group: DhGroup,
+) -> std::net::SocketAddr {
+    let mut auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
+    auth.dhgroup = group;
+    table_target(
+        [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
+        true,
+    )
+}
+
+/// A target whose host table is `hosts`, and whose subsystem admits those
+/// hosts and [`HOSTNQN`].
+pub fn hosts_target(
+    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+) -> std::net::SocketAddr {
+    table_target(hosts, true)
 }
 
 /// A target whose subsystem admits any host, with a key for [`HOSTNQN`] in
@@ -573,6 +601,16 @@ impl Client {
             .set(kato_ms);
         data.subsysnqn = [0; 256];
         data.subsysnqn[..nqn.len()].copy_from_slice(nqn.as_bytes());
+        self.send_capsule(&sqe, data.as_bytes());
+        self.recv_response()
+    }
+
+    /// Admin Connect (qid 0, dynamic cntlid) to [`NQN`] as `hostnqn`; the
+    /// full CQE.
+    pub fn connect_admin_as(&mut self, hostnqn: &str, cid: u16) -> spec::Cqe {
+        let (sqe, mut data) = connect_sqe(0, 32, 0xFFFF, cid);
+        data.hostnqn = [0; 256];
+        data.hostnqn[..hostnqn.len()].copy_from_slice(hostnqn.as_bytes());
         self.send_capsule(&sqe, data.as_bytes());
         self.recv_response()
     }
@@ -651,6 +689,31 @@ pub fn reply_msg(t_id: u16, hl: u8, r1: &[u8], cvalid: u8, seqnum: u32) -> Vec<u
     msg
 }
 
+/// A Reply with `hl` = `r1.len()`: R1, then `c2`, then `dh_value` (its
+/// length is `dhvlen`). The values are taken as given, for hostile ones.
+pub fn reply_msg_dh(
+    t_id: u16,
+    r1: &[u8],
+    c2: &[u8],
+    cvalid: u8,
+    seqnum: u32,
+    dh_value: &[u8],
+) -> Vec<u8> {
+    let mut hdr = auth::ReplyHeader::new_zeroed();
+    hdr.auth_type = auth::auth_type::DHCHAP;
+    hdr.auth_id = auth::auth_id::REPLY;
+    hdr.t_id.set(t_id);
+    hdr.hl = u8::try_from(r1.len()).unwrap();
+    hdr.cvalid = cvalid;
+    hdr.dhvlen.set(u16::try_from(dh_value.len()).unwrap());
+    hdr.seqnum.set(seqnum);
+    let mut msg = hdr.as_bytes().to_vec();
+    msg.extend_from_slice(r1);
+    msg.extend_from_slice(c2);
+    msg.extend_from_slice(dh_value);
+    msg
+}
+
 /// The rescode, rescode_exp and t_id of `msg`, asserting it is a Failure1.
 pub fn failure_of(msg: &[u8]) -> (u8, u8, u16) {
     let (f, _) = auth::Failure::ref_from_prefix(msg).expect("a Failure1 is 8 bytes");
@@ -681,10 +744,82 @@ pub fn host_r1(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
 }
 
 /// The Linux host's one-way Reply to `challenge`: R1 from `key`, C2 zero,
-/// `cvalid` 0 and a non-zero S2.
+/// `cvalid` 0 and a non-zero S2. In an FFDHE group it draws a key pair,
+/// computes R1 over the augmented challenge, and sends its public value.
 pub fn reply_to(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
-    let r1 = host_r1(key, challenge, t_id);
-    reply_msg(t_id, u8::try_from(r1.len()).unwrap(), &r1, 0, 0x5EED)
+    let (ch, rest) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
+    assert_eq!(ch.auth_id, auth::auth_id::CHALLENGE, "expected a Challenge");
+    let hash = dhchap::HashId::from_id(ch.hashid).expect("a known hash");
+    let group = DhGroup::from_id(ch.dhgid).expect("a known DH group");
+    let hl = usize::from(ch.hl);
+    let c1 = &rest[..hl];
+    let (ca1, dh_value) = if group == DhGroup::Null {
+        (c1.to_vec(), Vec::new())
+    } else {
+        let ctrl_value = &rest[hl..hl + usize::from(ch.dhvlen.get())];
+        let pair = DhKeyPair::generate(group).unwrap();
+        let shared = pair
+            .shared_secret(ctrl_value)
+            .expect("a valid controller DH value");
+        let ks = dhchap::session_key(hash, &shared);
+        (
+            dhchap::augmented_challenge(hash, &ks, c1).to_vec(),
+            pair.public_value().to_vec(),
+        )
+    };
+    let secret = dhchap::Secret::parse(key).unwrap();
+    let transcript = dhchap::Transcript {
+        challenge: &ca1,
+        seqnum: ch.seqnum.get(),
+        t_id,
+        sc_c: 0,
+        hostnqn: HOSTNQN,
+        subsysnqn: NQN,
+    };
+    let r1 = dhchap::host_response(hash, &dhchap::transform_key(&secret, HOSTNQN), &transcript);
+    reply_msg_dh(t_id, &r1, &vec![0; hl], 0, 0x5EED, &dh_value)
+}
+
+/// `msg`'s rescode_exp if it is a Failure1 for `t_id`.
+fn failure1_reason(msg: &[u8], t_id: u16) -> Option<u8> {
+    let (f, _) = auth::Failure::ref_from_prefix(msg).ok()?;
+    if (f.auth_type, f.auth_id) != (auth::auth_type::COMMON, auth::auth_id::FAILURE1) {
+        return None;
+    }
+    assert_eq!(
+        (f.rescode, f.t_id.get()),
+        (auth::RESCODE_FAILED, t_id),
+        "Failure1"
+    );
+    Some(f.rescode_exp)
+}
+
+/// One exchange as [`Client::run_exchange`] runs it for the host.
+pub struct HostExchange<'a> {
+    /// The host's secret.
+    pub key: &'a str,
+    /// The controller's secret, to authenticate the controller.
+    pub ctrl_key: Option<&'a str>,
+    /// The transaction id.
+    pub t_id: u16,
+    /// The hash ids the Negotiate offers.
+    pub hashes: &'a [u8],
+    /// The DH group ids the Negotiate offers.
+    pub groups: &'a [u8],
+}
+
+/// How an exchange ended for the host.
+#[derive(Debug)]
+pub enum ExchangeResult {
+    /// The controller sent Success1: the Challenge and Success1 payloads.
+    Authenticated {
+        challenge: Vec<u8>,
+        success1: Vec<u8>,
+    },
+    /// The controller sent Failure1 with this reason.
+    Failure1 { reason: u8 },
+    /// The host refused the controller's response R2.
+    ControllerRejected,
 }
 
 impl Client {
@@ -715,6 +850,12 @@ impl Client {
     pub fn auth_receive_cmd(&mut self, cmd: &AuthCommand) -> (spec::Cqe, Vec<u8>) {
         let sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
         self.send_capsule(&sqe, &[]);
+        self.recv_data_and_response()
+    }
+
+    /// Read C2HData PDUs until a response capsule: the completion and the
+    /// data, as for a command already sent.
+    pub fn recv_data_and_response(&mut self) -> (spec::Cqe, Vec<u8>) {
         let mut data = Vec::new();
         loop {
             let (decoded, payload) = self.recv_pdu();
@@ -726,26 +867,55 @@ impl Client {
         }
     }
 
-    /// Authenticate as the Linux host does with `key`: Negotiate (hashes
-    /// 1 to 3, groups NULL and the five FFDHE, `sc_c` 0), the Challenge
-    /// (AL 4096), a one-way Reply, then Success1 (AL 4096). Asserts every
-    /// step succeeds; returns the Challenge and Success1 payloads.
-    pub fn authenticate(&mut self, key: &str, t_id: u16) -> (Vec<u8>, Vec<u8>) {
-        let negotiate = negotiate_msg(t_id, 0, &[1, 2, 3], &[0, 1, 2, 3, 4, 5]);
+    /// Run one exchange as the Linux host does: Negotiate (`sc_c` 0), the
+    /// Challenge (AL 4096), a one-way Reply ([`reply_to`]), then Success1
+    /// (AL 4096). Every command must complete SUCCESS; the outcome is
+    /// in-band.
+    pub fn run_exchange(&mut self, ex: &HostExchange<'_>) -> ExchangeResult {
+        let negotiate = negotiate_msg(ex.t_id, 0, ex.hashes, ex.groups);
         let cqe = self.auth_send(&negotiate, 0x7001);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "negotiate");
         let (cqe, challenge) = self.auth_receive(4096, 0x7002);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "challenge");
-        let cqe = self.auth_send(&reply_to(key, &challenge, t_id), 0x7003);
+        if let Some(reason) = failure1_reason(&challenge, ex.t_id) {
+            return ExchangeResult::Failure1 { reason };
+        }
+        let cqe = self.auth_send(&reply_to(ex.key, &challenge, ex.t_id), 0x7003);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "reply");
         let (cqe, success1) = self.auth_receive(4096, 0x7004);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "success1");
+        if let Some(reason) = failure1_reason(&success1, ex.t_id) {
+            return ExchangeResult::Failure1 { reason };
+        }
         let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
         assert_eq!(
             (s1.auth_type, s1.auth_id, s1.t_id.get()),
-            (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, t_id),
+            (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, ex.t_id),
             "expected Success1"
         );
-        (challenge, success1)
+        ExchangeResult::Authenticated {
+            challenge,
+            success1,
+        }
+    }
+
+    /// Authenticate as the Linux host does with `key`, offering hashes 1
+    /// to 3 and the groups NULL and the five FFDHE. Asserts it succeeds;
+    /// returns the Challenge and Success1 payloads.
+    pub fn authenticate(&mut self, key: &str, t_id: u16) -> (Vec<u8>, Vec<u8>) {
+        let ex = HostExchange {
+            key,
+            ctrl_key: None,
+            t_id,
+            hashes: &[1, 2, 3],
+            groups: &[0, 1, 2, 3, 4, 5],
+        };
+        match self.run_exchange(&ex) {
+            ExchangeResult::Authenticated {
+                challenge,
+                success1,
+            } => (challenge, success1),
+            other => panic!("authentication failed: {other:?}"),
+        }
     }
 }

@@ -1,6 +1,9 @@
-//! Test scaffolding: a backend that stores nothing, and dispatch contexts
-//! built over it without a transport.
+//! Test scaffolding: a backend that stores nothing, dispatch contexts
+//! built over it without a transport, and a count of each thread's heap
+//! allocations.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -114,4 +117,57 @@ pub fn io_ctx(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
         Box::new(ConnectData::new_zeroed()),
         "test".to_owned(),
     )
+}
+
+thread_local! {
+    /// This thread's heap allocations so far ([`CountingAlloc`]).
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The system allocator, counting each thread's allocations, so a test
+/// can check that a path does not allocate ([`allocations`]).
+struct CountingAlloc;
+
+impl CountingAlloc {
+    /// Counts one allocation on this thread.
+    fn count() {
+        // A const-initialized thread local without a destructor is never
+        // gone; `try_with` keeps the allocator panic-free regardless.
+        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+    }
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments;
+// counting touches only a thread local and never allocates.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+/// The heap allocations (and reallocations) this thread has made so far.
+pub fn allocations() -> u64 {
+    ALLOCATIONS.with(Cell::get)
 }

@@ -1,17 +1,21 @@
-//! Host authentication on the wire (issue #3): ATR on Connect, the gate
-//! that holds a keyed host's controller until it authenticates, and the
-//! DH-HMAC-CHAP exchange over AUTH_SEND and AUTH_RECEIVE.
+//! Host authentication on the wire (issues #3 and #4): ATR on Connect, the
+//! gate that holds a keyed host's controller until it authenticates, and
+//! the DH-HMAC-CHAP exchange over AUTH_SEND and AUTH_RECEIVE, with the NULL
+//! group and the FFDHE groups.
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Client, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03, NQN, acl_target, auth_cmd, auth_target,
-    connect_cqe, failure_of, host_r1, negotiate_msg, open_keyed_target, reply_msg, reply_to,
+    Client, ExchangeResult, HOSTNQN, HostExchange, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03, NQN,
+    acl_target, auth_cmd, auth_target, connect_cqe, failure_of, group_target, host_r1,
+    hosts_target, negotiate_msg, open_keyed_target, reply_msg, reply_msg_dh, reply_to,
 };
-use iotgt_nvme::dhchap::HashId;
+use iotgt_nvme::dhchap::{HashId, HostAuth};
 use iotgt_nvme::fabrics::fctype;
+use iotgt_nvme::ffdhe::DhGroup;
 use iotgt_nvme::pdu::PduKind;
 use iotgt_nvme::{auth, fabrics, spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
@@ -265,6 +269,294 @@ fn exchange_failures_are_reported_in_band() {
         &|ch| reply_msg(7, 32, &host_r1(KEY_XX00, ch, 7), 1, 5),
         auth::reason::FAILED,
     );
+    // a DH value with the NULL group
+    reply_fails(
+        &|ch| reply_msg_dh(7, &host_r1(KEY_XX00, ch, 7), &[0; 32], 0, 0x5EED, &[2; 256]),
+        auth::reason::INCORRECT_PAYLOAD,
+    );
+}
+
+/// The FFDHE groups: the group, its wire id and its prime size.
+const FFDHE: [(DhGroup, u8, u16); 5] = [
+    (DhGroup::Ffdhe2048, auth::DHGROUP_FFDHE2048, 256),
+    (DhGroup::Ffdhe3072, auth::DHGROUP_FFDHE3072, 384),
+    (DhGroup::Ffdhe4096, auth::DHGROUP_FFDHE4096, 512),
+    (DhGroup::Ffdhe6144, auth::DHGROUP_FFDHE6144, 768),
+    (DhGroup::Ffdhe8192, auth::DHGROUP_FFDHE8192, 1024),
+];
+
+/// The Linux host's exchange with `key`: every hash and group offered.
+fn linux_host(key: &str, t_id: u16) -> HostExchange<'_> {
+    HostExchange {
+        key,
+        ctrl_key: None,
+        t_id,
+        hashes: &HASHES,
+        groups: &GROUPS,
+    }
+}
+
+/// `result` without its payloads, for assertion messages.
+fn outcome(result: &ExchangeResult) -> String {
+    match result {
+        ExchangeResult::Authenticated { .. } => "Authenticated".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The controller's DH value in a Challenge, checked against `dhvlen`.
+fn controller_dh_value(challenge: &[u8]) -> &[u8] {
+    let (ch, rest) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
+    let hl = usize::from(ch.hl);
+    &rest[hl..hl + usize::from(ch.dhvlen.get())]
+}
+
+/// An AUTH_RECEIVE with AL 4096, as a command to send without reading
+/// its answer.
+fn auth_receive_sqe(cid: u16) -> spec::Sqe {
+    spec::Sqe::read_from_bytes(auth_cmd(fctype::AUTH_RECEIVE, 4096, cid).as_bytes()).unwrap()
+}
+
+#[test]
+fn authenticates_with_each_ffdhe_group() {
+    let cases = FFDHE
+        .iter()
+        .map(|&(group, id, p_size)| (group, id, p_size, KEY_XX01, HashId::Sha256))
+        .chain([
+            (DhGroup::Ffdhe2048, 1, 256, KEY_XX02, HashId::Sha384),
+            (DhGroup::Ffdhe2048, 1, 256, KEY_XX03, HashId::Sha512),
+        ]);
+    for (group, id, p_size, key, hash) in cases {
+        let (mut c, _) = keyed_admin(group_target(key, hash, group));
+        let result = c.run_exchange(&linux_host(key, 7));
+        let ExchangeResult::Authenticated { challenge, .. } = result else {
+            panic!("{group:?} {hash:?}: {}", outcome(&result));
+        };
+        let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+        assert_eq!(
+            (ch.hashid, ch.dhgid, ch.dhvlen.get()),
+            (hash.id(), id, p_size),
+            "{group:?} {hash:?}"
+        );
+        group
+            .check_peer(controller_dh_value(&challenge))
+            .expect("the controller's DH value is in range");
+        c.enable_controller(9);
+        c.identify(spec::cns::CONTROLLER, 0, 10);
+    }
+}
+
+#[test]
+fn each_exchange_has_a_fresh_controller_key_pair() {
+    let (mut c, _) = keyed_admin(group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe2048));
+    let (first, _) = c.authenticate(KEY_XX00, 7);
+    let (second, _) = c.authenticate(KEY_XX00, 8);
+    assert_eq!(controller_dh_value(&first).len(), 256);
+    assert_ne!(controller_dh_value(&first), controller_dh_value(&second));
+}
+
+#[test]
+fn configured_group_not_offered_is_dhgroup_unusable() {
+    let (mut c, _) = keyed_admin(group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe3072));
+    let result = c.run_exchange(&HostExchange {
+        groups: &[auth::DHGROUP_NULL, auth::DHGROUP_FFDHE2048],
+        ..linux_host(KEY_XX00, 7)
+    });
+    assert!(
+        matches!(
+            result,
+            ExchangeResult::Failure1 {
+                reason: auth::reason::DHGROUP_UNUSABLE
+            }
+        ),
+        "{}",
+        outcome(&result)
+    );
+}
+
+/// The RFC 7919 ffdhe2048 prime, big-endian hex.
+const FFDHE2048_P: &str = "\
+    ffffffffffffffffadf85458a2bb4a9aafdc5620273d3cf1d8b9c583ce2d3695\
+    a9e13641146433fbcc939dce249b3ef97d2fe363630c75d8f681b202aec4617a\
+    d3df1ed5d5fd65612433f51f5f066ed0856365553ded1af3b557135e7f57c935\
+    984f0c70e0e68b77e2a689daf3efe8721df158a136ade73530acca4f483a797a\
+    bc0ab182b324fb61d108a94bb2c8e3fbb96adab760d7f4681d4f42a3de394df4\
+    ae56ede76372bb190b07a7c8ee0a6d709e02fce1cdf7e2ecc03404cd28342f61\
+    9172fe9ce98583ff8e4f1232eef28183c3fe3b1b4c6fad733bb5fcbc2ec22005\
+    c58ef1837d1683b2c6f34a26c1b2effa886b423861285c97ffffffffffffffff";
+
+#[test]
+fn bad_host_dh_values_are_dhgroup_unusable() {
+    let addr = group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe2048);
+    let p: Vec<u8> = (0..FFDHE2048_P.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&FFDHE2048_P[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(p.len(), 256);
+    let mut p_minus_1 = p.clone();
+    p_minus_1[255] -= 1;
+    let mut one = vec![0; 256];
+    one[255] = 1;
+    for (what, value) in [
+        ("no DH value", Vec::new()),
+        ("255 bytes", vec![0x5A; 255]),
+        ("0", vec![0; 256]),
+        ("1", one),
+        ("p - 1", p_minus_1),
+        ("p", p),
+    ] {
+        // Each on its own connection: a failure ends the controller.
+        let (mut c, _) = keyed_admin(addr);
+        let challenge = negotiate_and_fetch(&mut c, 7);
+        let r1 = host_r1(KEY_XX00, &challenge, 7);
+        send_ok(&mut c, &reply_msg_dh(7, &r1, &[0; 32], 0, 0x5EED, &value));
+        let (cqe, msg) = c.auth_receive(4096, 0x22);
+        assert_eq!(st(&cqe), status::SUCCESS, "{what}");
+        assert_eq!(
+            failure_of(&msg),
+            (auth::RESCODE_FAILED, auth::reason::DHGROUP_UNUSABLE, 7),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn ffdhe_work_does_not_hold_up_other_controllers() {
+    // Review Focus 1: the admin thread serves every controller's admin
+    // queue, so it answers B while A's ffdhe8192 key pair is computed.
+    let addr = group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe8192);
+    let (mut a, _) = keyed_admin(addr);
+    send_ok(&mut a, &negotiate_msg(7, 0, &HASHES, &GROUPS));
+    // B: a discovery controller, served by the same admin thread.
+    let mut b = Client::handshake(addr, false, false);
+    assert_eq!(
+        st(&b.connect_admin(fabrics::DISCOVERY_NQN, 0, 1)),
+        status::SUCCESS
+    );
+    b.enable_controller(2);
+    // A asks for its Challenge and does not wait for it.
+    a.send_capsule(&auth_receive_sqe(0x21), &[]);
+    assert_eq!(b.keep_alive(3), status::SUCCESS);
+    // B is answered while A's answer is still being computed.
+    a.stream().set_nonblocking(true).unwrap();
+    let peek = a.stream().peek(&mut [0u8; 1]);
+    a.stream().set_nonblocking(false).unwrap();
+    assert!(
+        matches!(&peek, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "A's answer came before B's: {peek:?}"
+    );
+    let (cqe, challenge) = a.recv_data_and_response();
+    assert_eq!(st(&cqe), status::SUCCESS);
+    let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+    assert_eq!(
+        (ch.auth_id, ch.t_id.get(), ch.dhgid, ch.dhvlen.get()),
+        (auth::auth_id::CHALLENGE, 7, auth::DHGROUP_FFDHE8192, 1024)
+    );
+    DhGroup::Ffdhe8192
+        .check_peer(controller_dh_value(&challenge))
+        .expect("the controller's DH value is in range");
+}
+
+#[test]
+fn disconnect_during_dh_work_leaves_the_target_serving() {
+    // Review Focus 2: a host that leaves while its DH work runs. The late
+    // result is dropped, and the next host authenticates.
+    const SLOW_HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-555555555555";
+    let host = |group| {
+        let mut auth = HostAuth::new(KEY_XX00, HashId::Sha256).unwrap();
+        auth.dhgroup = group;
+        Arc::new(auth)
+    };
+    let addr = hosts_target(
+        [
+            (SLOW_HOST.to_owned(), host(DhGroup::Ffdhe8192)),
+            (HOSTNQN.to_owned(), host(DhGroup::Ffdhe2048)),
+        ]
+        .into(),
+    );
+    let mut slow = Client::handshake(addr, false, false);
+    let cqe = slow.connect_admin_as(SLOW_HOST, 1);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    assert_ne!(cqe.result.get() & fabrics::CONNECT_ATR, 0, "ATR");
+    send_ok(&mut slow, &negotiate_msg(7, 0, &HASHES, &GROUPS));
+    slow.send_capsule(&auth_receive_sqe(0x21), &[]);
+    drop(slow);
+    std::thread::sleep(Duration::from_millis(50));
+    let (mut c, _) = keyed_admin(addr);
+    let (challenge, _) = c.authenticate(KEY_XX00, 7);
+    let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+    assert_eq!(ch.dhgid, auth::DHGROUP_FFDHE2048);
+    c.enable_controller(2);
+    c.identify(spec::cns::CONTROLLER, 0, 3);
+}
+
+#[test]
+fn failed_session_starts_no_more_dh_work() {
+    // A host pipelines, reading nothing: AUTH_RECEIVE (a job starts), a
+    // Reply during the job (out of turn: the session fails), a Negotiate,
+    // and another AUTH_RECEIVE. The failed session must not go back to the
+    // Challenge and start another job.
+    let (mut c, _) = keyed_admin(group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe8192));
+    send_ok(&mut c, &negotiate_msg(7, 0, &HASHES, &GROUPS));
+    c.send_capsule(&auth_receive_sqe(0x21), &[]);
+    let reply = reply_msg_dh(7, &[0; 32], &[0; 32], 0, 0x5EED, &[2; 1024]);
+    let send = |len: usize, cid: u16| {
+        let cmd = auth_cmd(fctype::AUTH_SEND, u32::try_from(len).unwrap(), cid);
+        let mut sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+        sqe.dptr.length.set(u32::try_from(len).unwrap());
+        sqe.dptr.sgl_type = spec::sgl::TYPE_DATA_BLOCK_OFFSET;
+        sqe
+    };
+    c.send_capsule(&send(reply.len(), 0x22), &reply);
+    let negotiate = negotiate_msg(8, 0, &HASHES, &GROUPS);
+    c.send_capsule(&send(negotiate.len(), 0x23), &negotiate);
+    c.send_capsule(&auth_receive_sqe(0x24), &[]);
+    // The answers, by cid, in whatever order they come.
+    let mut answers = std::collections::BTreeMap::new();
+    let mut data: std::collections::BTreeMap<u16, Vec<u8>> = Default::default();
+    while answers.len() < 4 {
+        let (pdu, payload) = c.recv_pdu();
+        match pdu.kind {
+            PduKind::C2HData { cid, .. } => data.entry(cid).or_default().extend(payload),
+            PduKind::CapsuleResp(cqe) => {
+                answers.insert(cqe.cid.get(), st(&cqe));
+            }
+            other => panic!("unexpected PDU {other:?}"),
+        }
+    }
+    assert_eq!(answers[&0x22], status::SUCCESS, "Reply: in-band");
+    assert_eq!(answers[&0x23], status::SUCCESS, "Negotiate: in-band");
+    assert_eq!(answers[&0x24], status::SUCCESS, "last AUTH_RECEIVE");
+    let last = data.get(&0x24).expect("the last AUTH_RECEIVE's data");
+    assert_eq!(
+        (last[0], last[1]),
+        (auth::auth_type::COMMON, auth::auth_id::FAILURE1),
+        "a Failure1, not a Challenge"
+    );
+}
+
+#[test]
+fn short_al_for_an_ffdhe_challenge_is_refused_first() {
+    // Review Focus 3: an AL that holds the header and C1 but not the DH
+    // value is refused before any DH work, and the step stays.
+    let (mut c, _) = keyed_admin(group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe2048));
+    send_ok(&mut c, &negotiate_msg(7, 0, &HASHES, &GROUPS));
+    for al in [16 + 32, 16 + 32 + 255] {
+        let (cqe, data) = c.auth_receive(al, 0x21);
+        assert_eq!((st(&cqe), data.len()), (status::INTERNAL, 0), "al {al}");
+    }
+    let (cqe, challenge) = c.auth_receive(4096, 0x22);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+    assert_eq!(
+        (ch.auth_id, ch.dhgid, ch.dhvlen.get()),
+        (auth::auth_id::CHALLENGE, auth::DHGROUP_FFDHE2048, 256)
+    );
+    // The exchange goes on from there.
+    send_ok(&mut c, &reply_to(KEY_XX00, &challenge, 7));
+    let (cqe, success1) = c.auth_receive(4096, 0x23);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    assert_eq!(success1[1], auth::auth_id::SUCCESS1);
 }
 
 #[test]

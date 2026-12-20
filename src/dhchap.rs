@@ -273,10 +273,6 @@ impl HostAuth {
                 "dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)"
                     .to_owned(),
             )
-        } else if auth.key.is_some() && auth.dhgroup != DhGroup::Null {
-            // nvmet does not challenge a host without a key, so its group
-            // asks for nothing.
-            Some("dhchap dhgroup is not supported yet (FFDHE groups come with issue #4)".to_owned())
         } else {
             None
         };
@@ -602,7 +598,6 @@ mod tests {
         };
         assert!(unsupported(&[("ctrl_key", XX00)]).contains("ctrl_key without key"));
         assert!(unsupported(&[("key", XX00), ("ctrl_key", XX01)]).contains("issue #4"));
-        assert!(unsupported(&[("key", XX00), ("dhgroup", "ffdhe2048")]).contains("issue #4"));
         // No key: nvmet does not challenge, so the group asks for nothing.
         assert!(
             HostAuth::from_attrs(&attrs(&[("dhgroup", "ffdhe2048")]))
@@ -623,6 +618,26 @@ mod tests {
         assert!(err(&[("key", XX00), ("hash", "hmac(md5)")]).contains("not one of"));
         let bad = err(&[("key", "DHHC-1:00:AAAA:")]);
         assert!(bad.contains("key") && !bad.contains("AAAA"), "{bad}");
+    }
+
+    #[test]
+    fn ffdhe_groups_load_with_a_key() {
+        for name in [
+            "ffdhe2048",
+            "ffdhe3072",
+            "ffdhe4096",
+            "ffdhe6144",
+            "ffdhe8192",
+        ] {
+            let attrs =
+                HostAuth::from_attrs(&attrs_of(&[("key", XX00), ("dhgroup", name)])).unwrap();
+            assert!(
+                attrs.unsupported.is_none(),
+                "{name}: {:?}",
+                attrs.unsupported
+            );
+            assert_eq!(Some(attrs.auth.dhgroup), DhGroup::from_name(name));
+        }
     }
 
     fn attrs_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
