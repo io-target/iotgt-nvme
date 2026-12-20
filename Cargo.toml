@@ -36,7 +36,9 @@ path = "src/main.rs"
 #   iotgt = { path = "../iotgt" }
 iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", version = "0.1.0", default-features = false, features = ["control", "harness"] }
 clap = { version = "4", features = ["derive"] }
+base64 = "0.23"
 crc32c = "0.6"
+crc32fast = "1.5"
 libc = "0.2"
 # The nvmetcli config loader and the control ops parse JSON.
 serde = { version = "1", features = ["derive"] }
@@ -48,6 +50,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zerocopy = { version = "0.8", features = ["derive"] }
+zeroize = "1"
 # The RDMA queue (`rdma::target`) builds its CQ/PD/QP/MRs on sideway and
 # posts RECVs and modifies its QP through the raw FFI (see `iotgt::rdma`).
 # Same versions as the library pins, so the verbs types unify. At least
