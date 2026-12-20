@@ -475,3 +475,77 @@ impl Client {
         self.send_capsule(&sqe, &[]);
     }
 }
+
+/// The Task 1 DH-HMAC-CHAP test keys (`DHHC-1`, transform ids 0 to 3).
+pub const KEY_XX00: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
+#[allow(dead_code)]
+pub const KEY_XX01: &str = "DHHC-1:01:S05+q3gyOxfn44Dz8WS6C6zjMqqlG49a6qHOB3tz8pA+IePm:";
+#[allow(dead_code)]
+pub const KEY_XX02: &str =
+    "DHHC-1:02:P4byn1Df/qngQFGBY1gDgid8wVA1Q3BvLNWgTckorBExl2duhKxVzvORGK5XMVCnDNr60w==:";
+#[allow(dead_code)]
+pub const KEY_XX03: &str = "DHHC-1:03:13bSioicOGVROYDC/AXiFBL9Q1ByfILWzdISP+5e6khDNzAF7Kn+/HbxDxokMODgO2by3CnnvQFrkEvTjWvhpgZAQRY=:";
+
+/// A single-memory target admitting only [`HOSTNQN`], with `host_auth`
+/// as given.
+fn restricted_target(
+    host_auth: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+) -> std::net::SocketAddr {
+    let mut config = iotgt_nvme::config::single_memory(NQN, 8);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    let subsys = &mut config.proto.subsystems[0];
+    subsys.allow_any_host = false;
+    subsys.allowed_hosts = vec![HOSTNQN.into()];
+    subsys.host_auth = host_auth;
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
+}
+
+/// A target where [`HOSTNQN`] must authenticate with `key` and `hash`.
+#[allow(dead_code)]
+pub fn auth_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::SocketAddr {
+    let auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
+    restricted_target([(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into())
+}
+
+/// The same target with no host keys: [`HOSTNQN`] is admitted unauthenticated.
+#[allow(dead_code)]
+pub fn acl_target() -> std::net::SocketAddr {
+    restricted_target(Default::default())
+}
+
+#[allow(dead_code)]
+impl Client {
+    /// Admin Connect (qid 0, dynamic cntlid) to `nqn`; the full CQE.
+    pub fn connect_admin(&mut self, nqn: &str, kato_ms: u32, cid: u16) -> spec::Cqe {
+        let (mut sqe, mut data) = connect_sqe(0, 32, 0xFFFF, cid);
+        ConnectCommand::mut_from_bytes(sqe.as_mut_bytes())
+            .unwrap()
+            .kato
+            .set(kato_ms);
+        data.subsysnqn = [0; 256];
+        data.subsysnqn[..nqn.len()].copy_from_slice(nqn.as_bytes());
+        self.send_capsule(&sqe, data.as_bytes());
+        self.recv_response()
+    }
+
+    /// IO-queue Connect (queue `qid`, controller `cntlid`); the full CQE.
+    pub fn connect_io(&mut self, qid: u16, cntlid: u16, cid: u16) -> spec::Cqe {
+        let (sqe, data) = connect_sqe(qid, 32, cntlid, cid);
+        self.send_capsule(&sqe, data.as_bytes());
+        self.recv_response()
+    }
+
+    /// Property Get at `offset`; the full CQE.
+    pub fn property_get(&mut self, offset: u32, cid: u16) -> spec::Cqe {
+        use iotgt_nvme::fabrics::PropertyCommand;
+        let mut cmd: PropertyCommand = FromZeros::new_zeroed();
+        cmd.opcode = spec::admin_opcode::FABRICS;
+        cmd.fctype = fctype::PROPERTY_GET;
+        cmd.cid.set(cid);
+        cmd.offset.set(offset);
+        let sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+        self.send_capsule(&sqe, &[]);
+        self.recv_response()
+    }
+}

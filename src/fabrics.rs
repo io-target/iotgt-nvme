@@ -19,6 +19,9 @@ pub mod fctype {
     pub const AUTH_RECEIVE: u8 = 0x06;
 }
 
+/// Connect response DW0 bit 17: the host must authenticate (ATR).
+pub const CONNECT_ATR: u32 = 1 << 17;
+
 /// Property offsets (fabrics register space).
 pub mod prop {
     pub const CAP: u32 = 0x00;

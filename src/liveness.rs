@@ -353,7 +353,7 @@ mod tests {
     fn connected_admin(registry: &Arc<Registry>, kato_ms: u32) -> Rc<ConnCtx<NoBackend>> {
         let ctx = admin_ctx(registry, TransportType::Tcp);
         let cntlid = registry
-            .allocate("nqn.test", "nqn.host", 1, kato_ms, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 1, kato_ms, qi(0), false, false)
             .expect("cntlid");
         let admin = ctx.admin().expect("admin");
         admin.cntlid.set(cntlid);

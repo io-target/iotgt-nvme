@@ -123,6 +123,9 @@ pub struct ControllerEntry {
     /// IO queue gets it straight out of [`Registry::install_io_queue`],
     /// and a snapshot reports the live KATO.
     pub liveness: Arc<Liveness>,
+    /// The host must authenticate before this controller may attach IO
+    /// queues; cleared by [`Registry::mark_authenticated`].
+    pub auth_pending: bool,
 }
 
 /// Cross-thread controller registry. Control-plane rate only (Connect /
@@ -172,7 +175,9 @@ impl Registry {
     /// `kato_ms` is the keep-alive timeout granted at Connect (it seeds
     /// the controller's [`Liveness`]); `admin_queue` is the admin queue's
     /// identity (qid 0); `discovery` marks a controller bound to the
-    /// well-known discovery subsystem.
+    /// well-known discovery subsystem; `auth_pending` holds the controller's
+    /// IO-queue Connects off until [`mark_authenticated`](Self::mark_authenticated).
+    #[allow(clippy::too_many_arguments)]
     pub fn allocate(
         &self,
         subsys_nqn: &str,
@@ -181,6 +186,7 @@ impl Registry {
         kato_ms: u32,
         admin_queue: QueueInfo,
         discovery: bool,
+        auth_pending: bool,
     ) -> Option<u16> {
         let mut inner = self.inner.lock().expect("registry poisoned");
         // Linear scan for a free id within the slice: controller counts
@@ -200,6 +206,7 @@ impl Registry {
                         queues: vec![admin_queue.clone()],
                         discovery,
                         liveness: Arc::new(Liveness::new(kato_ms)),
+                        auth_pending,
                     });
                     true
                 }
@@ -235,6 +242,9 @@ impl Registry {
         if entry.hostnqn != hostnqn {
             return Err(IoConnectError::HostMismatch);
         }
+        if entry.auth_pending {
+            return Err(IoConnectError::AuthPending);
+        }
         // qid 0 is the admin queue; IO qids must be 1..=max_qid (the
         // count granted via Set Features NUM_QUEUES). Rejecting out-of-
         // range qids bounds the queue list and prevents a host creating
@@ -247,6 +257,20 @@ impl Registry {
         }
         entry.queues.push(queue);
         Ok(entry.clone())
+    }
+
+    /// The host of `cntlid` has authenticated: its IO queues may now
+    /// Connect. A no-op for an unknown controller.
+    pub fn mark_authenticated(&self, cntlid: u16) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .expect("registry poisoned")
+            .controllers
+            .get_mut(&cntlid)
+        {
+            entry.auth_pending = false;
+        }
     }
 
     /// Remove a controller (shutdown, keep-alive expiry, admin
@@ -324,6 +348,7 @@ pub enum IoConnectError {
     HostMismatch,
     QueueExists,
     InvalidQid,
+    AuthPending,
 }
 
 #[cfg(test)]
@@ -348,7 +373,7 @@ mod tests {
     fn discovery_entries_flagged() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         registry
-            .allocate(DISCOVERY_NQN, "nqn.host", 0, 120_000, qi(0), true)
+            .allocate(DISCOVERY_NQN, "nqn.host", 0, 120_000, qi(0), true, false)
             .unwrap();
         let snap = registry.snapshot();
         assert!(snap[0].discovery);
@@ -370,21 +395,21 @@ mod tests {
         let ids: Vec<u16> = (0..3)
             .map(|_| {
                 registry
-                    .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false)
+                    .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false, false)
                     .unwrap()
             })
             .collect();
         assert_eq!(ids, [10, 11, 12]);
         assert!(
             registry
-                .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false)
+                .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false, false)
                 .is_none(),
             "slice exhausted"
         );
         registry.remove(11).unwrap();
         assert_eq!(
             registry
-                .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false)
+                .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false, false)
                 .unwrap(),
             11,
             "freed id reclaimed within the slice"
@@ -392,13 +417,29 @@ mod tests {
     }
 
     #[test]
+    fn io_queue_waits_for_mark_authenticated() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let cntlid = registry
+            .allocate("nqn.a", "nqn.host", 1, 0, qi(0), false, true)
+            .unwrap();
+        assert_eq!(
+            registry
+                .install_io_queue(cntlid, "nqn.host", qi(1))
+                .unwrap_err(),
+            IoConnectError::AuthPending
+        );
+        registry.mark_authenticated(cntlid);
+        assert!(registry.install_io_queue(cntlid, "nqn.host", qi(1)).is_ok());
+    }
+
+    #[test]
     fn registry_allocates_unique_cntlids() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false, false)
             .unwrap();
         let b = registry
-            .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false, false)
             .unwrap();
         assert_ne!(a, b);
         assert!(a >= 1 && b >= 1);
@@ -438,7 +479,7 @@ mod tests {
     fn snapshot_reports_queues_and_kato() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
         let snap = registry.snapshot();
@@ -458,7 +499,7 @@ mod tests {
     fn liveness_shared_by_all_queues() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         let admin = registry.liveness(a).unwrap();
         // The IO queue's entry carries the very same liveness, which is
@@ -473,7 +514,7 @@ mod tests {
         assert!(!admin.take_traffic(), "take consumes the mark");
         // Each controller gets its own.
         let b = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         registry.liveness(b).unwrap().mark_traffic();
         assert!(!admin.take_traffic());
@@ -484,7 +525,7 @@ mod tests {
     fn set_kato_visible_in_snapshot() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 0, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 0, qi(0), false, false)
             .unwrap();
         // A cloned entry (what a snapshot or an IO Connect hands out)
         // shares the live value: Set Features KATO on the admin queue
@@ -502,7 +543,7 @@ mod tests {
     fn remove_marks_liveness_gone() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
         let liveness = Arc::clone(&io.liveness);
@@ -519,7 +560,7 @@ mod tests {
     fn io_connect_to_gone_controller_refused() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         registry.liveness(a).unwrap().mark_gone();
         assert_eq!(
@@ -538,7 +579,7 @@ mod tests {
     fn try_remove_never_blocks_or_panics() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
-            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
         let liveness = registry.liveness(a).unwrap();
 
@@ -566,7 +607,7 @@ mod tests {
         let mut ids: Vec<u16> = (0..3)
             .map(|_| {
                 registry
-                    .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false)
+                    .allocate("nqn.test", "nqn.host", 4, 60_000, qi(0), false, false)
                     .unwrap()
             })
             .collect();

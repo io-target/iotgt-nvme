@@ -9,10 +9,11 @@ use crate::status;
 use tracing::{debug, info, warn};
 use zerocopy::{FromBytes, IntoBytes};
 
+use crate::auth_exec::Session;
 use crate::controller::CcEffect;
 use crate::dispatch::{ConnCtx, Outcome, Role};
 use crate::liveness::granted_kato_ms;
-use crate::registry::QueueInfo;
+use crate::registry::{IoConnectError, QueueInfo};
 use iotgt::cpus::thread::{current_cpus, current_tid};
 use iotgt::engine::backend::Backend;
 
@@ -96,6 +97,8 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             // Resolve the subsystem: the well-known discovery NQN or a
             // configured NVM subsystem.
             let discovery = subsysnqn == fabrics::DISCOVERY_NQN;
+            // The host's key, if it has one. Discovery never authenticates.
+            let mut host_auth = None;
             if discovery {
                 admin.discovery.set(true);
             } else {
@@ -115,6 +118,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                         status::CONNECT_INVALID_HOST | status::DNR,
                     ));
                 }
+                host_auth = subsys.host_auth(hostnqn).cloned();
                 *admin.subsys.borrow_mut() = Some(Arc::clone(subsys));
             }
             if data.cntlid.get() != 0xFFFF {
@@ -142,6 +146,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                 kato,
                 queue_info(ctx),
                 discovery,
+                host_auth.is_some(),
             ) else {
                 return Outcome::status(ctx.cqe(0, cid, status::CONNECT_CTRL_BUSY | status::DNR));
             };
@@ -154,7 +159,12 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                 let _ = admin.liveness.set(liveness);
             }
             info!(cntlid, subsysnqn, hostnqn, kato, "controller created");
-            Outcome::status(ctx.cqe(u32::from(cntlid), cid, status::SUCCESS))
+            let mut result = u32::from(cntlid);
+            if let Some(host_auth) = host_auth {
+                *admin.auth.borrow_mut() = Some(Session::new(host_auth));
+                result |= fabrics::CONNECT_ATR;
+            }
+            Outcome::status(ctx.cqe(result, cid, status::SUCCESS))
         }
         Role::Io(io) => {
             if io.cntlid.get() != 0 {
@@ -185,6 +195,14 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                     }
                     debug!(cntlid, qid = ctx.queue.qid, "io queue connected");
                     Outcome::status(ctx.cqe(u32::from(cntlid), cid, status::SUCCESS))
+                }
+                Err(IoConnectError::AuthPending) => {
+                    warn!(
+                        cntlid,
+                        qid = ctx.queue.qid,
+                        "io connect before authentication"
+                    );
+                    Outcome::status(ctx.cqe(0, cid, status::AUTH_REQUIRED | status::DNR))
                 }
                 Err(err) => {
                     warn!(cntlid, qid = ctx.queue.qid, ?err, "io connect rejected");
@@ -227,7 +245,11 @@ fn property<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe, fct: u8) -> Outcome {
         return Outcome::status(cqe);
     }
 
-    // Property Set.
+    // Property Set: refused until a keyed host authenticates, so it can
+    // not enable the controller first.
+    if admin.auth_pending() {
+        return Outcome::status(ctx.cqe(0, cid, status::AUTH_REQUIRED | status::DNR));
+    }
     let value = cmd.value.get();
     match offset {
         prop::CC => {
