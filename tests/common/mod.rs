@@ -529,6 +529,15 @@ fn table_target(
     hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
     restricted: bool,
 ) -> std::net::SocketAddr {
+    table_target_ctl(hosts, restricted, None)
+}
+
+/// [`table_target`] with a control socket at `socket`, when given.
+fn table_target_ctl(
+    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+    restricted: bool,
+    socket: Option<std::path::PathBuf>,
+) -> std::net::SocketAddr {
     let mut config = iotgt_nvme::config::single_memory(NQN, 8);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
@@ -541,6 +550,7 @@ fn table_target(
             .collect();
     }
     config.proto.hosts = std::sync::Arc::new(iotgt_nvme::subsystem::HostTable::new(hosts));
+    config.control_socket = socket;
     iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
@@ -586,14 +596,6 @@ pub fn ctrl_key_target(
     )
 }
 
-/// A target whose host table is `hosts`, and whose subsystem admits those
-/// hosts and [`HOSTNQN`].
-pub fn hosts_target(
-    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
-) -> std::net::SocketAddr {
-    table_target(hosts, true)
-}
-
 /// A target whose subsystem admits any host, with a key for [`HOSTNQN`] in
 /// the host table: nvmet asks no host to authenticate there.
 pub fn open_keyed_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::SocketAddr {
@@ -602,6 +604,36 @@ pub fn open_keyed_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::ne
         [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
         false,
     )
+}
+
+/// A target whose subsystem admits [`HOSTNQN`] and the hosts in `hosts`
+/// (ACL on), with a control socket: the address and the socket's path.
+pub fn auth_target_with_ctl(
+    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+) -> (std::net::SocketAddr, std::path::PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let socket = std::env::temp_dir().join(format!(
+        "iotgt-auth-ctl-{}-{}.sock",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&socket);
+    let addr = table_target_ctl(hosts, true, Some(socket.clone()));
+    (addr, socket)
+}
+
+/// Sends one JSON request line to the control socket at `socket`; the
+/// parsed reply.
+pub fn ctl(socket: &std::path::Path, request: &str) -> serde_json::Value {
+    use std::io::BufRead;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("control socket");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&stream)
+        .read_line(&mut line)
+        .unwrap();
+    serde_json::from_str(&line).expect("json response")
 }
 
 /// The same target with no host keys: [`HOSTNQN`] is admitted unauthenticated.

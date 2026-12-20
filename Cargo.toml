@@ -54,7 +54,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zerocopy = { version = "0.8", features = ["derive"] }
-zeroize = "1"
+# `serde`: control requests deserialize secrets straight into `Zeroizing`.
+zeroize = { version = "1", features = ["serde"] }
 # The RDMA queue (`rdma::target`) builds its CQ/PD/QP/MRs on sideway and
 # posts RECVs and modifies its QP through the raw FFI (see `iotgt::rdma`).
 # Same versions as the library pins, so the verbs types unify. At least

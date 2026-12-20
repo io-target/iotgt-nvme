@@ -6,21 +6,10 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 
-use common::{Client, NQN, pattern, rw_sqe};
+use common::{Client, NQN, ctl, pattern, rw_sqe};
 use iotgt_nvme::pdu::PduKind;
 use iotgt_nvme::{spec, status};
-
-fn ctl(socket: &std::path::Path, request: &str) -> serde_json::Value {
-    let mut stream = UnixStream::connect(socket).expect("control socket");
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    serde_json::from_str(&line).expect("json response")
-}
 
 fn active_nsids(payload: &[u8]) -> Vec<u32> {
     payload

@@ -153,8 +153,8 @@ nvmet. A stock Linux host does this with `nvme connect
   serve both transports. A `ctrl_key` without `key` is refused the same
   way. A bad key format, or an unknown `hash` or `dhgroup` name, is
   refused for every host entry, and so is a host NQN listed twice.
-- Re-authentication from the host's sysfs works for the same key. A new
-  key needs a restart (issue #4).
+- Re-authentication from the host's sysfs uses the host's current
+  settings; change them at run time with `SET_HOST_DHCHAP`.
 - nvmetcli 0.8 does not save these fields: write them by hand.
 
 **Several ports = one process per port.** The parent keeps the lowest
@@ -190,10 +190,20 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
 | `LIST_NAMESPACE` | `subsysnqn?` |
 | `GET_STATS` | `clear?` |
 | `LIST_CONTROLLER` | — |
+| `SET_HOST_DHCHAP` | `hostnqn`, `key?`, `ctrl_key?`, `hash?`, `dhgroup?` |
 
 - `subsysnqn` is needed only with more than one subsystem.
 - `backend`: `{"type":"memory","size_mb":N}`, `{"type":"null","size_mb":N}`,
   or `{"type":"file","path":"…"}`. Runtime namespaces get the derived UUID.
+- `SET_HOST_DHCHAP` changes the DH-HMAC-CHAP settings of a host that is
+  in the config's `hosts[]` (an unknown `hostnqn` is refused), with
+  all-or-nothing validation. All fields are strings: an absent one stays,
+  an empty one clears a secret or resets `hash` / `dhgroup` to the default
+  (`hmac(sha256)`, `null`); values are trimmed as the config loader does.
+  New Connects and every new Negotiate use the settings; a running
+  exchange finishes with the ones it started with, and a controller whose
+  key was cleared keeps its current settings. The reply reports
+  `key` / `ctrl_key` as booleans, never the secrets.
 - Namespace changes reach hosts via the NS_ATTR_CHANGED async event;
   hosts rescan without reconnecting.
 
