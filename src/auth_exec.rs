@@ -17,8 +17,9 @@
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::ADMIN_DATA_MAX;
@@ -80,6 +81,12 @@ pub(crate) struct Session {
     challenge: Vec<u8>,
     /// The reason code the next Failure1 carries.
     reason: u8,
+    /// When the exchange runs out of time. Before the first
+    /// authentication it is one limit from Connect, never extended. Once
+    /// authenticated, each AUTH_SEND that leaves an exchange unfinished
+    /// re-arms it. Cleared when Success1 is delivered, on failure, and
+    /// when it passes (see [`AdminState::auth_ended`]).
+    deadline: Option<Instant>,
 }
 
 impl fmt::Debug for Session {
@@ -98,8 +105,11 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
-    /// A session for a host that has not authenticated yet.
-    pub(crate) fn new(host: Arc<HostAuth>) -> Session {
+    /// A session for a host that has not authenticated yet. The host has
+    /// `timeout` from `now`, the Connect, to authenticate. That limit is
+    /// never extended, so a host that goes silent, or that keeps
+    /// restarting the exchange, cannot hold the controller.
+    pub(crate) fn new(host: Arc<HostAuth>, now: Instant, timeout: Duration) -> Session {
         let hash = host.hash;
         Session {
             host,
@@ -111,6 +121,18 @@ impl Session {
             seqnum: 0,
             challenge: Vec::new(),
             reason: reason::FAILED,
+            deadline: Some(now + timeout),
+        }
+    }
+
+    /// After an AUTH_SEND: once the host has authenticated, it has
+    /// `timeout` to send the exchange's next message or fetch the
+    /// controller's, unless the exchange is over (nvmet's
+    /// `auth_expired_work`). Before that it does nothing: the limit from
+    /// Connect stands, so restarting the exchange cannot extend it.
+    fn arm(&mut self, now: Instant, timeout: Duration) {
+        if self.authenticated && !matches!(self.step, Step::Success2 | Step::Failure2) {
+            self.deadline = Some(now + timeout);
         }
     }
 
@@ -260,6 +282,7 @@ impl Session {
         self.step = Step::Failure2;
         self.reason = reason::INCORRECT_MESSAGE;
         self.failed = true;
+        self.deadline = None;
         self.challenge.clear();
     }
 
@@ -280,6 +303,7 @@ impl Session {
                 hdr.hl = u8::try_from(self.hash.digest_len()).map_err(|_| status::INTERNAL)?;
                 // rvalid 0, R2 zero: no controller authentication.
                 self.challenge.clear();
+                self.deadline = None;
                 self.step = Step::Success2;
                 hdr.as_bytes().to_vec()
             }
@@ -294,6 +318,7 @@ impl Session {
                 }
                 self.authenticated = false;
                 self.failed = true;
+                self.deadline = None;
                 self.challenge.clear();
                 warn!(
                     cntlid,
@@ -399,6 +424,7 @@ fn take_host_message<B: Backend>(ctx: &ConnCtx<B>, tag: u16, cmd: &AuthCommand) 
     let cntlid = admin.cntlid.get();
     let was_pending = session.pending();
     session.accept(cntlid, &msg, nqn_str(&ctx.connect_data.hostnqn), subsysnqn);
+    session.arm(Instant::now(), auth_timeout(admin));
     mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
     Ok(())
 }
@@ -456,13 +482,19 @@ fn host_buffer_len(sgl: &crate::spec::SglDescriptor) -> u32 {
     }
 }
 
-/// The checks both commands open with: an admin queue, and DH-HMAC-CHAP's
-/// security protocol. The Linux host never sends either on an IO queue
+/// The checks both commands open with: an admin queue still serving its
+/// controller, and DH-HMAC-CHAP's security protocol. The Linux host never sends either on an IO queue
 /// (since 6.16; older hosts do during re-authentication).
 fn admin_queue<'a, B>(ctx: &'a ConnCtx<B>, cmd: &AuthCommand) -> Result<&'a AdminState<B>, u16> {
     let Role::Admin(admin) = &ctx.role else {
         return Err(INVALID);
     };
+    // As Connect: a slot task running after `close` or the controller's
+    // retirement must not write registry state by a cntlid that may
+    // already belong to another controller.
+    if admin.closing.get() || admin.retired.get() {
+        return Err(INVALID);
+    }
     if (cmd.secp, cmd.spsp0, cmd.spsp1) != (auth::SECP, auth::SPSP, auth::SPSP) {
         return Err(INVALID);
     }
@@ -478,5 +510,174 @@ fn mirror_gate(registry: &Registry, cntlid: u16, was_pending: bool, pending: boo
         (true, false) => registry.mark_authenticated(cntlid),
         (false, true) => registry.mark_unauthenticated(cntlid),
         _ => {}
+    }
+}
+
+/// The authentication time limit: the controller's KATO, or 120 s when it
+/// has none. Before the first authentication it is the whole budget from
+/// Connect; afterwards it is the time between the messages of an exchange.
+pub(crate) fn auth_timeout<B>(admin: &AdminState<B>) -> Duration {
+    match admin.kato_ms() {
+        0 => Duration::from_secs(120),
+        kato_ms => Duration::from_millis(u64::from(kato_ms)),
+    }
+}
+
+impl<B> AdminState<B> {
+    /// Whether the host's authentication has ended the controller:
+    /// `Some(false)` when the session failed, `Some(true)` when the host
+    /// ran out of time before it ever authenticated (the session is then
+    /// marked failed), `None` otherwise. The caller shuts the registry's
+    /// gate on a timeout, which no AUTH command mirrors.
+    ///
+    /// An authenticated host that runs out of time is not ended: the
+    /// exchange is rewound to Negotiate, as nvmet's `auth_expired_work`
+    /// does, and the controller and its IO queues stay. That covers a
+    /// stalled re-authentication and a refused Success1 fetch.
+    pub(crate) fn auth_ended(&self, now: Instant) -> Option<bool> {
+        let mut auth = self.auth.borrow_mut();
+        let session = auth.as_mut()?;
+        if session.failed {
+            return Some(false);
+        }
+        if session.deadline.is_some_and(|deadline| now >= deadline) {
+            session.deadline = None;
+            if session.authenticated {
+                session.step = Step::Negotiate;
+                session.challenge.clear();
+                // nvmet sets dhchap_tid to -1.
+                session.t_id = u16::MAX;
+                debug!(
+                    cntlid = self.cntlid.get(),
+                    "authentication exchange timed out, rewound to negotiate"
+                );
+                return None;
+            }
+            session.failed = true;
+            warn!(
+                cntlid = self.cntlid.get(),
+                step = ?session.step,
+                "authentication failed: timed out"
+            );
+            return Some(true);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth;
+    use crate::testutil::{connect_sqe, discovery_admin};
+
+    const KEY: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
+
+    /// A closing admin queue's controller, authenticated, whose session
+    /// would fail on the next AUTH_RECEIVE and so shut the registry's gate.
+    fn closing_admin_with_pending_failure()
+    -> (Arc<Registry>, Rc<ConnCtx<crate::testutil::NoBackend>>) {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = discovery_admin(&registry);
+        let outcome = crate::fabrics_exec::execute(&ctx, 0, &connect_sqe(0));
+        assert_eq!(outcome.cqe.status.get() >> 1, status::SUCCESS);
+        let Role::Admin(admin) = &ctx.role else {
+            unreachable!("admin queue")
+        };
+        let mut session = Session::new(
+            Arc::new(HostAuth::new(KEY, HashId::Sha256).expect("test key")),
+            Instant::now(),
+            Duration::from_secs(60),
+        );
+        session.authenticated = true;
+        session.step = Step::Failure1;
+        *admin.auth.borrow_mut() = Some(session);
+        ctx.close();
+        (registry, ctx)
+    }
+
+    #[test]
+    fn auth_receive_on_a_closing_queue_leaves_the_registry_alone() {
+        let (registry, ctx) = closing_admin_with_pending_failure();
+        let mut cmd = AuthCommand::new_zeroed();
+        (cmd.secp, cmd.spsp0, cmd.spsp1) = (auth::SECP, auth::SPSP, auth::SPSP);
+        cmd.tl.set(20);
+        cmd.dptr.length.set(20);
+        assert_eq!(controller_message(&ctx, &cmd).unwrap_err(), INVALID);
+        assert!(!registry.snapshot()[0].auth_pending, "gate untouched");
+    }
+
+    /// A session for `KEY` whose deadline is `timeout` after `t0`.
+    fn session(t0: Instant, timeout: Duration) -> Session {
+        Session::new(
+            Arc::new(HostAuth::new(KEY, HashId::Sha256).expect("test key")),
+            t0,
+            timeout,
+        )
+    }
+
+    /// A connected admin queue; the session is for the test to install.
+    fn admin_ctx() -> Rc<ConnCtx<crate::testutil::NoBackend>> {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = discovery_admin(&registry);
+        let outcome = crate::fabrics_exec::execute(&ctx, 0, &connect_sqe(0));
+        assert_eq!(outcome.cqe.status.get() >> 1, status::SUCCESS);
+        ctx
+    }
+
+    #[test]
+    fn deadline_rewinds_an_authenticated_session_and_fails_the_rest() {
+        let ctx = admin_ctx();
+        let Role::Admin(admin) = &ctx.role else {
+            unreachable!("admin queue")
+        };
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(61);
+        // Authenticated, mid re-authentication: rewound, nothing ends.
+        let mut s = session(t0, Duration::from_secs(60));
+        s.authenticated = true;
+        s.step = Step::Reply;
+        s.t_id = 7;
+        s.challenge = vec![1; 32];
+        *admin.auth.borrow_mut() = Some(s);
+        assert_eq!(admin.auth_ended(t0 + Duration::from_secs(59)), None);
+        assert_eq!(admin.auth_ended(late), None);
+        let auth = admin.auth.borrow();
+        let s = auth.as_ref().unwrap();
+        assert_eq!(s.step, Step::Negotiate);
+        assert!(s.challenge.is_empty());
+        assert_eq!(s.t_id, 0xFFFF, "nvmet's dhchap_tid = -1");
+        assert_eq!(s.deadline, None);
+        assert!(!s.pending() && !s.failed);
+        drop(auth);
+        // Not yet authenticated: the same deadline fails the session.
+        *admin.auth.borrow_mut() = Some(session(t0, Duration::from_secs(60)));
+        assert_eq!(admin.auth_ended(late), Some(true));
+        let auth = admin.auth.borrow();
+        let s = auth.as_ref().unwrap();
+        assert!(s.failed && s.pending());
+    }
+
+    #[test]
+    fn arm_extends_the_deadline_only_once_authenticated() {
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let later = t0 + Duration::from_secs(6);
+        // Before the first authentication the limit from Connect stands.
+        let mut s = session(t0, timeout);
+        s.step = Step::Challenge;
+        s.arm(later, timeout);
+        assert_eq!(s.deadline, Some(t0 + timeout));
+        // Once authenticated, each AUTH_SEND re-arms it...
+        s.authenticated = true;
+        s.arm(later, timeout);
+        assert_eq!(s.deadline, Some(later + timeout));
+        // ...unless the exchange is over.
+        for step in [Step::Success2, Step::Failure2] {
+            s.deadline = Some(t0);
+            s.step = step;
+            s.arm(later, timeout);
+            assert_eq!(s.deadline, Some(t0), "{step:?}");
+        }
     }
 }
