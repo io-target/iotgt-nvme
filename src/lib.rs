@@ -3,7 +3,7 @@
 //! transports, and the modules the `iotgt-nvme` binary is built from.
 //!
 //! The codec modules — [`spec`], [`pdu`], [`identify`], [`fabrics`],
-//! [`status`], [`digest`] — are NVMe wire structures as `repr(C)`
+//! [`status`], [`digest`], [`auth`] — are NVMe wire structures as `repr(C)`
 //! zerocopy types, an incremental PDU decoder/encoder operating purely
 //! on byte slices, and CRC32C digest helpers. **They perform no IO and
 //! own no sockets**: the target data path, the control-thread handshake,
@@ -28,6 +28,7 @@
 //! `rdma` (behind the `rdma` feature).
 
 pub mod admin;
+pub mod auth;
 pub mod client;
 pub mod config;
 pub mod controller;

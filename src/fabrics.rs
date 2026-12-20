@@ -13,6 +13,10 @@ pub mod fctype {
     pub const PROPERTY_SET: u8 = 0x00;
     pub const CONNECT: u8 = 0x01;
     pub const PROPERTY_GET: u8 = 0x04;
+    /// In-band authentication, host to controller.
+    pub const AUTH_SEND: u8 = 0x05;
+    /// In-band authentication, controller to host.
+    pub const AUTH_RECEIVE: u8 = 0x06;
 }
 
 /// Property offsets (fabrics register space).
@@ -106,6 +110,26 @@ pub struct PropertyCommand {
     pub resv4: [u8; 8],
 }
 
+/// Authentication Send / Receive command (SQE reinterpretation). `tl` is
+/// the transfer length (TL) on Send and the allocation length (AL) on
+/// Receive.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy, Debug)]
+#[repr(C)]
+pub struct AuthCommand {
+    pub opcode: u8,
+    pub resv1: u8,
+    pub cid: U16,
+    pub fctype: u8,
+    pub resv2: [u8; 19],
+    pub dptr: crate::spec::SglDescriptor,
+    pub resv3: u8,
+    pub spsp0: u8,
+    pub spsp1: u8,
+    pub secp: u8,
+    pub tl: U32,
+    pub resv4: [u8; 16],
+}
+
 /// Discovery log page header (1024 bytes).
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy)]
 #[repr(C)]
@@ -168,6 +192,7 @@ const _: () = {
     assert!(size_of::<ConnectCommand>() == 64);
     assert!(size_of::<ConnectData>() == 1024);
     assert!(size_of::<PropertyCommand>() == 64);
+    assert!(size_of::<AuthCommand>() == 64);
     assert!(size_of::<DiscoveryLogHeader>() == 1024);
     assert!(size_of::<DiscoveryLogEntry>() == 1024);
 };

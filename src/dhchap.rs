@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use base64::Engine as _;
-use zeroize::Zeroizing;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Sha256, Sha384, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 /// An HMAC hash of DH-HMAC-CHAP, numbered as on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +154,6 @@ impl Secret {
     }
 
     /// The raw key bytes.
-    #[allow(dead_code)] // first caller: the HMAC response, next task
     pub(crate) fn key(&self) -> &[u8] {
         &self.key
     }
@@ -216,6 +217,92 @@ impl HostAuth {
             }
         }
         key.map(|k| HostAuth::new(k, hash)).transpose()
+    }
+}
+
+/// What the host's response R1 covers, besides the key.
+pub struct Transcript<'a> {
+    /// The controller challenge C1.
+    pub challenge: &'a [u8],
+    /// The Challenge message's sequence number.
+    pub seqnum: u32,
+    /// The transaction id.
+    pub t_id: u16,
+    /// The Negotiate message's secure channel concatenation byte.
+    pub sc_c: u8,
+    /// The host NQN.
+    pub hostnqn: &'a str,
+    /// The subsystem NQN.
+    pub subsysnqn: &'a str,
+}
+
+/// `HMAC_hash(key, parts concatenated)`.
+fn hmac(hash: HashId, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    fn run<M: Mac + KeyInit>(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        // HMAC accepts a key of any length.
+        let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+        for p in parts {
+            mac.update(p);
+        }
+        // The output may be a derived key: clear the stack copy too. The
+        // `zeroize` features clear the MAC state and the key block on drop.
+        let mut out = mac.finalize().into_bytes();
+        let bytes = out.to_vec();
+        out.as_mut_slice().zeroize();
+        bytes
+    }
+    match hash {
+        HashId::Sha256 => run::<Hmac<Sha256>>(key, parts),
+        HashId::Sha384 => run::<Hmac<Sha384>>(key, parts),
+        HashId::Sha512 => run::<Hmac<Sha512>>(key, parts),
+    }
+}
+
+/// The key DH-HMAC-CHAP uses: the secret's key as is, or, when the secret
+/// names a transform hash, `HMAC_T(key, nqn || "NVMe-over-Fabrics")`.
+pub fn transform_key(secret: &Secret, nqn: &str) -> Zeroizing<Vec<u8>> {
+    match secret.transform() {
+        None => Zeroizing::new(secret.key().to_vec()),
+        Some(t) => Zeroizing::new(hmac(
+            t,
+            secret.key(),
+            &[nqn.as_bytes(), b"NVMe-over-Fabrics"],
+        )),
+    }
+}
+
+/// The bytes R1 is computed over: `C1 || seqnum || t_id || sc_c ||
+/// "HostHost" || hostnqn || 0x00 || subsysnqn`, integers little-endian.
+fn response_input(t: &Transcript<'_>) -> Vec<u8> {
+    let mut m = Vec::with_capacity(t.challenge.len() + 16 + t.hostnqn.len() + t.subsysnqn.len());
+    m.extend_from_slice(t.challenge);
+    m.extend_from_slice(&t.seqnum.to_le_bytes());
+    m.extend_from_slice(&t.t_id.to_le_bytes());
+    m.push(t.sc_c);
+    m.extend_from_slice(b"HostHost");
+    m.extend_from_slice(t.hostnqn.as_bytes());
+    m.push(0);
+    m.extend_from_slice(t.subsysnqn.as_bytes());
+    m
+}
+
+/// The host's response R1: `HMAC_H(key, `[`response_input`]`)`.
+pub fn host_response(hash: HashId, key: &[u8], t: &Transcript<'_>) -> Vec<u8> {
+    hmac(hash, key, &[&response_input(t)])
+}
+
+/// Whether `response` is the host's R1, compared in constant time.
+pub fn verify_host_response(hash: HashId, key: &[u8], t: &Transcript<'_>, response: &[u8]) -> bool {
+    fn check<M: Mac + KeyInit>(key: &[u8], msg: &[u8], response: &[u8]) -> bool {
+        let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+        mac.update(msg);
+        mac.verify_slice(response).is_ok()
+    }
+    let msg = response_input(t);
+    match hash {
+        HashId::Sha256 => check::<Hmac<Sha256>>(key, &msg, response),
+        HashId::Sha384 => check::<Hmac<Sha384>>(key, &msg, response),
+        HashId::Sha512 => check::<Hmac<Sha512>>(key, &msg, response),
     }
 }
 
