@@ -2589,12 +2589,26 @@ issues follow in brackets.
    Base 2.2 §8.3.4.5.4, §8.3.5.5.4 and §8.3.5.5.9 in comments). This
    affects where the key pair lives and its cost (ffdhe8192 is
    expensive).
+   **Settled in issue #4**: fresh for each exchange (design 5.3). The
+   cost was measured with crypto-bigint 0.7.12 in a release build on an
+   x86-64 laptop CPU, per key generation plus shared secret, which is one
+   exchange's DH work: ffdhe2048 1.0 ms, ffdhe3072 2.4 ms, ffdhe4096
+   6.3 ms, ffdhe6144 10.7 ms, ffdhe8192 20.4 ms. That is about 10 ms for
+   each ffdhe8192 operation. iotgt runs both on helper threads
+   (`offload`), and the admin thread awaits the result.
 9. Is the blktests nvme/044 "invalid ctrl key"
    `DHHC-1:00:Jc/My1o0qtLCWRp+sHhAVafdfaS7YQOMYhk9zSmlatobqB8C:`
    rejected locally by its CRC (-EKEYREJECTED, no wire traffic), or does
    it fail on the wire as "controller authentication failed"? The CRC
    was not computed. This decides whether that step exercises the
    target at all.
+   **Settled in issue #4** by the VM run (`testing/run_dhchap.sh`, guest
+   kernel 7.3.7, nvme-cli 2.16): it is rejected locally. The CRC does
+   not match, the host logs `key crc mismatch (key 021fa81b, crc
+   e08833d2)`, and `nvme connect` fails while the host builds the
+   controller (`nvme_init_ctrl` → `nvme_auth_init_ctrl`), before it
+   connects: no `qid 0:` line, the same against nvmet and iotgt, over
+   TCP and RDMA. That step does not exercise the target.
 10. Do the default aws-lc-sys bindings (universal, or per-target with
     the all-bindings feature) expose `DH_new_by_nid`, `DH_set0_pqg`,
     `DH_generate_key` and `DH_compute_key_padded`? This decides whether

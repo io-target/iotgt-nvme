@@ -20,7 +20,7 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 1 | No TLS; DH-HMAC-CHAP is hash-only | any deployment outside a lab needs TLS | L | partly done: hash-only DH-HMAC-CHAP (issue #3) |
+| 1 | No TLS, no secure concatenation | any deployment outside a lab needs TLS | L | partly done: DH-HMAC-CHAP is complete apart from secure concatenation (issues #3 and #4) |
 | 2 | No ANA | multipath works, but no failover or preferred-path signalling | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
@@ -38,12 +38,14 @@ does not repeat that.
   secure concatenation. TLS 1.3 PSK through the kernel keyring
   (`nvmet_tcp_tls_handshake`, `nvmet_tcp_tls_key_lookup`), with plaintext
   fallback (`nvmet_tcp_try_peek_pdu`) when `addr_treq` allows it.
-- **iotgt:** hash-only DH-HMAC-CHAP on the admin queue is done (issue #3):
-  the NULL DH group, all three hashes, the AUTH_REQUIRED gate, TCP and
-  RDMA. Not done: `ctrl_key`, the FFDHE groups, re-authentication
-  with a new key, AUTH commands on IO queues (issue #4), TLS (issues
-  #5, #6) and secure concatenation (issue #7). Connect also checks the
-  host ACL (`Subsystem::admits`, `N/fabrics_exec.rs`).
+- **iotgt:** DH-HMAC-CHAP on the admin queue is done (issues #3
+  and #4): the NULL and the five FFDHE groups, all three hashes,
+  controller authentication (R2, Success2), re-authentication with the
+  host's current settings, `SET_HOST_DHCHAP` to change them at run
+  time, the AUTH_REQUIRED gate, TCP and RDMA. AUTH commands on IO
+  queues stay refused: hosts from Linux 6.16 send none there. Not done:
+  TLS (issues #5, #6) and secure concatenation (issue #7). Connect also
+  checks the host ACL (`Subsystem::admits`, `N/fabrics_exec.rs`).
 
 ### 2. ANA
 

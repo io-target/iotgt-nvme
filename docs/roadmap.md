@@ -80,9 +80,10 @@ Open:
   threads and the registry need no change: controllers are keyed by
   (subsystem, host), not by port.
 - Auth/TLS (design: [`design/auth-tls.md`](design/auth-tls.md)).
-  Done: hash-only DH-HMAC-CHAP host authentication (issue #3). Open:
-  `ctrl_key`, FFDHE groups and re-authentication (issue #4), TLS for
-  NVMe/TCP (issues #5, #6), secure concatenation (issue #7).
+  Done: DH-HMAC-CHAP, complete apart from secure concatenation: host
+  and controller authentication, the NULL and FFDHE groups,
+  re-authentication and `SET_HOST_DHCHAP` (issues #3 and #4). Open: TLS
+  for NVMe/TCP (issues #5, #6), secure concatenation (issue #7).
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.

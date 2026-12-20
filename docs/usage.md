@@ -89,7 +89,7 @@ vs module parameters).
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
-| `hosts[].dhchap` | DH-HMAC-CHAP key for a host: `key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
+| `hosts[].dhchap` | DH-HMAC-CHAP settings for a host: `key`, `ctrl_key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
 | `subsystems[].attr.model` | parsed but not used: hosts always see `iotgt` |
 | `namespaces[].device.path` | required: file or block device |
@@ -113,13 +113,15 @@ bad UUID.
 A host entry may carry a DH-HMAC-CHAP key. That host must authenticate
 on the admin queue before it can use the controller, as with kernel
 nvmet. A stock Linux host does this with `nvme connect
---dhchap-secret=<key>`.
+--dhchap-secret=<key>`. With a `ctrl_key` too, the host may also ask
+the controller to authenticate itself: `nvme connect
+--dhchap-secret=<key> --dhchap-ctrl-secret=<ctrl_key>`.
 
 ```json
 "hosts": [
   { "nqn": "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-444444444440",
-    "dhchap": { "key": "DHHC-1:01:<base64>:",
-                "hash": "hmac(sha256)", "dhgroup": "null" } }
+    "dhchap": { "key": "DHHC-1:01:<base64>:", "ctrl_key": "DHHC-1:01:<base64>:",
+                "hash": "hmac(sha384)", "dhgroup": "ffdhe3072" } }
 ],
 "subsystems": [
   { "attr": { "allow_any_host": "0" },
@@ -131,8 +133,9 @@ nvmet. A stock Linux host does this with `nvme connect
 | Field | Meaning |
 |-------|---------|
 | `key` | the host's secret, `DHHC-1:<00..03>:<base64>:`, as `nvme gen-dhchap-key` prints it. Surrounding whitespace is trimmed |
+| `ctrl_key` | the controller's secret, same format. A host that passes `--dhchap-ctrl-secret` challenges the controller, which answers with this key; without a `ctrl_key` that host is refused. A host that does not ask is authenticated one-way |
 | `hash` | `hmac(sha256)` (default), `hmac(sha384)` or `hmac(sha512)`. Used if the host offers it, else the first known hash it offers |
-| `dhgroup` | `null` (default). The group must also be offered by the host |
+| `dhgroup` | `null` (default), `ffdhe2048`, `ffdhe3072`, `ffdhe4096`, `ffdhe6144` or `ffdhe8192`. The group must also be offered by the host (the Linux host offers all six) |
 
 - The key applies on subsystems with `allow_any_host` off, to a host
   listed in `allowed_hosts`. The discovery subsystem never asks for it.
@@ -144,24 +147,34 @@ nvmet. A stock Linux host does this with `nvme connect
   has none, runs from Connect, and restarting the exchange does not
   extend it. After the host has authenticated, a stalled
   re-authentication only rewinds the exchange, as in nvmet.
-- Neither the key nor anything derived from it is logged.
-- Refused at config load, until issue #4: `ctrl_key` (bidirectional
-  authentication), and any `dhgroup` other than `null` on a host with a `key`. These are
-  refused only for a host that this process would challenge: one in
-  `allowed_hosts` of a subsystem it serves that has `allow_any_host`
-  off. The error names the subsystem. Other hosts load, so one file can
-  serve both transports. A `ctrl_key` without `key` is refused the same
-  way. A bad key format, or an unknown `hash` or `dhgroup` name, is
-  refused for every host entry, and so is a host NQN listed twice.
-- Re-authentication from the host's sysfs uses the host's current
-  settings; change them at run time with `SET_HOST_DHCHAP`.
+- A host that challenges the controller is authenticated only once it
+  has accepted the controller's answer. If it rejects the answer
+  (`controller authentication failed` in its log, for example when the
+  two sides hold different controller keys), the controller ends, and
+  iotgt logs `host rejected the controller's response` with the host's
+  reason (`rescode_exp`).
+- An FFDHE group costs milliseconds of modular arithmetic per exchange
+  (a fresh key pair, then the shared secret), more for the larger
+  groups. It runs on up to four helper threads (`iotgt-offload`), so one
+  host's exchange does not hold up other controllers' admin commands.
+- Neither the keys nor anything derived from them are logged.
+- A `ctrl_key` without `key` is refused at config load, but only for a
+  host that this process would challenge: one in `allowed_hosts` of a
+  subsystem it serves that has `allow_any_host` off. The error names the
+  subsystem. Other hosts load, so one file can serve both transports. A
+  bad key format, or an unknown `hash` or `dhgroup` name, is refused for
+  every host entry, and so is a host NQN listed twice.
+- Re-authentication (a write to the host's sysfs `dhchap_secret` or
+  `dhchap_ctrl_secret`) uses the host's current settings; change them
+  at run time with `SET_HOST_DHCHAP`.
 - nvmetcli 0.8 does not save these fields: write them by hand.
 
 **Several ports = one process per port.** The parent keeps the lowest
 `portid` and the given socket path. It forks one child per extra port;
 each child uses socket `<path>.port<id>` and dies with the parent.
 Engine flags apply to all. A subsystem on two ports is two independent
-instances, so a runtime `ctl` namespace change affects one port only.
+instances, so a runtime `ctl` change (a namespace, or
+`SET_HOST_DHCHAP`) affects one port only.
 Each process gets a disjoint cntlid range, so a multipath host never
 sees a duplicate cntlid.
 
@@ -200,10 +213,36 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
   all-or-nothing validation. All fields are strings: an absent one stays,
   an empty one clears a secret or resets `hash` / `dhgroup` to the default
   (`hmac(sha256)`, `null`); values are trimmed as the config loader does.
-  New Connects and every new Negotiate use the settings; a running
-  exchange finishes with the ones it started with, and a controller whose
-  key was cleared keeps its current settings. The reply reports
-  `key` / `ctrl_key` as booleans, never the secrets.
+  Unknown fields are refused, and a request that does not parse gets a
+  fixed error text that never quotes it. New Connects and every new
+  Negotiate use the settings; a running exchange finishes with the ones
+  it started with, and a controller whose key was cleared keeps its
+  current settings. The reply reports `key` / `ctrl_key` as booleans,
+  never the secrets. Each port process has its own host table, and a
+  request changes only the table of the port whose socket it reaches;
+  its reply is about that port alone. With several ports in the file,
+  send one `SET_HOST_DHCHAP` to each port's socket: `<socket>` for the
+  lowest `portid`, `<socket>.port<id>` for each other port.
+
+  ```sh
+  iotgt-nvme ctl '{"op":"SET_HOST_DHCHAP","hostnqn":"nqn.2014-08.org.nvmexpress:uuid:<uuid>","key":"DHHC-1:01:<base64>:","dhgroup":"ffdhe4096"}'
+  ```
+
+  The request is one line (the protocol is newline-delimited). On the
+  command line, as here, it is visible to other local users in
+  `/proc/<pid>/cmdline` while `ctl` runs, and it stays in the shell's
+  history; `ctl` takes no other input. To keep a key out of both, write
+  the request line to the control socket directly, from a file only you
+  can read. The reply for a host that also has a `ctrl_key` and
+  `hmac(sha384)`:
+
+  ```json
+  {"ok":true,"data":{"ctrl_key":true,"dhgroup":"ffdhe4096","hash":"hmac(sha384)","hostnqn":"nqn.2014-08.org.nvmexpress:uuid:<uuid>","key":true}}
+  ```
+
+  Then rotate the host side the same way (`echo <key> >
+  /sys/class/nvme/nvmeN/dhchap_secret`), which starts a
+  re-authentication with the new settings.
 - Namespace changes reach hosts via the NS_ATTR_CHANGED async event;
   hosts rescan without reconnecting.
 
