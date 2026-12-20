@@ -14,6 +14,7 @@ use zerocopy::FromBytes;
 struct Case {
     name: String,
     secret: String,
+    ctrl_secret: Option<String>,
     hash: String,
     hostnqn: String,
     subsysnqn: String,
@@ -46,9 +47,14 @@ fn fixtures() -> Vec<Case> {
                 .trim()
                 .to_string()
         };
+        let ctrl_secret = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ctrl_secret "))
+            .map(|v| v.trim().to_string());
         cases.push(Case {
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
             secret: field("secret"),
+            ctrl_secret,
             hash: field("hash"),
             hostnqn: field("hostnqn"),
             subsysnqn: field("subsysnqn"),
@@ -95,9 +101,10 @@ fn fabrics_fctype(kind: &PduKind) -> Option<(u8, u16)> {
     }
 }
 
-/// The payloads of the first two AUTH_SEND commands (Negotiate, Reply), whether
-/// in the capsule or in H2CData PDUs.
-fn auth_sends(h2c: &[(DecodedPdu, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+/// The payloads of every AUTH_SEND command in order (Negotiate, Reply, and
+/// Success2 when the host asked for controller authentication), whether in the
+/// capsule or in H2CData PDUs.
+fn auth_sends(h2c: &[(DecodedPdu, Vec<u8>)]) -> Vec<Vec<u8>> {
     let mut sends: Vec<(u16, Vec<u8>)> = Vec::new();
     for (pdu, data) in h2c {
         match (&pdu.kind, fabrics_fctype(&pdu.kind)) {
@@ -111,7 +118,7 @@ fn auth_sends(h2c: &[(DecodedPdu, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
         }
     }
     assert!(sends.len() >= 2, "expected Negotiate and Reply AUTH_SENDs");
-    (sends[0].1.clone(), sends[1].1.clone())
+    sends.into_iter().map(|(_, buf)| buf).collect()
 }
 
 /// The C2HData payloads answering the first two AUTH_RECEIVE commands
@@ -143,7 +150,7 @@ fn auth_receives(
 #[test]
 fn kernel_exchanges_decode_and_verify() {
     let cases = fixtures();
-    assert!(cases.len() >= 4);
+    assert!(cases.len() >= 6);
     for case in cases {
         let h2c = pdus(&case.h2c);
         let c2h = pdus(&case.c2h);
@@ -157,9 +164,10 @@ fn kernel_exchanges_decode_and_verify() {
             "{}: extraction",
             case.name
         );
-        let (negotiate, reply) = auth_sends(&h2c);
+        let sends = auth_sends(&h2c);
+        let (negotiate, reply) = (&sends[0], &sends[1]);
         let (challenge, success1) = auth_receives(&h2c, &c2h);
-        let n = auth::Negotiate::ref_from_bytes(&negotiate).unwrap();
+        let n = auth::Negotiate::ref_from_bytes(negotiate).unwrap();
         assert_eq!(
             (n.napd, n.desc.authid, n.desc.hash_ids(), n.desc.dh_ids()),
             (1, 1, &[1, 2, 3][..], &[0, 1, 2, 3, 4, 5][..]),
@@ -174,7 +182,7 @@ fn kernel_exchanges_decode_and_verify() {
             "{}",
             case.name
         );
-        let (rp, rest) = auth::ReplyHeader::ref_from_prefix(&reply).unwrap();
+        let (rp, rest) = auth::ReplyHeader::ref_from_prefix(reply).unwrap();
         let r1 = &rest[..hash.digest_len()];
         let key =
             dhchap::transform_key(&dhchap::Secret::parse(&case.secret).unwrap(), &case.hostnqn);
@@ -197,7 +205,71 @@ fn kernel_exchanges_decode_and_verify() {
         let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
         assert_eq!(
             (s1.auth_type, s1.auth_id, s1.rvalid),
-            (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, 0)
+            (
+                auth::auth_type::DHCHAP,
+                auth::auth_id::SUCCESS1,
+                u8::from(case.ctrl_secret.is_some())
+            ),
+            "{}",
+            case.name
         );
     }
+}
+
+#[test]
+fn kernel_bidirectional_exchanges_verify() {
+    let mut seen = 0;
+    for case in fixtures() {
+        let Some(ctrl_secret) = &case.ctrl_secret else {
+            continue;
+        };
+        seen += 1;
+        let h2c = pdus(&case.h2c);
+        let c2h = pdus(&case.c2h);
+        let sends = auth_sends(&h2c);
+        assert_eq!(sends.len(), 3, "{}: Negotiate, Reply, Success2", case.name);
+        let (challenge, success1) = auth_receives(&h2c, &c2h);
+        let hash = dhchap::HashId::from_name(&case.hash).unwrap();
+        let hl = hash.digest_len();
+        let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+
+        let (rp, rest) = auth::ReplyHeader::ref_from_prefix(&sends[1]).unwrap();
+        assert_eq!(rp.cvalid, 1, "{}: cvalid", case.name);
+        assert_ne!(rp.seqnum.get(), 0, "{}: S2", case.name);
+        let c2 = &rest[hl..2 * hl];
+
+        let (s1, r2) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(s1.rvalid, 1, "{}: rvalid", case.name);
+        let key = dhchap::transform_key(
+            &dhchap::Secret::parse(ctrl_secret).unwrap(),
+            &case.subsysnqn,
+        );
+        let t = dhchap::Transcript {
+            challenge: c2,
+            seqnum: rp.seqnum.get(),
+            t_id: ch.t_id.get(),
+            sc_c: 0,
+            hostnqn: &case.hostnqn,
+            subsysnqn: &case.subsysnqn,
+        };
+        assert_eq!(
+            dhchap::controller_response(hash, &key, &t),
+            &r2[..hl],
+            "{}: R2",
+            case.name
+        );
+
+        let (s2, _) = auth::Success2::ref_from_prefix(&sends[2]).unwrap();
+        assert_eq!(
+            (s2.auth_type, s2.auth_id, s2.t_id.get()),
+            (
+                auth::auth_type::DHCHAP,
+                auth::auth_id::SUCCESS2,
+                ch.t_id.get()
+            ),
+            "{}: Success2",
+            case.name
+        );
+    }
+    assert_eq!(seen, 2, "two bidirectional fixtures");
 }
