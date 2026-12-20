@@ -252,6 +252,44 @@ impl Client {
         cqe
     }
 
+    /// Reads until the target closes the connection (EOF or reset): true.
+    /// False if it is still open after `limit`. Data that arrives meanwhile
+    /// is discarded.
+    pub fn closed_within(&mut self, limit: Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            match self.stream.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// Keep Alive on the admin queue; the completion's status without the
+    /// phase bit.
+    pub fn keep_alive(&mut self, cid: u16) -> u16 {
+        let mut sqe = spec::Sqe::zeroed();
+        sqe.opcode = spec::admin_opcode::KEEP_ALIVE;
+        sqe.cid.set(cid);
+        self.send_capsule(&sqe, &[]);
+        self.recv_response().status.get() >> 1
+    }
+
     /// Raw stream access (abuse tests).
     pub fn stream(&mut self) -> &mut TcpStream {
         &mut self.stream

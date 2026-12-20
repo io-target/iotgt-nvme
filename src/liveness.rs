@@ -82,6 +82,13 @@ pub enum Verdict {
         /// Time since the host was last heard from.
         silent_ms: u64,
     },
+    /// Admin queue: the host's authentication failed, or the host did not
+    /// authenticate before its deadline. The controller is marked gone;
+    /// close the queue.
+    AuthFailed {
+        /// The host did not authenticate in time, rather than failing.
+        timed_out: bool,
+    },
     /// IO queue: the controller is gone; close the queue.
     ControllerGone,
 }
@@ -200,24 +207,42 @@ impl<B: Backend> ConnCtx<B> {
     /// since its last tick. Close the queue on any verdict but
     /// [`Verdict::Alive`].
     ///
-    /// - Admin queue: the keep-alive check, which takes the IO queues'
-    ///   traffic as being heard from. On expiry it marks the controller
-    ///   gone, so its IO queues close too.
+    /// - Admin queue: the authentication check (a failed exchange, or a
+    ///   host that did not authenticate in time, ends the controller; a
+    ///   stalled re-authentication only rewinds), then the keep-alive
+    ///   check, which takes the IO queues' traffic as being heard from.
+    ///   On expiry it marks the controller gone, so its IO queues close
+    ///   too.
     /// - IO queue: publish `activity` to the controller, then report
     ///   [`Verdict::ControllerGone`] once the controller is gone.
     ///
     /// Before Connect there is no controller: [`Verdict::Alive`].
     pub fn liveness_tick(&self, activity: bool) -> Verdict {
         match &self.role {
-            Role::Admin(admin) => match admin.keepalive_expired() {
-                None => Verdict::Alive,
-                Some(silent_ms) => {
+            Role::Admin(admin) => {
+                // Before the keep-alive check: a host that keeps sending
+                // Keep Alives cannot hold a failed exchange open.
+                if let Some(timed_out) = admin.auth_ended(Instant::now()) {
+                    if timed_out {
+                        // A failure sets the gate as it happens; a timeout
+                        // happens here.
+                        self.registry.mark_unauthenticated(admin.cntlid.get());
+                    }
                     if let Some(liveness) = admin.liveness.get() {
                         liveness.mark_gone();
                     }
-                    Verdict::KeepAliveExpired { silent_ms }
+                    return Verdict::AuthFailed { timed_out };
                 }
-            },
+                match admin.keepalive_expired() {
+                    None => Verdict::Alive,
+                    Some(silent_ms) => {
+                        if let Some(liveness) = admin.liveness.get() {
+                            liveness.mark_gone();
+                        }
+                        Verdict::KeepAliveExpired { silent_ms }
+                    }
+                }
+            }
             Role::Io(io) => {
                 let Some(liveness) = io.liveness.get() else {
                     return Verdict::Alive;

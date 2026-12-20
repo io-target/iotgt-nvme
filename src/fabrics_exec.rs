@@ -164,7 +164,11 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             info!(cntlid, subsysnqn, hostnqn, kato, "controller created");
             let mut result = u32::from(cntlid);
             if let Some(host_auth) = host_auth {
-                *admin.auth.borrow_mut() = Some(Session::new(host_auth));
+                *admin.auth.borrow_mut() = Some(Session::new(
+                    host_auth,
+                    std::time::Instant::now(),
+                    crate::auth_exec::auth_timeout(admin),
+                ));
                 result |= fabrics::CONNECT_ATR;
             }
             Outcome::status(ctx.cqe(result, cid, status::SUCCESS))

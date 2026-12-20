@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{
     Client, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03, NQN, acl_target, auth_cmd, auth_target,
     connect_cqe, failure_of, host_r1, negotiate_msg, reply_msg, reply_to,
@@ -477,4 +479,166 @@ fn failed_reauthentication_gates_admin_commands() {
         st(&Client::handshake(addr, false, false).connect_io(1, cntlid, 1)),
         status::AUTH_REQUIRED | status::DNR
     );
+}
+
+/// An admin queue with KATO 1 s: the liveness tick runs every 500 ms, and
+/// keep-alive alone ends a silent host only after 2.5 s.
+fn keyed_admin_kato_1s(addr: std::net::SocketAddr) -> Client {
+    let mut c = Client::handshake(addr, false, false);
+    let cqe = c.connect_admin(NQN, 1000, 1);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    c
+}
+
+#[test]
+fn failed_exchange_closes_the_connection() {
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    let challenge = negotiate_and_fetch(&mut c, 7);
+    send_ok(&mut c, &reply_to(KEY_XX01, &challenge, 7));
+    expect_failure1(&mut c, auth::reason::FAILED, 7);
+    assert!(c.closed_within(Duration::from_millis(1500)));
+}
+
+#[test]
+fn host_failure2_closes_the_connection() {
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    negotiate_and_fetch(&mut c, 7);
+    let mut failure2 = auth::Failure::new_zeroed();
+    failure2.auth_type = auth::auth_type::COMMON;
+    failure2.auth_id = auth::auth_id::FAILURE2;
+    failure2.t_id.set(7);
+    failure2.rescode = auth::RESCODE_FAILED;
+    failure2.rescode_exp = auth::reason::FAILED;
+    send_ok(&mut c, failure2.as_bytes());
+    assert!(c.closed_within(Duration::from_millis(1500)));
+}
+
+#[test]
+fn stalled_exchange_closes_the_connection() {
+    // The host negotiates and goes quiet, but keeps the controller alive.
+    // Each admin command, refused or not, counts as being heard, so only
+    // the exchange's deadline (1 s after Connect) ends it.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    send_ok(&mut c, &negotiate_msg(7, 0, &HASHES, &GROUPS));
+    for cid in 10..13 {
+        std::thread::sleep(Duration::from_millis(300));
+        // Refused (the controller is not enabled), but answered.
+        assert_ne!(c.keep_alive(cid), status::SUCCESS);
+    }
+    assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+#[test]
+fn silent_keyed_host_is_closed() {
+    // The host connects (gets ATR) and never sends AUTH_SEND, but keeps the
+    // controller alive. The deadline starts at Connect, so it still ends.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    for cid in 10..13 {
+        std::thread::sleep(Duration::from_millis(300));
+        // Refused (not authenticated), but answered.
+        assert_ne!(c.keep_alive(cid), status::SUCCESS);
+    }
+    assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+#[test]
+fn unfetched_failure1_still_ends_the_controller() {
+    // Before the first authentication, a refused Reply leaves the
+    // controller up until the host fetches the Failure1. The host never
+    // does, and keeps sending Keep Alives, so only the deadline from
+    // Connect ends it.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    let challenge = negotiate_and_fetch(&mut c, 8);
+    send_ok(&mut c, &reply_to(KEY_XX01, &challenge, 8));
+    for cid in 10..13 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_ne!(c.keep_alive(cid), status::SUCCESS, "still gated");
+    }
+    assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+#[test]
+fn restarting_the_exchange_does_not_extend_the_deadline() {
+    // A keyed host loops Negotiate, Challenge, wrong Reply, Negotiate...
+    // and sends Keep Alives, never fetching a Failure1. Every AUTH_SEND
+    // used to re-arm the deadline, so this held the controller forever.
+    // One limit runs from Connect: KATO 1 s, a tick every 500 ms, so the
+    // controller is gone by 1.5 s. The loop ends at 0.9 s and the test
+    // waits until 1.7 s; a deadline re-armed by the last AUTH_SEND would
+    // pass at 1.9 s and be acted on at the 2.0 s tick, too late.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    let start = std::time::Instant::now();
+    let mut t_id = 1;
+    while start.elapsed() < Duration::from_millis(900) {
+        let challenge = negotiate_and_fetch(&mut c, t_id);
+        send_ok(&mut c, &reply_to(KEY_XX01, &challenge, t_id));
+        assert_ne!(c.keep_alive(0x40 + t_id), status::SUCCESS, "still gated");
+        std::thread::sleep(Duration::from_millis(100));
+        t_id += 1;
+    }
+    assert!(c.closed_within(Duration::from_millis(800)));
+}
+
+#[test]
+fn stalled_reauthentication_keeps_the_controller() {
+    // An authenticated host starts a re-authentication and stalls past
+    // KATO, keeping the controller alive. As in nvmet, the deadline only
+    // rewinds the exchange: the controller and its IO queues stay.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    c.authenticate(KEY_XX00, 7);
+    c.enable_controller(2);
+    send_ok(&mut c, &negotiate_msg(8, 0, &HASHES, &GROUPS));
+    for cid in 10..16 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.keep_alive(cid), status::SUCCESS, "controller stays");
+    }
+    assert_eq!(identify_status(&mut c, 0x50), status::SUCCESS);
+    // The exchange was rewound, not left half-way: a full
+    // re-authentication succeeds.
+    c.authenticate(KEY_XX00, 9);
+    assert_eq!(identify_status(&mut c, 0x51), status::SUCCESS);
+}
+
+#[test]
+fn unfetched_reauthentication_failure1_rewinds() {
+    // A refused re-authentication Reply the host never fetches: the
+    // deadline rewinds the exchange like any other stall. Only a
+    // delivered Failure1 ends the controller.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    c.authenticate(KEY_XX00, 7);
+    c.enable_controller(2);
+    let challenge = negotiate_and_fetch(&mut c, 8);
+    send_ok(&mut c, &reply_to(KEY_XX01, &challenge, 8));
+    for cid in 10..16 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.keep_alive(cid), status::SUCCESS, "controller stays");
+    }
+    c.authenticate(KEY_XX00, 9);
+}
+
+#[test]
+fn refused_success1_fetch_then_stall_keeps_the_controller() {
+    // The Reply is accepted, so the host is authenticated; its Success1
+    // AUTH_RECEIVE is refused (AL too short), and it stalls past KATO.
+    let addr = auth_target(KEY_XX00, HashId::Sha256);
+    let mut c = keyed_admin_kato_1s(addr);
+    let challenge = negotiate_and_fetch(&mut c, 7);
+    send_ok(&mut c, &reply_to(KEY_XX00, &challenge, 7));
+    let (cqe, data) = c.auth_receive(4, 0x23);
+    assert_eq!(st(&cqe), status::INVALID_FIELD | status::DNR);
+    assert!(data.is_empty());
+    c.enable_controller(2);
+    for cid in 10..16 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.keep_alive(cid), status::SUCCESS, "controller stays");
+    }
+    assert_eq!(identify_status(&mut c, 0x50), status::SUCCESS);
 }
