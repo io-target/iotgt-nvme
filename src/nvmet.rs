@@ -17,10 +17,10 @@
 //! port is refused. A host's DH-HMAC-CHAP settings (`hosts[].dhchap`)
 //! are loaded, not ignored: each host entry must parse, and the keys
 //! attach to the subsystems with `allow_any_host` off that list the
-//! host, as in nvmet's `nvmet_setup_auth`. Settings the target cannot
-//! honor yet (`ctrl_key`, FFDHE groups) are refused, but only for a host
-//! this process would challenge: one listed by a served subsystem with
-//! `allow_any_host` off. Format errors are refused for every entry.
+//! host, as in nvmet's `nvmet_setup_auth`. A `ctrl_key` without a `key`
+//! is refused, but only for a host this process would challenge: one
+//! listed by a served subsystem with `allow_any_host` off. Format errors
+//! are refused for every entry.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -266,7 +266,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
 struct ParsedHost {
     /// Its DH-HMAC-CHAP settings.
     auth: Arc<HostAuth>,
-    /// Why the target cannot honor the entry yet. Refused only where
+    /// Why the target does not honor the entry. Refused only where
     /// the host would be challenged.
     unsupported: Option<String>,
 }
@@ -302,7 +302,7 @@ impl Subsystem {
         let allow_any_host = self.attr.get("allow_any_host").is_some_and(|v| v == "1");
         // nvmet_setup_auth: only a subsystem that checks the ACL asks a
         // listed host to authenticate, so only there is a setting the
-        // target cannot honor yet refused.
+        // target does not honor refused.
         if !allow_any_host {
             for nqn in &self.allowed_hosts {
                 if let Some(why) = host_auth
@@ -678,16 +678,22 @@ mod tests {
     }
 
     #[test]
-    fn issue_4_settings_refused() {
-        for (key, ctrl_key, want) in [
-            ("", DHCHAP_KEY, "ctrl_key without key"),
-            (DHCHAP_KEY, DHCHAP_KEY, "issue #4"),
-        ] {
-            let doc = hosts_doc(&dhchap_host(key, ctrl_key), "0", r#"[ "nqn.h" ]"#);
-            let err = parse(&doc, TransportType::Tcp).unwrap_err();
-            assert!(err.contains("host 'nqn.h'") && err.contains(want), "{err}");
-            assert!(!err.contains("ia6z"), "no key text: {err}");
-        }
+    fn lone_ctrl_key_is_refused() {
+        let doc = hosts_doc(&dhchap_host("", DHCHAP_KEY), "0", r#"[ "nqn.h" ]"#);
+        let err = parse(&doc, TransportType::Tcp).unwrap_err();
+        assert!(
+            err.contains("host 'nqn.h'") && err.contains("ctrl_key without key"),
+            "{err}"
+        );
+        assert!(!err.contains("ia6z"), "no key text: {err}");
+    }
+
+    #[test]
+    fn keyed_host_with_a_ctrl_key_loads_on_a_served_acl_subsystem() {
+        let doc = hosts_doc(&dhchap_host(DHCHAP_KEY, DHCHAP_KEY), "0", r#"[ "nqn.h" ]"#);
+        let t = parse(&doc, TransportType::Tcp).unwrap();
+        assert!(t.hosts["nqn.h"].key.is_some());
+        assert!(t.hosts["nqn.h"].ctrl_key.is_some());
     }
 
     /// A `hosts` array with one host "nqn.h" and the given `dhchap` map body.
@@ -715,44 +721,36 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_settings_are_refused_only_where_the_host_is_challenged() {
-        let lone_ctrl = format!(r#""ctrl_key": "{DHCHAP_KEY}""#);
-        let both = format!(r#""key": "{DHCHAP_KEY}", "ctrl_key": "{DHCHAP_KEY}""#);
-        for dhchap in [&lone_ctrl, &both] {
-            // Linked only to an allow_any_host subsystem: never challenged.
-            parse(
-                &hosts_doc(&host_with(dhchap), "1", r#"[ "nqn.h" ]"#),
-                TransportType::Tcp,
-            )
-            .unwrap_or_else(|e| panic!("{dhchap}: any host: {e}"));
-            // Linked only to a subsystem the other transport exports.
-            parse(&two_transport_doc(&host_with(dhchap)), TransportType::Tcp)
-                .unwrap_or_else(|e| panic!("{dhchap}: other transport: {e}"));
-            // Not linked to anything.
-            parse(
-                &hosts_doc(&host_with(dhchap), "0", r#"[ "nqn.other" ]"#),
-                TransportType::Tcp,
-            )
-            .unwrap_or_else(|e| panic!("{dhchap}: unlinked: {e}"));
-            // Linked to a served ACL subsystem: refused, naming it.
-            let doc = hosts_doc(&host_with(dhchap), "0", r#"[ "nqn.h" ]"#);
-            let err = parse(&doc, TransportType::Tcp).unwrap_err();
-            assert!(
-                err.contains("subsystem 'nqn.a'") && err.contains("host 'nqn.h'"),
-                "{dhchap}: {err}"
-            );
-            assert!(!err.contains("ia6z"), "no key text: {err}");
-            // The rdma process serves nqn.b, so it refuses.
-            let err =
-                parse(&two_transport_doc(&host_with(dhchap)), TransportType::Rdma).unwrap_err();
-            assert!(err.contains("subsystem 'nqn.b'"), "{dhchap}: {err}");
-        }
-        let err = parse(
-            &hosts_doc(&host_with(&lone_ctrl), "0", r#"[ "nqn.h" ]"#),
+    fn lone_ctrl_key_is_refused_only_where_the_host_is_challenged() {
+        let dhchap = format!(r#""ctrl_key": "{DHCHAP_KEY}""#);
+        // Linked only to an allow_any_host subsystem: never challenged.
+        parse(
+            &hosts_doc(&host_with(&dhchap), "1", r#"[ "nqn.h" ]"#),
             TransportType::Tcp,
         )
-        .unwrap_err();
-        assert!(err.contains("ctrl_key without key"), "{err}");
+        .unwrap_or_else(|e| panic!("any host: {e}"));
+        // Linked only to a subsystem the other transport exports.
+        parse(&two_transport_doc(&host_with(&dhchap)), TransportType::Tcp)
+            .unwrap_or_else(|e| panic!("other transport: {e}"));
+        // Not linked to anything.
+        parse(
+            &hosts_doc(&host_with(&dhchap), "0", r#"[ "nqn.other" ]"#),
+            TransportType::Tcp,
+        )
+        .unwrap_or_else(|e| panic!("unlinked: {e}"));
+        // Linked to a served ACL subsystem: refused, naming it.
+        let doc = hosts_doc(&host_with(&dhchap), "0", r#"[ "nqn.h" ]"#);
+        let err = parse(&doc, TransportType::Tcp).unwrap_err();
+        assert!(
+            err.contains("subsystem 'nqn.a'")
+                && err.contains("host 'nqn.h'")
+                && err.contains("ctrl_key without key"),
+            "{err}"
+        );
+        assert!(!err.contains("ia6z"), "no key text: {err}");
+        // The rdma process serves nqn.b, so it refuses.
+        let err = parse(&two_transport_doc(&host_with(&dhchap)), TransportType::Rdma).unwrap_err();
+        assert!(err.contains("subsystem 'nqn.b'"), "{err}");
     }
 
     #[test]

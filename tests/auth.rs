@@ -1,7 +1,8 @@
 //! Host authentication on the wire (issues #3 and #4): ATR on Connect, the
 //! gate that holds a keyed host's controller until it authenticates, and
 //! the DH-HMAC-CHAP exchange over AUTH_SEND and AUTH_RECEIVE, with the NULL
-//! group and the FFDHE groups.
+//! group and the FFDHE groups, and the controller's answer to a host
+//! challenge (R2 and Success2).
 
 mod common;
 
@@ -9,9 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Client, ExchangeResult, HOSTNQN, HostExchange, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03, NQN,
-    acl_target, auth_cmd, auth_target, connect_cqe, failure_of, group_target, host_r1,
-    hosts_target, negotiate_msg, open_keyed_target, reply_msg, reply_msg_dh, reply_to,
+    Client, ExchangeResult, HOST_S2, HOSTNQN, HostExchange, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03,
+    NQN, acl_target, auth_cmd, auth_target, connect_cqe, controller_r2, ctrl_key_target,
+    failure_of, group_target, host_r1, host_reply, hosts_target, negotiate_msg, open_keyed_target,
+    r2_of, reply_msg, reply_msg_dh, reply_to, success2_msg,
 };
 use iotgt_nvme::dhchap::{HashId, HostAuth};
 use iotgt_nvme::fabrics::fctype;
@@ -263,8 +265,8 @@ fn exchange_failures_are_reported_in_band() {
         },
         auth::reason::FAILED,
     );
-    // Reply cvalid 1, seqnum 5, with a correct R1: controller authentication
-    // (issue #4)
+    // Reply cvalid 1, seqnum 5, with a correct R1: a host challenge the
+    // controller has no key for
     reply_fails(
         &|ch| reply_msg(7, 32, &host_r1(KEY_XX00, ch, 7), 1, 5),
         auth::reason::FAILED,
@@ -996,4 +998,240 @@ fn oversized_auth_send_refused_before_r2t() {
     // The connection is still good, and the exchange has not started.
     let challenge = negotiate_and_fetch(&mut c, 5);
     assert_eq!(challenge[1], auth::auth_id::CHALLENGE);
+}
+
+/// The test host's exchange with `key` and a controller key: every hash
+/// and group offered, a host challenge, R2 checked with `ctrl_key`.
+fn bidi_host<'a>(key: &'a str, ctrl_key: &'a str, t_id: u16) -> HostExchange<'a> {
+    HostExchange {
+        ctrl_key: Some(ctrl_key),
+        ..linux_host(key, t_id)
+    }
+}
+
+/// `result`'s Success1, asserting the exchange authenticated.
+fn success1_of(result: ExchangeResult, what: &str) -> Vec<u8> {
+    match result {
+        ExchangeResult::Authenticated { success1, .. } => success1,
+        other => panic!("{what}: {}", outcome(&other)),
+    }
+}
+
+#[test]
+fn bidirectional_authentication_succeeds() {
+    for (group, hash, ctrl_key) in [
+        (DhGroup::Null, HashId::Sha256, KEY_XX01),
+        (DhGroup::Ffdhe2048, HashId::Sha256, KEY_XX01),
+        (DhGroup::Ffdhe2048, HashId::Sha384, KEY_XX02),
+    ] {
+        let what = format!("{group:?} {hash:?}");
+        let addr = ctrl_key_target(KEY_XX00, ctrl_key, hash, group);
+        let (mut c, cntlid) = keyed_admin(addr);
+        let success1 = success1_of(c.run_exchange(&bidi_host(KEY_XX00, ctrl_key, 7)), &what);
+        let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(
+            (s1.rvalid, usize::from(s1.hl)),
+            (1, hash.digest_len()),
+            "{what}"
+        );
+        // Success2 opened the controller.
+        c.enable_controller(9);
+        c.identify(spec::cns::CONTROLLER, 0, 10);
+        assert_eq!(
+            st(&Client::handshake(addr, false, false).connect_io(1, cntlid, 1)),
+            status::SUCCESS,
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn host_only_exchange_with_a_controller_key_succeeds() {
+    // nvme/044 step 1: the target holds a ctrl_key, the host none.
+    for group in [DhGroup::Null, DhGroup::Ffdhe2048] {
+        let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, group);
+        let (mut c, _) = keyed_admin(addr);
+        let success1 = success1_of(c.run_exchange(&linux_host(KEY_XX00, 7)), "host only");
+        let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(s1.rvalid, 0, "{group:?}");
+        // No Success2 is due: Success1 opened the controller.
+        c.enable_controller(9);
+        c.identify(spec::cns::CONTROLLER, 0, 10);
+    }
+}
+
+#[test]
+fn controller_challenge_without_a_controller_key_fails() {
+    for group in [DhGroup::Null, DhGroup::Ffdhe2048] {
+        let (mut c, _) = keyed_admin(group_target(KEY_XX00, HashId::Sha256, group));
+        let result = c.run_exchange(&bidi_host(KEY_XX00, KEY_XX01, 7));
+        assert!(
+            matches!(
+                result,
+                ExchangeResult::Failure1 {
+                    reason: auth::reason::FAILED
+                }
+            ),
+            "{group:?}: {}",
+            outcome(&result)
+        );
+    }
+}
+
+#[test]
+fn wrong_controller_key_ends_the_controller() {
+    // nvme/044 step 2: the host holds another controller key.
+    let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Null);
+    // KATO 0: the time limit is 120 s and no keep-alive runs, so within
+    // the bound only the host's Failure2 can end the controller, at the
+    // next liveness tick (TICK_MAX apart at KATO 0).
+    let mut c = Client::handshake(addr, false, false);
+    assert_eq!(st(&c.connect_admin(NQN, 0, 1)), status::SUCCESS);
+    let result = c.run_exchange(&bidi_host(KEY_XX00, KEY_XX02, 7));
+    assert!(
+        matches!(result, ExchangeResult::ControllerRejected),
+        "{}",
+        outcome(&result)
+    );
+    assert!(c.closed_within(iotgt_nvme::liveness::TICK_MAX + Duration::from_secs(2)));
+}
+
+/// Negotiate `t_id`, fetch the Challenge, send a Reply with a host
+/// challenge (S2 [`HOST_S2`]) and fetch Success1 with AL 4096; asserts
+/// its R2 is `ctrl_key`'s.
+fn bidi_up_to_success1(c: &mut Client, ctrl_key: &str, t_id: u16) {
+    let challenge = negotiate_and_fetch(c, t_id);
+    let reply = host_reply(KEY_XX00, &challenge, t_id, true, HOST_S2);
+    send_ok(c, &reply.msg);
+    let (cqe, success1) = c.auth_receive(4096, 0x23);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    let want = controller_r2(ctrl_key, reply.hash, &reply.ca2.unwrap(), HOST_S2, t_id);
+    assert_eq!(r2_of(&success1), Some(&want[..]), "R2");
+}
+
+#[test]
+fn admin_gate_stays_closed_until_success2() {
+    // The controller cannot be enabled before the host authenticates, so
+    // the admin gate shows at Property Set (an Identify would find the
+    // controller not ready).
+    let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Null);
+    let (mut c, cntlid) = keyed_admin(addr);
+    bidi_up_to_success1(&mut c, KEY_XX01, 7);
+    assert_eq!(
+        c.set_property_cc(fabrics::cc::EN, 2),
+        status::AUTH_REQUIRED | status::DNR
+    );
+    assert_eq!(
+        st(&Client::handshake(addr, false, false).connect_io(1, cntlid, 1)),
+        status::AUTH_REQUIRED | status::DNR
+    );
+    send_ok(&mut c, &success2_msg(7));
+    c.enable_controller(3);
+    assert_eq!(identify_status(&mut c, 4), status::SUCCESS);
+    assert_eq!(
+        st(&Client::handshake(addr, false, false).connect_io(1, cntlid, 1)),
+        status::SUCCESS
+    );
+}
+
+#[test]
+fn missing_success2_ends_the_controller_at_the_connect_deadline() {
+    // The host fetches Success1 and R2, never sends Success2, and keeps
+    // the controller alive, so only the deadline from Connect (KATO 1 s)
+    // ends it: keep-alive alone would wait for 2.5 s of silence.
+    let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Null);
+    let mut c = keyed_admin_kato_1s(addr);
+    bidi_up_to_success1(&mut c, KEY_XX01, 7);
+    for cid in 10..13 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_ne!(c.keep_alive(cid), status::SUCCESS, "still gated");
+    }
+    assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+#[test]
+fn success1_with_r2_needs_room_for_it() {
+    let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Null);
+    let (mut c, _) = keyed_admin(addr);
+    let challenge = negotiate_and_fetch(&mut c, 7);
+    let reply = host_reply(KEY_XX00, &challenge, 7, true, HOST_S2);
+    send_ok(&mut c, &reply.msg);
+    // The header, or the header and all but one byte of R2: refused, and
+    // the step stays.
+    for al in [16, 16 + 31] {
+        let (cqe, data) = c.auth_receive(al, 0x23);
+        assert_eq!(
+            (st(&cqe), data.len()),
+            (status::INVALID_FIELD | status::DNR, 0),
+            "al {al}"
+        );
+    }
+    let (cqe, success1) = c.auth_receive(4096, 0x24);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    let want = controller_r2(KEY_XX01, reply.hash, &reply.ca2.unwrap(), HOST_S2, 7);
+    assert_eq!(r2_of(&success1), Some(&want[..]));
+    send_ok(&mut c, &success2_msg(7));
+    c.enable_controller(9);
+}
+
+#[test]
+fn host_challenge_with_seqnum_0_is_one_way() {
+    // As nvmet: S2 = 0 says the C2 is not a challenge to answer (it is
+    // for a secure channel's PSK). The host is authenticated at the Reply,
+    // with or without a controller key, and Success1 carries no R2.
+    let with_ctrl_key = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Null);
+    let without = auth_target(KEY_XX00, HashId::Sha256);
+    for (what, addr) in [("ctrl_key", with_ctrl_key), ("no ctrl_key", without)] {
+        let (mut c, _) = keyed_admin(addr);
+        let challenge = negotiate_and_fetch(&mut c, 7);
+        send_ok(&mut c, &host_reply(KEY_XX00, &challenge, 7, true, 0).msg);
+        let (cqe, success1) = c.auth_receive(4096, 0x23);
+        assert_eq!(st(&cqe), status::SUCCESS, "{what}");
+        let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(
+            (s1.auth_id, s1.rvalid),
+            (auth::auth_id::SUCCESS1, 0),
+            "{what}"
+        );
+        // No Success2 is due.
+        assert_eq!(
+            c.set_property_cc(fabrics::cc::EN, 2),
+            status::SUCCESS,
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn reauthentication_with_a_controller_challenge() {
+    // A bidirectionally authenticated controller re-authenticates the
+    // same way, as a Linux host does after a sysfs dhchap_secret or
+    // dhchap_ctrl_secret write. The controller stays usable throughout;
+    // Success2 ends the exchange; a Failure2 for a wrong R2 still ends the
+    // controller.
+    let addr = ctrl_key_target(KEY_XX00, KEY_XX01, HashId::Sha256, DhGroup::Ffdhe2048);
+    let mut c = keyed_admin_kato_1s(addr);
+    success1_of(c.run_exchange(&bidi_host(KEY_XX00, KEY_XX01, 7)), "first");
+    c.enable_controller(2);
+    bidi_up_to_success1(&mut c, KEY_XX01, 8);
+    // Between Success1 and Success2 the controller is still open.
+    assert_eq!(identify_status(&mut c, 3), status::SUCCESS);
+    send_ok(&mut c, &success2_msg(8));
+    // The Success2 was taken, not out of turn: the session did not fail,
+    // so the controller outlives a few ticks (KATO 1 s, 500 ms apart).
+    for cid in 10..15 {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.keep_alive(cid), status::SUCCESS, "controller stays");
+    }
+    assert_eq!(identify_status(&mut c, 4), status::SUCCESS);
+    // The host holds another controller key now. Its Failure2 is the only
+    // thing that can end the controller within 2 s: a stalled
+    // re-authentication only rewinds, and keep-alive waits for 2.5 s.
+    let result = c.run_exchange(&bidi_host(KEY_XX00, KEY_XX02, 9));
+    assert!(
+        matches!(result, ExchangeResult::ControllerRejected),
+        "{}",
+        outcome(&result)
+    );
+    assert!(c.closed_within(Duration::from_secs(2)));
 }

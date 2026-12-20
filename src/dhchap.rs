@@ -261,21 +261,14 @@ impl HostAuth {
     /// Reads the nvmetcli `dhchap` attributes of a host entry.
     ///
     /// Format errors (a bad secret, an unknown hash or group name) are
-    /// `Err`. Settings that are well formed but that the target cannot
-    /// honor yet are not: they come back in [`HostAttrs::unsupported`],
-    /// for the caller to refuse where the host would be challenged.
+    /// `Err`. A setting that is well formed but that the target does not
+    /// honor, a `ctrl_key` without a `key`, is not: it comes back in
+    /// [`HostAttrs::unsupported`], for the caller to refuse where the host
+    /// would be challenged.
     pub fn from_attrs(attrs: &BTreeMap<String, String>) -> Result<HostAttrs, String> {
         let auth = HostAuth::default().with_attrs(attrs)?;
-        let unsupported = if auth.ctrl_key.is_some() && auth.key.is_none() {
-            Some("dhchap ctrl_key without key".to_owned())
-        } else if auth.ctrl_key.is_some() {
-            Some(
-                "dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)"
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
+        let unsupported = (auth.ctrl_key.is_some() && auth.key.is_none())
+            .then(|| "dhchap ctrl_key without key".to_owned());
         Ok(HostAttrs { auth, unsupported })
     }
 }
@@ -286,7 +279,7 @@ pub struct HostAttrs {
     /// The host's settings; a keyless entry still carries its hash and
     /// group.
     pub auth: HostAuth,
-    /// Why the target cannot honor the entry yet, if so. Refuse it only
+    /// Why the target does not honor the entry, if so. Refuse it only
     /// where the host would be challenged.
     pub unsupported: Option<String>,
 }
@@ -589,7 +582,7 @@ mod tests {
         let k = auth(&[("hash", "hmac(sha384)"), ("dhgroup", "ffdhe3072")]);
         assert!(k.key.is_none());
         assert_eq!((k.hash, k.dhgroup), (HashId::Sha384, DhGroup::Ffdhe3072));
-        // Not supported yet: parsed, and reported for the caller to scope.
+        // Refused: parsed, and reported for the caller to scope.
         let unsupported = |p: &[(&str, &str)]| {
             HostAuth::from_attrs(&attrs(p))
                 .unwrap()
@@ -597,7 +590,6 @@ mod tests {
                 .unwrap()
         };
         assert!(unsupported(&[("ctrl_key", XX00)]).contains("ctrl_key without key"));
-        assert!(unsupported(&[("key", XX00), ("ctrl_key", XX01)]).contains("issue #4"));
         // No key: nvmet does not challenge, so the group asks for nothing.
         assert!(
             HostAuth::from_attrs(&attrs(&[("dhgroup", "ffdhe2048")]))
@@ -638,6 +630,19 @@ mod tests {
             );
             assert_eq!(Some(attrs.auth.dhgroup), DhGroup::from_name(name));
         }
+    }
+
+    #[test]
+    fn ctrl_key_with_key_loads() {
+        let attrs = HostAuth::from_attrs(&attrs_of(&[("key", XX00), ("ctrl_key", XX01)])).unwrap();
+        assert!(attrs.unsupported.is_none(), "{:?}", attrs.unsupported);
+        assert!(attrs.auth.key.is_some() && attrs.auth.ctrl_key.is_some());
+        // The lone ctrl_key is the one setting left to refuse.
+        let lone = HostAuth::from_attrs(&attrs_of(&[("ctrl_key", XX01)])).unwrap();
+        assert_eq!(
+            lone.unsupported.as_deref(),
+            Some("dhchap ctrl_key without key")
+        );
     }
 
     fn attrs_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
