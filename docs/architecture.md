@@ -423,8 +423,9 @@ groups. They are refused at config load, but only for a host this
 process would challenge: one linked by `allowed_hosts` to a served
 subsystem with `allow_any_host` off. A `ctrl_key` without `key` is
 refused the same way. Format errors are refused for every host entry.
-Re-authentication that reloads a changed key, and AUTH commands on IO
-queues (which get INVALID_FIELD|DNR), are also issue #4.
+Re-authentication reloads the host's current settings from the port's
+table at each Negotiate (`SET_HOST_DHCHAP` changes them). AUTH commands
+on IO queues get INVALID_FIELD|DNR.
 
 **Queue teardown order** (like nvmet's `percpu_ref`):
 
@@ -499,6 +500,7 @@ The pool itself is the library's (library spec §8). How NVMe uses it:
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | change at run time. Connected hosts get a notification for the edited subsystem and rescan without reconnecting |
 | `LIST_NAMESPACE` | namespaces per subsystem |
 | `LIST_CONTROLLER` | live controllers: queues, thread ids, the live KATO, namespaces |
+| `SET_HOST_DHCHAP` | changes a host's key, controller key, hash or DH group in the port's host table. Connect and every Negotiate read the table, so re-authentication uses the new settings; the reply and the log carry no secrets |
 | `GET_STATS` | the library's, plus `controllers`, `controller_info` and `subsystems`. Each queue reports its owner under `cntlid` |
 
 The operations are the `ctl` module (`NvmeCtl`, built by

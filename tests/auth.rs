@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use common::{
     Client, ExchangeResult, HOST_S2, HOSTNQN, HostExchange, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03,
-    NQN, acl_target, auth_cmd, auth_target, connect_cqe, controller_r2, ctrl_key_target,
-    failure_of, group_target, host_r1, host_reply, hosts_target, negotiate_msg, open_keyed_target,
-    r2_of, reply_msg, reply_msg_dh, reply_to, success2_msg,
+    NQN, acl_target, auth_cmd, auth_target, auth_target_with_ctl, connect_cqe, controller_r2, ctl,
+    ctrl_key_target, failure_of, group_target, host_r1, host_reply, negotiate_msg,
+    open_keyed_target, r2_of, reply_msg, reply_msg_dh, reply_to, success2_msg,
 };
 use iotgt_nvme::dhchap::{HashId, HostAuth};
 use iotgt_nvme::fabrics::fctype;
@@ -461,35 +461,57 @@ fn ffdhe_work_does_not_hold_up_other_controllers() {
 
 #[test]
 fn disconnect_during_dh_work_leaves_the_target_serving() {
-    // Review Focus 2: a host that leaves while its DH work runs. The late
-    // result is dropped, and the next host authenticates.
+    // Review Focus 2: a host that leaves while its DH work runs. Its
+    // controller is torn down once the job is done, the late result is
+    // dropped, and the next host authenticates.
     const SLOW_HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-555555555555";
     let host = |group| {
         let mut auth = HostAuth::new(KEY_XX00, HashId::Sha256).unwrap();
         auth.dhgroup = group;
         Arc::new(auth)
     };
-    let addr = hosts_target(
+    let (addr, socket) = auth_target_with_ctl(
         [
             (SLOW_HOST.to_owned(), host(DhGroup::Ffdhe8192)),
             (HOSTNQN.to_owned(), host(DhGroup::Ffdhe2048)),
         ]
         .into(),
     );
+    // The slow host's controllers in `LIST_CONTROLLER`.
+    let slow_controllers = || {
+        let resp = ctl(&socket, r#"{"op":"LIST_CONTROLLER"}"#);
+        resp["data"]["controllers"]
+            .as_array()
+            .expect("a controller list")
+            .iter()
+            .filter(|c| c["hostnqn"] == SLOW_HOST)
+            .count()
+    };
     let mut slow = Client::handshake(addr, false, false);
     let cqe = slow.connect_admin_as(SLOW_HOST, 1);
     assert_eq!(st(&cqe), status::SUCCESS);
     assert_ne!(cqe.result.get() & fabrics::CONNECT_ATR, 0, "ATR");
+    assert_eq!(slow_controllers(), 1);
     send_ok(&mut slow, &negotiate_msg(7, 0, &HASHES, &GROUPS));
     slow.send_capsule(&auth_receive_sqe(0x21), &[]);
     drop(slow);
-    std::thread::sleep(Duration::from_millis(50));
+    // Gone well within the teardown budget (10 s): a job that never ends,
+    // or a controller that is never retired, fails here.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while slow_controllers() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slow host's controller is still there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (mut c, _) = keyed_admin(addr);
     let (challenge, _) = c.authenticate(KEY_XX00, 7);
     let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
     assert_eq!(ch.dhgid, auth::DHGROUP_FFDHE2048);
     c.enable_controller(2);
     c.identify(spec::cns::CONTROLLER, 0, 3);
+    let _ = std::fs::remove_file(&socket);
 }
 
 #[test]
@@ -1234,4 +1256,197 @@ fn reauthentication_with_a_controller_challenge() {
         outcome(&result)
     );
     assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+/// A target whose only host is [`HOSTNQN`] with `key` on SHA-256 and the
+/// NULL group, and its control socket.
+fn ctl_target(key: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf) {
+    let auth = match key {
+        Some(key) => HostAuth::new(key, HashId::Sha256).expect("test key"),
+        None => HostAuth::default(),
+    };
+    auth_target_with_ctl([(HOSTNQN.to_owned(), Arc::new(auth))].into())
+}
+
+/// `SET_HOST_DHCHAP` for [`HOSTNQN`] with the string fields `fields`.
+fn set_host(socket: &std::path::Path, fields: serde_json::Value) -> serde_json::Value {
+    let mut request = serde_json::json!({ "op": "SET_HOST_DHCHAP", "hostnqn": HOSTNQN });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    ctl(socket, &request.to_string())
+}
+
+#[test]
+fn set_host_dhchap_reports_state_without_keys() {
+    let (_, socket) = ctl_target(Some(KEY_XX00));
+    let reply = set_host(
+        &socket,
+        serde_json::json!({ "key": KEY_XX01, "ctrl_key": KEY_XX02 }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["data"],
+        serde_json::json!({
+            "hostnqn": HOSTNQN,
+            "key": true,
+            "ctrl_key": true,
+            "hash": "hmac(sha256)",
+            "dhgroup": "null",
+        })
+    );
+    assert!(!reply.to_string().contains("DHHC"), "{reply}");
+}
+
+#[test]
+fn set_host_dhchap_refuses_bad_values_and_changes_nothing() {
+    let (addr, socket) = ctl_target(Some(KEY_XX00));
+    let bad_crc = KEY_XX01.replacen(":S05+", ":S06+", 1);
+    let other = "nqn.2014-08.org.nvmexpress:uuid:ffffffff-0000-0000-0000-000000000000";
+    // (request fields, field the message names, request value it must not echo)
+    let cases = [
+        (serde_json::json!({ "key": bad_crc }), "key", "S06+"),
+        (serde_json::json!({ "hash": "hmac(md5)" }), "hash", "md5"),
+        (
+            serde_json::json!({ "dhgroup": "ffdhe1024" }),
+            "dhgroup",
+            "1024",
+        ),
+        (
+            serde_json::json!({ "key": "", "ctrl_key": KEY_XX02 }),
+            "ctrl_key",
+            "DHHC",
+        ),
+        (
+            serde_json::json!({ "key": KEY_XX01, "hash": "hmac(md5)" }),
+            "hash",
+            "DHHC",
+        ),
+    ];
+    for (fields, name, value) in cases {
+        let reply = set_host(&socket, fields.clone());
+        assert_eq!(reply["ok"], false, "{fields}: {reply}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(name), "{name}: {error}");
+        assert!(!error.contains(value), "{name} echoed {value}: {error}");
+        assert!(!error.contains("DHHC"), "{error}");
+    }
+    let reply = ctl(
+        &socket,
+        &serde_json::json!({ "op": "SET_HOST_DHCHAP", "hostnqn": other, "key": KEY_XX01 })
+            .to_string(),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(!reply.to_string().contains("DHHC"), "{reply}");
+    // The key is still the original.
+    let (mut c, _) = keyed_admin(addr);
+    c.authenticate(KEY_XX00, 7);
+}
+
+#[test]
+fn set_host_dhchap_parse_errors_echo_nothing() {
+    let (_, socket) = ctl_target(Some(KEY_XX00));
+    let fixed = r#"bad request: SET_HOST_DHCHAP takes "hostnqn" and optional strings "key", "ctrl_key", "hash" and "dhgroup""#;
+    for fields in [
+        serde_json::json!({ "key": [KEY_XX01] }),
+        serde_json::json!({ "keyy": KEY_XX01 }),
+    ] {
+        let reply = set_host(&socket, fields.clone());
+        assert_eq!(reply["ok"], false, "{fields}: {reply}");
+        assert_eq!(reply["error"], fixed, "{fields}");
+    }
+}
+
+#[test]
+fn reauthentication_uses_the_new_key_hash_and_group() {
+    let (addr, socket) = ctl_target(Some(KEY_XX00));
+    let mut c = keyed_admin_kato_1s(addr);
+    c.run_exchange(&linux_host(KEY_XX00, 7));
+    let reply = set_host(
+        &socket,
+        serde_json::json!({ "key": KEY_XX03, "hash": "hmac(sha512)", "dhgroup": "ffdhe2048" }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let result = c.run_exchange(&linux_host(KEY_XX03, 8));
+    let ExchangeResult::Authenticated { challenge, .. } = &result else {
+        panic!("{}", outcome(&result));
+    };
+    let (ch, _) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
+    assert_eq!((ch.hashid, ch.dhgid), (3, 1));
+    // The old key no longer does.
+    let result = c.run_exchange(&linux_host(KEY_XX00, 9));
+    assert!(
+        matches!(result, ExchangeResult::Failure1 { reason: 1 }),
+        "{}",
+        outcome(&result)
+    );
+    assert!(c.closed_within(Duration::from_secs(2)));
+}
+
+#[test]
+fn cleared_key_keeps_the_live_controller_and_frees_new_connects() {
+    let (addr, socket) = ctl_target(Some(KEY_XX00));
+    let mut c = keyed_admin_kato_1s(addr);
+    c.run_exchange(&linux_host(KEY_XX00, 7));
+    let reply = set_host(&socket, serde_json::json!({ "key": "" }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["data"]["key"], false);
+    // The live controller keeps the settings it has.
+    let result = c.run_exchange(&linux_host(KEY_XX00, 8));
+    assert!(
+        matches!(result, ExchangeResult::Authenticated { .. }),
+        "{}",
+        outcome(&result)
+    );
+    let cqe = connect_cqe(addr, NQN);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    assert_eq!(cqe.result.get() & fabrics::CONNECT_ATR, 0);
+}
+
+#[test]
+fn added_key_challenges_the_next_connect() {
+    // A host in the table without a key: admitted by the ACL, not asked.
+    let (addr, socket) = ctl_target(None);
+    let mut live = Client::handshake(addr, false, false);
+    let cqe = live.connect_admin(NQN, 60_000, 1);
+    assert_eq!(cqe.result.get() & fabrics::CONNECT_ATR, 0, "before");
+    live.enable_controller(4);
+    let reply = set_host(&socket, serde_json::json!({ "key": KEY_XX00 }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let cqe = connect_cqe(addr, NQN);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    assert_ne!(cqe.result.get() & fabrics::CONNECT_ATR, 0, "after");
+    assert_eq!(identify_status(&mut live, 5), status::SUCCESS);
+}
+
+#[test]
+fn settings_change_mid_exchange_applies_next_time() {
+    let (addr, socket) = ctl_target(Some(KEY_XX00));
+    let (mut c, _) = keyed_admin(addr);
+    let challenge = negotiate_and_fetch(&mut c, 7);
+    let reply = set_host(&socket, serde_json::json!({ "key": KEY_XX01 }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    // The running exchange finishes with the key it started with.
+    send_ok(&mut c, &reply_to(KEY_XX00, &challenge, 7));
+    let (cqe, success1) = c.auth_receive(4096, 0x23);
+    assert_eq!(st(&cqe), status::SUCCESS);
+    let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+    assert_eq!(s1.auth_id, auth::auth_id::SUCCESS1);
+    // The next Negotiate needs the new one.
+    let challenge = negotiate_and_fetch(&mut c, 8);
+    send_ok(&mut c, &reply_to(KEY_XX00, &challenge, 8));
+    expect_failure1(&mut c, auth::reason::FAILED, 8);
+}
+
+#[test]
+fn set_host_dhchap_trims_like_load() {
+    let (addr, socket) = ctl_target(Some(KEY_XX00));
+    let reply = set_host(
+        &socket,
+        serde_json::json!({ "key": format!("  {KEY_XX01}\n") }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (mut c, _) = keyed_admin(addr);
+    c.authenticate(KEY_XX01, 7);
 }

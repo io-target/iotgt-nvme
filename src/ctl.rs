@@ -1,13 +1,17 @@
 //! NVMe control ops (`ADD_NAMESPACE`, `REMOVE_NAMESPACE`,
-//! `LIST_NAMESPACE`, `LIST_CONTROLLER`) and the NVMe fields of
-//! `GET_STATS`, plugged into the neutral server as [`CtlOps`] (built by
-//! [`crate::target::ctl_ops`]).
+//! `LIST_NAMESPACE`, `LIST_CONTROLLER`, `SET_HOST_DHCHAP`) and the NVMe
+//! fields of `GET_STATS`, plugged into the neutral server as [`CtlOps`]
+//! (built by [`crate::target::ctl_ops`]).
 //!
 //! Namespace mutations go through the subsystem's versioned table (IO
 //! threads pick them up via their generation caches) and nudge
 //! connected controllers' AERs through the `notify` callback (a mailbox
-//! send to the admin thread).
+//! send to the admin thread). `SET_HOST_DHCHAP` replaces a host's entry
+//! in the port's DH-HMAC-CHAP host table, which the next Connect and
+//! Negotiate read. Its secrets reach no reply, error or log line, and
+//! this module's copies of them are zeroed on drop.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::event::CtrlEvent;
@@ -20,6 +24,7 @@ use iotgt::engine::Backend;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
+use zeroize::Zeroizing;
 
 /// NVMe control request (the protocol ops; `GET_STATS` is the server's).
 #[derive(Debug, Deserialize)]
@@ -43,11 +48,41 @@ enum NvmeRequest {
         subsysnqn: Option<String>,
     },
     LIST_CONTROLLER,
+    /// Changes a host's DH-HMAC-CHAP settings; absent fields stay, an empty
+    /// string clears a secret or resets the hash or group.
+    SET_HOST_DHCHAP {
+        hostnqn: String,
+        #[serde(default)]
+        key: Option<Redacted>,
+        #[serde(default)]
+        ctrl_key: Option<Redacted>,
+        #[serde(default)]
+        hash: Option<String>,
+        #[serde(default)]
+        dhgroup: Option<String>,
+    },
 }
+
+/// A request string that may hold a secret: its `Debug` prints nothing of
+/// it, and it is zeroed on drop.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Redacted(Zeroizing<String>);
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// The answer to a `SET_HOST_DHCHAP` that does not parse. Fixed, because
+/// the parser's message can echo a key.
+const SET_HOST_DHCHAP_USAGE: &str = "bad request: SET_HOST_DHCHAP takes \"hostnqn\" and optional strings \"key\", \"ctrl_key\", \"hash\" and \"dhgroup\"";
 
 /// The NVMe side of the control API.
 pub struct NvmeCtl {
-    /// The port model the namespace ops mutate.
+    /// The port model: the namespace ops change its subsystems'
+    /// namespaces, and `SET_HOST_DHCHAP` its host table.
     pub port: Arc<PortConfig<AnyBackend>>,
     /// Live controllers, for `LIST_CONTROLLER` and `GET_STATS`.
     pub registry: Arc<Registry>,
@@ -68,6 +103,7 @@ const OPS: &[&str] = &[
     "REMOVE_NAMESPACE",
     "LIST_NAMESPACE",
     "LIST_CONTROLLER",
+    "SET_HOST_DHCHAP",
 ];
 
 impl CtlOps for NvmeCtl {
@@ -77,6 +113,7 @@ impl CtlOps for NvmeCtl {
         }
         Some(match serde_json::from_value::<NvmeRequest>(request) {
             Ok(request) => self.execute(request),
+            Err(_) if op == "SET_HOST_DHCHAP" => Response::err(SET_HOST_DHCHAP_USAGE),
             Err(err) => Response::err(format!("bad request: {err}")),
         })
     }
@@ -139,8 +176,67 @@ impl NvmeCtl {
         }
     }
 
+    /// `SET_HOST_DHCHAP`: applies the present fields to the host's entry in
+    /// the port's table, all or nothing. Neither the request's values nor
+    /// the secrets reach the reply, an error or the log, and the values
+    /// are zeroed when the request is done.
+    fn set_host_dhchap(
+        &self,
+        hostnqn: &str,
+        fields: [(&str, Option<Zeroizing<String>>); 4],
+    ) -> Response {
+        let names: Vec<&str> = fields
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .map(|(n, _)| *n)
+            .collect();
+        let attrs: BTreeMap<String, Zeroizing<String>> = fields
+            .into_iter()
+            .filter_map(|(n, v)| v.map(|v| (n.to_owned(), v)))
+            .collect();
+        let updated = self.port.hosts.update(hostnqn, |cur| {
+            let new = cur.with_attrs(&attrs)?;
+            if new.ctrl_key.is_some() && new.key.is_none() {
+                return Err("dhchap ctrl_key without key".to_owned());
+            }
+            Ok(new)
+        });
+        match updated {
+            Ok(new) => {
+                info!(
+                    hostnqn,
+                    fields = names.join(","),
+                    "host DH-HMAC-CHAP settings changed"
+                );
+                Response::ok(Some(json!({
+                    "hostnqn": hostnqn,
+                    "key": new.key.is_some(),
+                    "ctrl_key": new.ctrl_key.is_some(),
+                    "hash": new.hash.name(),
+                    "dhgroup": new.dhgroup.name(),
+                })))
+            }
+            Err(err) => Response::err(err),
+        }
+    }
+
     fn execute(&self, request: NvmeRequest) -> Response {
         match request {
+            NvmeRequest::SET_HOST_DHCHAP {
+                hostnqn,
+                key,
+                ctrl_key,
+                hash,
+                dhgroup,
+            } => self.set_host_dhchap(
+                &hostnqn,
+                [
+                    ("key", key.map(|k| k.0)),
+                    ("ctrl_key", ctrl_key.map(|k| k.0)),
+                    ("hash", hash.map(Zeroizing::new)),
+                    ("dhgroup", dhgroup.map(Zeroizing::new)),
+                ],
+            ),
             NvmeRequest::ADD_NAMESPACE {
                 subsysnqn,
                 nsid,
@@ -271,6 +367,18 @@ impl NvmeCtl {
 
 #[cfg(test)]
 mod tests {
+    /// A `SET_HOST_DHCHAP` request's `Debug` shows no secret.
+    #[test]
+    fn set_host_dhchap_debug_hides_secrets() {
+        let request: NvmeRequest = serde_json::from_value(serde_json::json!({
+            "op": "SET_HOST_DHCHAP", "hostnqn": "h",
+            "key": "DHHC-1:00:abc:", "ctrl_key": "DHHC-1:00:def:",
+        }))
+        .unwrap();
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("DHHC") && !shown.contains("abc"), "{shown}");
+    }
+
     use super::{NvmeRequest, OPS};
 
     /// `OPS` and the `NvmeRequest` variants cannot drift: every name in

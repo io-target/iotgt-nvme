@@ -96,8 +96,8 @@ enum Step {
 
 /// One controller's authentication state.
 pub(crate) struct Session {
-    /// The host's settings as they were at Connect (reloading them on
-    /// re-authentication is issue #4).
+    /// The host's settings: as they were at Connect, then as the table
+    /// held them at each Negotiate ([`Session::reload`]).
     host: Arc<HostAuth>,
     /// The host has completed an exchange.
     authenticated: bool,
@@ -241,6 +241,17 @@ impl Session {
         }
     }
 
+    /// Takes the table's current settings for the host, at a Negotiate:
+    /// the exchange then uses them, so a changed key, hash or group applies
+    /// to re-authentication. Settings without a key leave the old ones,
+    /// since a host cleared from the table keeps its live controller
+    /// (research §1.11).
+    fn reload(&mut self, current: Option<Arc<HostAuth>>) {
+        if let Some(current) = current.filter(|c| c.key.is_some()) {
+            self.host = current;
+        }
+    }
+
     /// True while the controller must refuse the host: before it
     /// authenticates, and again once the exchange has failed.
     pub(crate) fn pending(&self) -> bool {
@@ -280,6 +291,7 @@ impl Session {
         msg: &'m [u8],
         hostnqn: &str,
         subsysnqn: &str,
+        current: Option<Arc<HostAuth>>,
     ) -> Option<SecretJob<'m>> {
         let Ok((prefix, _)) = MsgPrefix::ref_from_prefix(msg) else {
             // Not reached: `send` refuses a TL under 8 bytes.
@@ -299,6 +311,7 @@ impl Session {
                 // so re-authentication does not gate the controller.
                 self.t_id = t_id;
                 self.clear_exchange();
+                self.reload(current);
                 match self.negotiate(msg) {
                     Ok((hash, group)) => {
                         self.hash = hash;
@@ -826,11 +839,13 @@ async fn take_host_message<B: Backend>(
     let subsysnqn = subsys.as_deref().map_or("", |s| s.nqn.as_str());
     let hostnqn = nqn_str(&ctx.connect_data.hostnqn);
     let cntlid = admin.cntlid.get();
+    // The table's settings now; a Negotiate takes them ([`Session::reload`]).
+    let current = ctx.port.hosts.get(hostnqn);
     let job = {
         let mut auth = admin.auth.borrow_mut();
         let session = auth.as_mut().ok_or(INVALID)?;
         let was_pending = session.pending();
-        let job = session.accept(cntlid, &msg, hostnqn, subsysnqn);
+        let job = session.accept(cntlid, &msg, hostnqn, subsysnqn, current);
         if job.is_none() {
             session.arm(Instant::now(), auth_timeout(admin));
             mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
@@ -1181,7 +1196,10 @@ mod tests {
             let mut s = session(Instant::now(), Duration::from_secs(60));
             s.t_id = 7;
             s.step = Step::Busy(1);
-            assert!(s.accept(1, &msg, "h", "s").is_none(), "{what}: no job");
+            assert!(
+                s.accept(1, &msg, "h", "s", None).is_none(),
+                "{what}: no job"
+            );
             assert!(s.failed && s.pending(), "{what}");
             assert_eq!(s.reason, reason::INCORRECT_MESSAGE, "{what}");
             assert!(!s.owns_job(1), "{what}");
@@ -1223,7 +1241,7 @@ mod tests {
         let t0 = Instant::now();
         // A session that works: the Negotiate leads to a job.
         let mut s = ffdhe_session(t0);
-        assert!(s.accept(1, &negotiate_msg(7), "h", "s").is_none());
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
         assert!(matches!(
             s.respond(1, 4096, "h", "s"),
             Ok(Answer::KeyPair { job: 1, .. })
@@ -1238,10 +1256,10 @@ mod tests {
             ));
             let mut reply = ReplyHeader::new_zeroed();
             (reply.auth_type, reply.auth_id) = (auth_type::DHCHAP, auth_id::REPLY);
-            assert!(s.accept(1, reply.as_bytes(), "h", "s").is_none());
+            assert!(s.accept(1, reply.as_bytes(), "h", "s", None).is_none());
         };
         let failure1_delivered = |s: &mut Session| {
-            s.accept(1, &negotiate_msg(7)[..40], "h", "s");
+            s.accept(1, &negotiate_msg(7)[..40], "h", "s", None);
             assert!(is_failure1(s.respond(1, 4096, "h", "s")));
         };
         let deadline = |s: &mut Session| {
@@ -1262,12 +1280,15 @@ mod tests {
         ];
         for (what, fail) in ways {
             let mut s = ffdhe_session(t0);
-            s.accept(1, &negotiate_msg(7), "h", "s");
+            s.accept(1, &negotiate_msg(7), "h", "s", None);
             fail(&mut s);
             assert!(s.failed, "{what}");
             let jobs = s.jobs;
             // A Negotiate does not bring the failed session back...
-            assert!(s.accept(1, &negotiate_msg(8), "h", "s").is_none(), "{what}");
+            assert!(
+                s.accept(1, &negotiate_msg(8), "h", "s", None).is_none(),
+                "{what}"
+            );
             assert!(s.failed, "{what}");
             // ...so the next AUTH_RECEIVE answers its Failure1, no job.
             assert!(is_failure1(s.respond(1, 4096, "h", "s")), "{what}");
@@ -1352,7 +1373,7 @@ mod tests {
         host.ctrl_key = Some(dhchap::Secret::parse(CTRL_KEY).expect("test ctrl key"));
         let mut s = Session::new(Arc::new(host), t0, Duration::from_secs(60));
         s.authenticated = authenticated;
-        assert!(s.accept(1, &negotiate_msg(t_id), "h", "s").is_none());
+        assert!(s.accept(1, &negotiate_msg(t_id), "h", "s", None).is_none());
         let Ok(Answer::Message(challenge)) = s.respond(1, 4096, "h", "s") else {
             panic!("a Challenge");
         };
@@ -1379,7 +1400,7 @@ mod tests {
         let mut reply = hdr.as_bytes().to_vec();
         reply.extend_from_slice(&r1);
         reply.extend_from_slice(&[0xC2; 32]);
-        assert!(s.accept(1, &reply, "h", "s").is_none());
+        assert!(s.accept(1, &reply, "h", "s", None).is_none());
         s
     }
 
@@ -1428,14 +1449,14 @@ mod tests {
             success2.t_id.set(8);
             let mut refused = session_after_host_challenge(t0, 7, authenticated);
             assert!(refused.respond(1, 4096, "h", "s").is_ok());
-            refused.accept(1, success2.as_bytes(), "h", "s");
+            refused.accept(1, success2.as_bytes(), "h", "s", None);
             assert_eq!(
                 (refused.step, refused.reason, refused.authenticated),
                 (Step::Failure1, reason::INCORRECT_PAYLOAD, authenticated)
             );
             // ...and the right one ends the exchange.
             success2.t_id.set(7);
-            assert!(s.accept(1, success2.as_bytes(), "h", "s").is_none());
+            assert!(s.accept(1, success2.as_bytes(), "h", "s", None).is_none());
             assert!(s.authenticated && !s.success2_due && !s.pending());
             assert_eq!((s.step, s.deadline), (Step::Success2, None));
         }
@@ -1462,5 +1483,200 @@ mod tests {
             s.arm(later, timeout);
             assert_eq!(s.deadline, Some(t0), "{step:?}");
         }
+    }
+
+    /// What `f` logs on this thread, as the fmt subscriber prints it.
+    fn logged(f: impl FnOnce()) -> String {
+        /// A writer into a shared buffer.
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// A host Failure2 in transaction 7, reason FAILED.
+    fn host_failure2() -> Failure {
+        let mut failure2 = Failure::new_zeroed();
+        (failure2.auth_type, failure2.auth_id) = (auth_type::COMMON, auth_id::FAILURE2);
+        failure2.t_id.set(7);
+        (failure2.rescode, failure2.rescode_exp) = (auth::RESCODE_FAILED, reason::FAILED);
+        failure2
+    }
+
+    #[test]
+    fn host_failure2_is_logged_with_its_reason() {
+        let t0 = Instant::now();
+        // After Success1 with R2: the host rejected the controller's
+        // response, as when the two sides hold different controller keys.
+        let mut s = session_after_host_challenge(t0, 7, false);
+        assert!(matches!(
+            s.respond(1, 4096, "h", "s"),
+            Ok(Answer::Message(_))
+        ));
+        let log = logged(|| {
+            assert!(
+                s.accept(1, host_failure2().as_bytes(), "h", "s", None)
+                    .is_none()
+            )
+        });
+        assert!(
+            log.contains("host rejected the controller's response"),
+            "{log}"
+        );
+        assert!(log.contains("rescode_exp=1"), "{log}");
+        assert!(
+            !log.contains("out of turn") && !log.contains("DHHC"),
+            "{log}"
+        );
+        // The session fails as for a message out of turn.
+        assert!(s.failed && s.pending());
+        assert_eq!(
+            (s.step, s.reason),
+            (Step::Failure2, reason::INCORRECT_MESSAGE)
+        );
+
+        // After the Challenge: the host gave up on the exchange.
+        let mut s = session(t0, Duration::from_secs(60));
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
+        assert!(matches!(
+            s.respond(1, 4096, "h", "s"),
+            Ok(Answer::Message(_))
+        ));
+        let log = logged(|| {
+            assert!(
+                s.accept(1, host_failure2().as_bytes(), "h", "s", None)
+                    .is_none()
+            )
+        });
+        assert!(log.contains("host rejected the exchange"), "{log}");
+        assert!(
+            log.contains("rescode_exp=1") && log.contains("step=Reply"),
+            "{log}"
+        );
+        assert!(s.failed && s.step == Step::Failure2);
+    }
+
+    #[test]
+    fn short_al_is_refused_before_any_dh_work() {
+        // Review Focus 3: an AL that cannot hold the Challenge's DH value
+        // is refused before the key pair's job, and the step stays.
+        let mut s = ffdhe_session(Instant::now());
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
+        let full = size_of::<ChallengeHeader>() + 32 + DhGroup::Ffdhe8192.prime_len();
+        for al in [16 + 32, full - 1] {
+            assert!(
+                matches!(s.respond(1, al, "h", "s"), Err(status::INTERNAL)),
+                "al {al}"
+            );
+            assert_eq!((s.jobs, s.step), (0, Step::Challenge), "al {al}");
+        }
+        // An AL that holds it starts the job.
+        assert!(matches!(
+            s.respond(1, full, "h", "s"),
+            Ok(Answer::KeyPair { job: 1, .. })
+        ));
+    }
+
+    /// An ffdhe2048 session for `KEY` waiting for the Reply in transaction
+    /// 7, its key pair drawn.
+    fn ffdhe2048_session_at_reply() -> Session {
+        let mut host = HostAuth::new(KEY, HashId::Sha256).expect("test key");
+        host.dhgroup = DhGroup::Ffdhe2048;
+        let mut s = Session::new(Arc::new(host), Instant::now(), Duration::from_secs(60));
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
+        let Ok(Answer::KeyPair { job, group }) = s.respond(1, 4096, "h", "s") else {
+            panic!("a key pair job");
+        };
+        assert!(s.owns_job(job));
+        assert!(
+            s.finish_challenge(1, 4096, Ok(DhKeyPair::generate(group)))
+                .is_ok()
+        );
+        assert_eq!(s.step, Step::Reply);
+        s
+    }
+
+    #[test]
+    fn bad_dh_value_is_refused_before_hl_and_any_dh_work() {
+        // Check order: the host's DH value (DHGROUP_UNUSABLE) before `hl`
+        // (FAILED), both before the shared secret's job.
+        let p_size = DhGroup::Ffdhe2048.prime_len();
+        for hl in [48u8, 32] {
+            let mut s = ffdhe2048_session_at_reply();
+            let jobs = s.jobs;
+            let mut hdr = ReplyHeader::new_zeroed();
+            (hdr.auth_type, hdr.auth_id) = (auth_type::DHCHAP, auth_id::REPLY);
+            hdr.t_id.set(7);
+            hdr.hl = hl;
+            hdr.dhvlen.set(u16::try_from(p_size).unwrap());
+            let mut reply = hdr.as_bytes().to_vec();
+            // R1 and C2, then a DH value of 0, outside 1 < g^x < p - 1.
+            reply.resize(reply.len() + 2 * usize::from(hl) + p_size, 0);
+            assert!(
+                s.accept(1, &reply, "h", "s", None).is_none(),
+                "hl {hl}: no job"
+            );
+            assert_eq!(
+                (s.step, s.reason, s.jobs),
+                (Step::Failure1, reason::DHGROUP_UNUSABLE, jobs),
+                "hl {hl}"
+            );
+        }
+    }
+
+    /// The offload's answer when its pool is full.
+    fn pool_busy<T>() -> JobResult<T> {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "offload pool busy",
+        ))
+    }
+
+    #[test]
+    fn offload_refusal_is_internal_at_the_challenge_and_the_reply() {
+        // AUTH_RECEIVE: INTERNAL, back at the Challenge, nothing failed.
+        let mut s = ffdhe_session(Instant::now());
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
+        let Ok(Answer::KeyPair { job, .. }) = s.respond(1, 4096, "h", "s") else {
+            panic!("a key pair job");
+        };
+        assert!(s.owns_job(job));
+        assert!(matches!(
+            s.finish_challenge(1, 4096, pool_busy()),
+            Err(status::INTERNAL)
+        ));
+        assert_eq!(s.step, Step::Challenge);
+        assert!(!s.failed);
+        // Reply: INTERNAL for the AUTH_SEND, which the host retries, not a
+        // Failure1 it would take as a rejected key. The key pair went
+        // with the job, so the session cannot go on.
+        let mut s = ffdhe2048_session_at_reply();
+        s.start_job();
+        let reply = Reply {
+            response: &[0; 32],
+            dh_value: &[],
+            host_challenge: None,
+        };
+        assert_eq!(
+            s.finish_reply(1, pool_busy(), &reply, "h", "s"),
+            Err(status::INTERNAL)
+        );
+        assert_eq!(s.step, Step::Failure1);
     }
 }
