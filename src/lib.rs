@@ -40,6 +40,7 @@ pub mod dispatch;
 pub mod event;
 pub mod fabrics;
 pub mod fabrics_exec;
+pub mod ffdhe;
 pub mod identify;
 pub mod io;
 pub mod liveness;
