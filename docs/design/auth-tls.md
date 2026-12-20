@@ -1,0 +1,501 @@
+# Auth and TLS: design
+
+Status: approved, 2026-12-20. Tracks
+[issue #1](https://github.com/io-target/iotgt-nvme/issues/1) and its
+sub-issues #3 to #7 (issue #2, failing closed, is done). The facts this
+design rests on are in [auth-tls-research.md](auth-tls-research.md),
+cited here as "research §N" or by finding id (auth-08, tls-15, ...).
+
+## 1. Intent
+
+iotgt mirrors kernel nvmet, and DH-HMAC-CHAP and TLS are the largest
+gap left (gap #1 in `docs/nvmet-gap-analysis.md`). Since issue #2,
+iotgt refuses any configuration that asks for them rather than serving
+it insecurely. This work removes those refusals by implementing the
+features, so iotgt can stand in for kernel nvmet in setups that need
+in-band authentication or TLS. It must work with the stock Linux host,
+nvme-cli and tlshd, with no changes on the host side.
+
+## 2. Goals, non-goals, anti-goals
+
+Goals:
+
+- DH-HMAC-CHAP on NVMe/TCP and NVMe/RDMA: host authentication with
+  hash only (issue #3), then FFDHE groups, controller (bidirectional)
+  authentication and re-authentication (issue #4).
+- TLS 1.3 with a pre-shared key on NVMe/TCP, both "TLS required" and
+  "TLS or plaintext" ports (issue #6), on kTLS (proved first by the
+  issue #5 spike).
+- Secure concatenation (issue #7).
+- The Linux host sees the same results, statuses and dmesg lines as
+  with kernel nvmet for every case in research §4.4, except where
+  section 5.3 lists a deliberate difference.
+- Every configuration iotgt cannot serve securely is still refused at
+  startup.
+
+Non-goals:
+
+- A userspace TLS record layer. TLS is kTLS only: no fallback when the
+  kernel cannot do kTLS.
+- TLS 1.2, certificates, and cipher suites other than
+  TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384.
+- TLS KeyUpdate. A KeyUpdate ends the connection, as in nvmet. See
+  "Known limits" below.
+- Zero-copy sends on TLS connections (kTLS rejects them, tls-20).
+- Writing keys into any kernel keyring. iotgt only reads PSKs.
+- Writing changed DH-HMAC-CHAP settings back to the config file. A
+  control-socket change affects only the running target, like
+  `ADD_NAMESPACE` today (6.6).
+- Getting nvmetcli to save the `dhchap` host attributes (nvmetcli 0.8
+  cannot). Configs that use them are written by hand or by tests.
+
+Anti-goals (a failure even if everything else works):
+
+- Any path that serves plaintext or unauthenticated traffic when the
+  configuration asks for TLS or authentication: a silent downgrade.
+- TLS or authentication work on the IO fast path. The queue threads'
+  zero-allocation, no-lock rules (CLAUDE.md, library invariants) hold
+  for TLS connections too.
+- A secret, key or PSK in a log line, error message, panic message or
+  control-socket reply.
+- A difference from nvmet that the Linux host can observe and that
+  section 5.3 does not list.
+
+Known limits, shared with kernel nvmet:
+
+- With no KeyUpdate, one TLS key protects a whole connection. RFC 8446
+  §5.5 limits AES-GCM to about 2^24.5 full-size records per key (about
+  380 GB). Neither nvmet nor the Linux host rekeys, and the Linux host
+  fails on a KeyUpdate it receives (tls-12), so iotgt cannot rekey
+  either. s2n-tls documents the same limit for its kTLS mode.
+- A TLS port needs the kernel `tls` module.
+
+## 3. Constraints
+
+- **MSRV goes from 1.88 to 1.91**, for s2n-tls 0.3.50 (crates-50).
+  Change `rust-version` in `Cargo.toml`, the CI job "MSRV (1.88)
+  check" (`.github/workflows/ci.yml:37-49`) and the MSRV line in
+  `CLAUDE.md`.
+- **Linux stays at 6.11 or later.** TLS 1.3 rekey would need 6.14
+  (s2n-tls `ktls.h`), but this design does not rekey.
+- **TLS is a cargo feature, `tls`, on by default**, like `rdma`.
+  s2n-tls builds C code (s2n and AWS-LC), and
+  `cargo build --no-default-features` must keep working without it.
+  Built without `tls`, a `tsas = tls1.3` port is still refused, as
+  today. DH-HMAC-CHAP is pure Rust and always built.
+- **The codec stays sans-IO.** The new DH-HMAC-CHAP message codec is
+  pure parsing and encoding, and goes in the list that
+  `tests/layering.rs` scans.
+- **Protocol behaviour mirrors nvmet** except where section 5.3 says
+  otherwise. Errors become NVMe statuses or closed connections, never
+  panics.
+- **Reading the default keyring needs root.** The kernel's `.nvme`
+  keyring and the keys nvme-cli puts in it can be read only by a
+  process with fsuid 0. No capability overrides that, and nobody can
+  change the keyring's permissions (`drivers/nvme/common/keyring.c:260-264`,
+  `security/keys/key.c:1007-1017`, `security/keys/permission.c:54,82`).
+
+## 4. Approaches considered
+
+### TLS library (decided by the user: s2n-tls)
+
+| Library | For | Against |
+|---|---|---|
+| **s2n-tls** (picked) | Server external-PSK API (`psk::Builder`, `append_psk`); kTLS for TLS 1.3 with AES-128-GCM and AES-256-GCM, exactly the NVMe suites; reads one record at a time by default, and its kTLS switch fails instead of losing buffered bytes | MSRV 1.91; the safe Rust API does not wrap `s2n_connection_ktls_enable_send/recv`, so two calls go through `s2n-tls-sys`; builds C |
+| rustls | Pure Rust, secret export for kTLS | No server external PSK in any release; the draft PR accepts only RFC 9258 imported identities, which tlshd does not send (crates-01, crates-03) |
+| openssl | TLS 1.3 PSK server works today | SHA-384 PSKs need hand-written FFI; its kTLS is unreachable through `SslStream`; secrets only via the keylog callback (crates-10, crates-11, crates-27) |
+| GnuTLS bindings | Same library as tlshd | LGPL, brand new or unmaintained, no kTLS or secret export (crates-12) |
+
+If the issue #5 spike finds s2n-tls unusable, the fallback is the
+openssl crate with hand-written FFI for the SHA-384 PSK callback and
+kTLS installed from the keylog secrets. The spike's decision record
+must say so before any TLS code lands.
+
+### Record layer (decided by the user: kTLS only)
+
+- **kTLS** (picked): the TLS library does only the handshake. The
+  kernel then encrypts and decrypts, so io_uring receives and sends on
+  the queue thread see plaintext through the socket's own
+  `recvmsg`/`sendmsg` (tls-14). The queue-thread code does not change.
+- A userspace record layer would put a TLS library and its buffers on
+  the IO path, against the zero-allocation rule.
+
+### Where the handshake runs
+
+- **The control thread** (picked), inside the TCP transport's
+  per-connection `handshake` (`src/tcp/transport.rs:64`), before the
+  ICReq. That code already runs per connection on Tokio and allocates
+  freely.
+- On the queue thread: it would allocate on the IO thread, and s2n
+  must own the socket while it switches it to kTLS.
+
+### Where TLS PSKs come from (decided by the user: B)
+
+- A. The `.nvme` keyring only: the same as nvmet, but always needs root.
+- **B. A keyring named by the new `--tls-keyring` option, default
+  `.nvme`** (picked). Run as root, it works like nvmet. Run as another
+  user, the admin inserts the same keys into a keyring that user owns
+  (`nvme gen-tls-key --insert --keyring <name>`). Either way iotgt
+  reads the exact bytes nvme-cli derived, so it never reimplements
+  nvme-cli's key derivation (research open question 18).
+- C. PSKs in the config file: iotgt would have to reproduce nvme-cli's
+  derivation exactly, and the file's permissions would be the only
+  protection.
+
+### Where DH-HMAC-CHAP secrets come from (Claude's call)
+
+- **The config file per host at startup, plus a control-socket
+  operation for changes while running** (picked). At startup:
+  `hosts[].dhchap`, which `src/nvmet.rs` already reads, with nvmet's
+  four attributes, names and value syntax, so a test can set up both
+  targets from one description. While running: `SET_HOST_DHCHAP`, the
+  equivalent of writing nvmet's configfs attributes. It follows the
+  existing `ADD_NAMESPACE` pattern. Issue #4 needs it, because
+  re-authentication after a secret change is one of its acceptance
+  tests, and blktests nvme/045 also changes the target's hash and group
+  between re-authentications (research §1.11, §4.6).
+- Re-reading the config file on every Negotiate, as nvmet re-reads
+  configfs: file IO and parsing on the admin thread, and editing the
+  file would change a live target without any explicit step.
+- Separate secret files: more moving parts for no gain.
+
+## 5. Decisions
+
+### 5.1 Made by the user
+
+| Decision | Choice |
+|---|---|
+| TLS library | s2n-tls, with MSRV raised to 1.91 |
+| Record layer | kTLS only |
+| PSK store | the keyring named by `--tls-keyring`, default `.nvme` |
+| `tsas = tls1.3` with `treq = not required` before TLS exists | refuse to start (issue #2, done) |
+
+### 5.2 Claude's calls, for review
+
+The rule: match nvmet wherever the Linux host can observe the
+difference, and do the more correct thing where it cannot.
+
+| Topic (research §6) | Choice |
+|---|---|
+| Secrets (6.1) | config `hosts[].dhchap` at startup; `SET_HOST_DHCHAP` on the control socket while running, effective at the next admin-queue Negotiate, as nvmet |
+| How exact the TLS failure results must be | the host's outcome must match nvmet: the connect fails or succeeds, and the host retries or gives up, the same way. The exact errno and dmesg text on a failed handshake may differ. Each difference found becomes a row in 5.3, not a reason to change library (6.10, issue #5) |
+| Queues that authenticate (6.9) | admin queue only, as nvmet; IO queues are blocked until then because CC.EN cannot be set |
+| Non-data TLS records (6.15) | end the connection (plain RECV gets -EIO, tls-15) |
+| Send flags and records (6.16) | keep iotgt's current batched SENDMSG; each send closes a record |
+| close_notify on teardown (6.17) | none, as nvmet |
+| DH-HMAC-CHAP on a TLS queue (6.18) | not asked for, as nvmet: no ATR when the queue has TLS |
+| Secure concatenation before issue #7 (6.19) | non-zero SC_C answered with CONCAT_MISMATCH |
+
+### 5.3 Deliberate differences from nvmet
+
+A Linux host using nvme-cli's defaults behaves the same against
+either choice in each case. Where a non-default setup can tell the
+difference, the row says so.
+
+| Topic | nvmet | iotgt | Why |
+|---|---|---|---|
+| DH group (6.8) | keeps the configured group even if the host did not offer it (auth-08) | configured group if offered, else DHGROUP_UNUSABLE | nvmet's choice can pick a group the host never offered |
+| Stalled exchange (6.10) | the timer only rewinds the step to NEGOTIATE (auth-25) | the timer fails the controller | otherwise a half-authenticated controller lives forever |
+| DH key pair (6.11) | one per controller, reused | fresh per exchange | ephemeral as the spec intends, and no key pair state to keep; exchanges happen only at connect and re-auth |
+| Failure quirks (6.12) | Success1 build failure not fatal; reload failure reported late (auth-17, auth-35, auth-36) | same in-band Failure1/Failure2 reporting without the quirks | quirks are accidents of nvmet's code |
+| Plaintext detection on a "not required" port (6.13) | blocking 8-byte MSG_PEEK; a short peek or an error falls back to plaintext (tls-05) | wait for 8 bytes with a deadline; an error or timeout closes | a short first segment must not downgrade the port |
+| PSK identity NQN (6.14) | not checked (tls-35) | the hostnqn in the identity must equal the Connect's; otherwise the Connect fails with CONNECT_INVALID_HOST\|DNR. The subsysnqn is not compared | access lists are by host NQN, so without this a host holding any valid PSK can claim another host's NQN. One PSK reused for several subsystems or for discovery still works. A host that uses a PSK made for a different host NQN (`--tls-key`) is refused, where nvmet accepts it |
+| `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup (already so since issue #2's PR) | a key that silently does nothing looks like protection |
+
+## 6. Design
+
+### 6.1 Configuration
+
+**Hosts.** A `hosts[]` entry may carry a `dhchap` object, with nvmet's
+attribute names and value syntax (research §1.12):
+
+```json
+"hosts": [
+  { "nqn": "nqn.2014-08.org.nvmexpress:uuid:...",
+    "dhchap": { "key": "DHHC-1:00:...:", "ctrl_key": "DHHC-1:01:...:",
+                "hash": "hmac(sha384)", "dhgroup": "ffdhe3072" } }
+]
+```
+
+- Defaults as nvmet: `hash` = `hmac(sha256)`, `dhgroup` = `null`. An
+  empty string means unset, as configfs shows it.
+- Checked at load, and any failure refuses to start: the DHHC-1 format
+  and CRC (research §1.7), hash and group names, and `ctrl_key`
+  without `key`.
+- While only issue #3 has landed, `ctrl_key` and any `dhgroup` other
+  than `null` are refused at load with a message naming issue #4.
+  Partial support must fail closed, as issue #2 did.
+- `check_host_auth` (`src/nvmet.rs:95`) stops refusing keyed hosts and
+  instead hands their keys to the subsystem model, so Connect can find
+  them. The subsystem's allowed-hosts check stays as it is.
+- Secrets live in a type that zeroes its memory on drop and whose
+  `Debug` prints no key bytes.
+
+**Ports.** `addr.treq` and `addr.tsas` set the port's mode, which
+`NvmePort` carries to the handshake:
+
+| tsas | treq | Mode |
+|---|---|---|
+| `none` or empty | `not specified`, `not required` or empty | plain |
+| `tls1.3` | `required`, `not specified` or empty | TLS only (nvmet turns "not specified" into "required", research §2.1) |
+| `tls1.3` | `not required` | TLS or plaintext |
+| anything else | | refused, as since issue #2 (`Addr::check_security`, `src/nvmet.rs:146`) |
+
+RDMA ports keep their current checks: their `tsas` is a QP type, and
+`treq = required` is still refused.
+
+**Options.**
+
+- `--tls-keyring <NAME>`, default `.nvme`: the keyring searched for
+  `psk` keys. It is found by description, as libnvme's
+  `nvme_lookup_keyring` does.
+- `--send-zc` does not apply to TLS connections. They use plain sends,
+  and startup logs that once when a TLS port and `--send-zc` are both
+  configured.
+
+### 6.2 Startup checks
+
+Before serving, with a message that says what to fix:
+
+1. A TLS port in a build without the `tls` feature: refuse.
+2. A TLS port when kTLS is unavailable: refuse. How to probe is the
+   builder's call; one way is switching a connected loopback socket
+   pair to the `tls` ULP.
+3. A TLS port when the `--tls-keyring` keyring cannot be found or
+   searched: refuse. The message mentions root and `--tls-keyring`.
+4. Every DH-HMAC-CHAP setting parses (6.1).
+
+No check needs any PSK to exist yet. Keys are looked up per handshake,
+so an admin can add hosts without restarting iotgt.
+
+### 6.3 TLS accept path (control thread)
+
+In `TcpTransport::handshake`, before `accept_handshake`:
+
+```text
+handshake(stream, port):
+  plain mode           -> today's path
+  TLS-or-plaintext     -> wait for 8 bytes (deadline)
+                            looks like ICReq (type 0, hlen 128) -> today's path
+                            else                                -> tls()
+                            error or timeout                    -> close
+  TLS-only             -> tls()
+
+tls(stream):
+  s2n server: TLS 1.3 only, AES-128-GCM-SHA256 and AES-256-GCM-SHA384,
+              PSK only, no session tickets, kTLS for TLS 1.3 allowed
+  PSK chosen by the identity the client offers (below)
+  handshake with a deadline (nvmet's value)
+  switch TX and RX to kTLS (s2n-tls-sys); failure -> close
+  free the s2n connection (it sends nothing)
+  remember the identity's hostnqn
+  -> today's accept_handshake and read_connect, now over kTLS
+  QueueConn carries the identity's hostnqn to the queue
+```
+
+The identity check happens when the Connect runs
+(`fabrics_exec::connect`, on the admin and IO queues alike). A
+mismatch gets CONNECT_INVALID_HOST|DNR and a log line with both NQNs,
+so the host stops at once instead of retrying. The project rule
+against silent closes applies once the NVMe/TCP connection exists.
+This design closes without a status only before the ICReq exchange
+(plaintext detection, TLS handshake failures), where nvmet closes too
+and no PDU can carry an error yet.
+
+PSK lookup:
+
+- The Linux host offers one identity, `NVMe<v><R|G><hh> <hostnqn>
+  <subsysnqn>[ <digest>]` (research §2.3).
+- Parse it, refuse unknown versions and hash ids, then search the
+  `--tls-keyring` keyring for a `psk` key with that description and
+  read its payload.
+- Hash 01 means SHA-256 and the AES-128-GCM suite; 02 means SHA-384
+  and AES-256-GCM.
+- `G` identities are generated keys from secure concatenation and are
+  looked up in iotgt's own table (6.6).
+- An unknown identity fails the handshake and closes the connection.
+- Behind a small trait, so unit tests run without root or keyrings.
+
+After the hand-off, `QueueConn` records that the connection is TLS, and
+the send loop uses plain SENDMSG on it.
+
+### 6.4 Queue thread on TLS connections
+
+No code change: the receive (ring mode, multishot, and the direct tail)
+and send paths work on a kTLS socket as on TCP. A non-data record makes
+the receive fail with -EIO (tls-15), and the existing error path tears
+the connection down. The log line for that error says it may be a TLS
+alert or KeyUpdate. Teardown sends no close_notify.
+
+### 6.5 Discovery log
+
+Discovery log entries carry the port's `treq` and, for TLS ports,
+`tsas.tcp.sectype = 2`, as nvmet formats them (research §2.7). Today
+iotgt writes `treq = 0` for every entry (`src/admin.rs:456`). Check
+byte for byte against kernel nvmet fixtures
+(`testing/capture-nvmet-fixtures.sh`).
+
+### 6.6 DH-HMAC-CHAP
+
+Pieces:
+
+- **Codec** (sans-IO, new module): AUTH_SEND (fctype 0x05) and
+  AUTH_RECEIVE (0x06) command fields, and the Negotiate, Challenge,
+  Reply, Success1, Success2, Failure1 and Failure2 messages (research
+  §1.1 to §1.4).
+- **Crypto** (pure functions): DHHC-1 decoding and the key transform
+  (§1.6, §1.7), the response HMACs (§1.6), FFDHE with the RFC 7919
+  groups (issue #4), and the secure-concatenation PSK derivation (§3,
+  issue #7). Crates: RustCrypto `hmac`, `sha2`, `hkdf`, `crypto-bigint`
+  for FFDHE (crates-37, crates-38), `zeroize`. Compare HMACs in
+  constant time.
+- **Exchange state**, per controller on the admin queue (`AdminState`):
+  step, T_ID, challenges, session key, deadline.
+
+Flow:
+
+- **Connect** (`src/fabrics_exec.rs:57`): after the subsystem and host
+  checks, if the host entry has a key and the connection is not TLS,
+  set ATR (bit 17) in the result and mark the admin queue
+  "authentication pending" (research §1.9). Only qid 0 sets ATR.
+- **Gate:** while authentication is pending, admin commands other than
+  Fabrics ones get AUTH_REQUIRED|DNR. That check goes after the
+  existing ready check in `dispatch::execute` (`src/dispatch.rs:328-340`).
+  Property Set gets the same in `fabrics_exec`. Property Get,
+  AUTH_SEND and AUTH_RECEIVE are never gated.
+- **IO queues:** AUTH_SEND and AUTH_RECEIVE are refused
+  (INVALID_FIELD|DNR). The Linux host never sends them there, because
+  ATR is never set on an IO queue, and this keeps all of it off the
+  queue threads.
+- **Exchange:** as research §1.5, with the selection rules of 5.3. A
+  final failure tears the controller down (§1.8).
+- **Timer:** armed at Negotiate with nvmet's duration (KATO, or 120 s
+  when KATO is 0; auth-25). When it fires before success, the
+  controller fails. The builder decides whether this hooks into the
+  admin queue's liveness tick (`src/liveness.rs`) or runs separately.
+- **Data:** AUTH_SEND carries host data (up to 1168 bytes for an
+  ffdhe8192 Reply) and AUTH_RECEIVE returns data. Today, the only
+  fabrics command with host data is Connect, and the handshake reads
+  its data specially. AUTH_SEND must use the admin queue's normal
+  data-out path on both transports: TCP in-capsule data or R2T, and
+  RDMA keyed SGL (research open question 4).
+- **Re-authentication** (issue #4): the host starts a new exchange on
+  an authenticated admin queue. Each admin-queue Negotiate uses the
+  host's settings as they are at that moment, with nvmet's rules
+  (research §1.11): changes are soft state that take effect at the
+  next exchange, and a live controller keeps its old keys if the
+  secret was removed.
+- **`SET_HOST_DHCHAP`** (issue #4), on the control socket:
+  `{hostnqn, key, ctrl_key, hash, dhgroup}`, with each field optional,
+  as with single configfs writes. Values are checked as at load time.
+  A bad value is refused and changes nothing. Replies and
+  `LIST_CONTROLLER` never show key bytes. The settings are shared with
+  the admin thread the way the subsystem model already shares
+  namespace changes, and old secrets are zeroed when replaced.
+
+Issue #4 must measure how long ffdhe8192 key generation plus the
+shared secret takes. If it would stall the admin thread for long
+enough to delay other controllers' keep-alives, move that work off the
+admin thread. How is the builder's call.
+
+### 6.7 Secure concatenation (issue #7)
+
+- It needs a TLS-or-plaintext port, because the first admin connect is
+  plaintext (host-32).
+- SC_C NEWTLSPSK or REPLACETLSPSK on qid 0 runs the exchange with
+  research §3's rules: non-null group, C2 always sent, no Success2.
+- After Success1, derive the TLS PSK and its `NVMe1G..` identity with
+  research §3's formulas, and store them in an in-memory table keyed
+  by identity, with the kernel's 3600 s lifetime. REPLACETLSPSK
+  replaces the entry.
+- iotgt does its own handshake, so the generated key never goes into
+  a kernel keyring.
+- On the TLS reconnect, no ATR is set (the queue has TLS, 6.6). This
+  matches research open question 27 once confirmed in the VM.
+
+### 6.8 RDMA
+
+DH-HMAC-CHAP runs the same way on RDMA: the work lives in
+`fabrics_exec` and the admin dispatch, which both transports share. TLS
+does not exist on RDMA.
+
+### 6.9 Testing
+
+- **Oracle:** for every interop case, run the same configuration
+  against kernel nvmet and iotgt in the VM and compare the host's
+  result, status and dmesg lines (research §4.4). Mirror the blktests
+  cases in research §4.6. Where nvme/045 writes nvmet's configfs host
+  attributes, the iotgt run uses `SET_HOST_DHCHAP`.
+- **Known answers:** the crypto has unit tests with values from the
+  kernel and nvme-cli: DHHC-1 decoding, the key transform, responses
+  and the concatenation derivation. Capture them from nvmet runs and
+  `nvme check-tls-key` output rather than computing them with our own
+  code.
+- **Fail closed:** each startup refusal in 6.1 and 6.2, each gate in
+  6.6, a wrong PSK, an unknown identity, an NQN mismatch, plaintext on
+  a TLS-only port, and a short or slow first segment on a
+  TLS-or-plaintext port.
+- **No root in unit tests:** the PSK lookup trait gets an in-memory
+  implementation. Only VM tests touch real keyrings.
+- **tlshd in the guest:** guest tests start tlshd themselves and wait
+  until it is ready (research open questions 15 and 16). The dev box's
+  tlshd service is disabled.
+- **Non-root keyring:** run iotgt as an ordinary user with
+  `--tls-keyring` pointing at that user's keyring, with keys inserted by
+  nvme-cli. This confirms option B works end to end.
+
+### 6.10 Order of work
+
+| Issue | Delivers |
+|---|---|
+| #3 | codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`; `ctrl_key` and other groups still refused |
+| #4 | FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP` |
+| #5 | spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
+| #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
+| #7 | secure concatenation |
+
+The auth track (#3, #4) and the TLS track (#5, #6) can proceed in
+parallel. Issue #7 needs both.
+
+### 6.11 Documents to update with the code
+
+`docs/architecture.md` (authoritative as-built), `docs/usage.md` (the
+`dhchap` fields, `SET_HOST_DHCHAP`, port modes, `--tls-keyring`, root), and
+`docs/nvmet-comparison.md` (the differences in 5.3). Also
+`docs/nvmet-gap-analysis.md`, `docs/roadmap.md`, and the MSRV in
+`CLAUDE.md`.
+
+## 7. Left to the builder
+
+- How s2n-tls picks the PSK by the offered identity: a client-hello
+  callback, a PSK selection callback, or appending candidates. The
+  spike shows which works.
+- How the handshake drives s2n on a non-blocking socket with Tokio
+  readiness, and the exact deadlines (match nvmet's values).
+- How to probe kTLS at startup.
+- Module and type names, error texts, log levels.
+- Where the authentication timer lives, and whether FFDHE work leaves
+  the admin thread (6.6).
+- Whether an IO queue whose TLS state differs from its admin queue's
+  should be refused. Check what nvmet does in issue #6 first, then
+  match it, or refuse if nvmet has no rule.
+
+## 8. Research questions still open
+
+These get settled inside the issues named:
+
+| Question (research §7) | Settled in |
+|---|---|
+| 4: transport data paths for AUTH_SEND | issue #3 |
+| 5: ATR and ASCR bit positions | issue #3 interop run |
+| 9: blktests nvme/044 invalid ctrl key | issue #4 |
+| 15, 16: tlshd readiness and systemd in the guest | issue #5 |
+| 17: cipher suites tlshd offers | issue #5 |
+| 21, 22: nvmet alert parsing and stalls | moot: non-data records end the connection |
+| 23, 24: what the host sees on TLS failures | issue #5 spike (failure paths), then issue #6 tests |
+| 26: GnuTLS key_share and HelloRetryRequest | issue #5 |
+| 27: no ATR on the concatenation TLS reconnect | issue #7 |
+
+Settled by this design: 1 (5.3), 2 (5.2), 3 (5.3), 8 (5.3), 18 (the
+keyring holds what nvme-cli derived), 19 (5.3), 20 (5.3), 25 (s2n-tls
+chosen).
