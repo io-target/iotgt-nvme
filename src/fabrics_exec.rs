@@ -1,5 +1,6 @@
-//! Fabrics command execution: Connect (admin + IO), Property Get/Set, and
-//! routing AUTH_SEND / AUTH_RECEIVE to `auth_exec`.
+//! Fabrics command execution: Connect (admin + IO) and Property Get/Set.
+//! AUTH_SEND and AUTH_RECEIVE, which may await DH work, are routed to
+//! `auth_exec` by `dispatch::execute`.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,16 +38,14 @@ fn queue_info<B: Backend>(ctx: &ConnCtx<B>) -> QueueInfo {
     }
 }
 
-/// Route one fabrics command (Connect, Property Get / Set, and the
-/// in-band authentication commands, which `auth_exec` runs).
-pub fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
+/// Route one fabrics command other than the in-band authentication ones
+/// (Connect, Property Get / Set).
+pub fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
     let cmd_bytes = sqe.as_bytes();
     let fct = cmd_bytes[4];
     match fct {
         fctype::CONNECT => connect(ctx, sqe),
         fctype::PROPERTY_GET | fctype::PROPERTY_SET => property(ctx, sqe, fct),
-        fctype::AUTH_SEND => crate::auth_exec::send(ctx, tag, sqe),
-        fctype::AUTH_RECEIVE => crate::auth_exec::receive(ctx, tag, sqe),
         _ => {
             warn!(
                 qid = ctx.queue.qid,
@@ -172,11 +171,11 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             info!(cntlid, subsysnqn, hostnqn, kato, "controller created");
             let mut result = u32::from(cntlid);
             if let Some(host_auth) = host_auth {
-                *admin.auth.borrow_mut() = Some(Session::new(
+                *admin.auth.borrow_mut() = Some(Box::new(Session::new(
                     host_auth,
                     std::time::Instant::now(),
                     crate::auth_exec::auth_timeout(admin),
-                ));
+                )));
                 result |= fabrics::CONNECT_ATR;
             }
             Outcome::status(ctx.cqe(result, cid, status::SUCCESS))
@@ -308,7 +307,7 @@ mod tests {
     fn connect_grants_kato_in_whole_seconds() {
         let registry = Registry::new(1, 0xffef);
         let ctx = discovery_admin(&registry);
-        let outcome = execute(&ctx, 0, &connect_sqe(1_500));
+        let outcome = execute(&ctx, &connect_sqe(1_500));
         assert_eq!(status_of(&outcome), status::SUCCESS);
         let cntlid = u16::try_from(outcome.cqe.result.get()).expect("cntlid");
         assert_eq!(registry.liveness(cntlid).unwrap().kato_ms(), 2_000);
@@ -323,7 +322,7 @@ mod tests {
         let registry = Registry::new(1, 0xffef);
         let ctx = discovery_admin(&registry);
         ctx.close();
-        let outcome = execute(&ctx, 0, &connect_sqe(0));
+        let outcome = execute(&ctx, &connect_sqe(0));
         assert_eq!(status_of(&outcome), status::INVALID_FIELD | status::DNR);
         assert!(registry.is_empty(), "no controller created");
     }
@@ -336,7 +335,7 @@ mod tests {
         let registry = Registry::new(1, 0xffef);
         let ctx = discovery_admin(&registry);
         drop(ctx.abandon_on_drop());
-        let outcome = execute(&ctx, 0, &connect_sqe(0));
+        let outcome = execute(&ctx, &connect_sqe(0));
         assert_eq!(status_of(&outcome), status::INVALID_FIELD | status::DNR);
         assert!(registry.is_empty(), "no controller created");
     }

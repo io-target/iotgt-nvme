@@ -152,7 +152,6 @@ impl Drop for Slot {
 ///
 /// A panicking job yields an error. Dropping the future early drops the
 /// mailbox, so the worker's send fails and the result is dropped there.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run<T, F>(job: F) -> io::Result<T>
 where
     F: FnOnce() -> T + Send + 'static,

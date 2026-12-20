@@ -1,5 +1,5 @@
 //! Host authentication on the admin queue: DH-HMAC-CHAP with the NULL DH
-//! group (issue #3).
+//! group and the five FFDHE groups (issues #3 and #4).
 //!
 //! A [`Session`] exists for a controller whose host has a key. Until it
 //! reports authenticated, the controller refuses admin commands and
@@ -10,17 +10,28 @@
 //! Negotiate, Challenge, Reply, Success1. A malformed command completes
 //! with an NVMe error status and leaves the session alone. Anything else
 //! the host gets wrong is answered in-band, by the Failure1 its next
-//! AUTH_RECEIVE returns, and fails the session for good. Both handlers are
-//! synchronous: the session's borrow never spans an await, since dispatch
-//! borrows it for every admin command.
+//! AUTH_RECEIVE returns, and fails the session for good.
+//!
+//! In an FFDHE group, the Challenge's key pair and the Reply's shared
+//! secret take milliseconds of modular exponentiation. The admin thread
+//! serves every controller's admin queue, so that work runs on a helper
+//! thread ([`crate::offload`]): the handler marks the session
+//! [`Step::Busy`] with a job number, drops its borrow of the session, and
+//! awaits the result. Dispatch borrows the session for every admin
+//! command, so no borrow spans an await. While a job runs, any AUTH
+//! command fails the session, so a session has at most one job in flight;
+//! a result for a job the session no longer owns (a timeout rewound it,
+//! or it failed) is dropped. The NULL group never awaits.
 
 use std::fmt;
+use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
+use zeroize::Zeroizing;
 
 use crate::ADMIN_DATA_MAX;
 use crate::auth::{
@@ -31,6 +42,8 @@ use crate::dhchap::{self, HashId, HostAuth, Transcript};
 use crate::dispatch::{AdminState, ConnCtx, Outcome, Role};
 use crate::fabrics::AuthCommand;
 use crate::fabrics_exec::nqn_str;
+use crate::ffdhe::{DhError, DhGroup, DhKeyPair};
+use crate::offload;
 use crate::registry::Registry;
 use crate::spec::Sqe;
 use crate::status;
@@ -39,11 +52,17 @@ use iotgt::engine::backend::Backend;
 /// The answer to a malformed AUTH_SEND or AUTH_RECEIVE.
 const INVALID: u16 = status::INVALID_FIELD | status::DNR;
 
+/// The longest Challenge: SHA-512's C1 and an ffdhe8192 DH value.
+const LONGEST_CHALLENGE: usize = size_of::<ChallengeHeader>() + 64 + 1024;
+/// The longest Reply: SHA-512's R1 and C2, and an ffdhe8192 DH value.
+const LONGEST_REPLY: usize = size_of::<ReplyHeader>() + 2 * 64 + 1024;
+
 /// Where the exchange stands (nvmet's `dhchap_step`): the message the
 /// controller takes or returns next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// Waiting for a Negotiate (one is taken at any step).
+    /// Waiting for a Negotiate (one is taken at any step but `Busy`, in a
+    /// session that has not failed).
     Negotiate,
     /// The next AUTH_RECEIVE returns the Challenge.
     Challenge,
@@ -55,8 +74,13 @@ enum Step {
     Success2,
     /// The next AUTH_RECEIVE returns a Failure1 with [`Session::reason`].
     Failure1,
-    /// The host sent a message out of turn; the session has failed.
+    /// The session has failed for good: the host sent a message out of
+    /// turn, or ran out of time before it ever authenticated.
     Failure2,
+    /// Job N computes DH values off the admin thread: the Challenge's key
+    /// pair, or the Reply's shared secret. Every AUTH command is out of
+    /// turn until it is done.
+    Busy(u32),
 }
 
 /// One controller's authentication state.
@@ -66,7 +90,10 @@ pub(crate) struct Session {
     host: Arc<HostAuth>,
     /// The host has completed an exchange.
     authenticated: bool,
-    /// An exchange failed. Sticky: the controller is on its way down.
+    /// An exchange failed. Sticky: the controller is on its way down, and
+    /// the session stays at Failure1 or Failure2. Every AUTH_SEND, even a
+    /// Negotiate, is out of turn, and every AUTH_RECEIVE returns a
+    /// Failure1, so a failed session starts no DH job.
     failed: bool,
     /// Where the exchange stands.
     step: Step,
@@ -74,11 +101,19 @@ pub(crate) struct Session {
     t_id: u16,
     /// The hash the last Negotiate settled on.
     hash: HashId,
+    /// The DH group the last Negotiate settled on.
+    group: DhGroup,
     /// S1, the last Challenge's sequence number.
     seqnum: u32,
     /// C1, the last Challenge's random value (`hash.digest_len()` bytes);
     /// empty outside the Challenge to Success1 window.
     challenge: Vec<u8>,
+    /// The controller's key pair, from the Challenge to the Reply (FFDHE).
+    dh: Option<DhKeyPair>,
+    /// The session key Ks, from the Reply to Success1 (FFDHE).
+    session_key: Option<Zeroizing<Vec<u8>>>,
+    /// The number of the last DH job started (see [`Step::Busy`]).
+    jobs: u32,
     /// The reason code the next Failure1 carries.
     reason: u8,
     /// When the exchange runs out of time. Before the first
@@ -91,7 +126,8 @@ pub(crate) struct Session {
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // C1 is not secret, but stays out of logs like R1.
+        // C1 is not secret but stays out of logs, like R1. The key pair
+        // and the session key are secret.
         f.debug_struct("Session")
             .field("host", &self.host)
             .field("authenticated", &self.authenticated)
@@ -99,10 +135,49 @@ impl fmt::Debug for Session {
             .field("step", &self.step)
             .field("t_id", &self.t_id)
             .field("hash", &self.hash)
+            .field("group", &self.group)
             .field("reason", &self.reason)
             .finish_non_exhaustive()
     }
 }
+
+/// A Reply that passed every check made before the DH work.
+struct Reply<'m> {
+    /// R1, `hl` bytes.
+    response: &'m [u8],
+    /// The host's DH value; empty in the NULL group.
+    dh_value: &'m [u8],
+    /// `cvalid` is set and S2 is not 0: the host asks the controller to
+    /// authenticate too.
+    challenges_controller: bool,
+}
+
+/// The DH work an AUTH_SEND left to do: the Reply's shared secret, from
+/// the controller's key pair and the host's DH value.
+struct SecretJob<'m> {
+    /// The job number; the session is [`Step::Busy`] with it.
+    job: u32,
+    /// The controller's key pair, taken from the session.
+    dh: DhKeyPair,
+    /// The checked Reply.
+    reply: Reply<'m>,
+}
+
+/// What an AUTH_RECEIVE answers.
+enum Answer {
+    /// The message, ready to send.
+    Message(Vec<u8>),
+    /// The Challenge, once job `job` has drawn a key pair in `group`.
+    KeyPair {
+        /// The job number; the session is [`Step::Busy`] with it.
+        job: u32,
+        /// The negotiated group.
+        group: DhGroup,
+    },
+}
+
+/// The outcome of a DH job: the offload's error, or the job's.
+type JobResult<T> = io::Result<Result<T, DhError>>;
 
 impl Session {
     /// A session for a host that has not authenticated yet. The host has
@@ -110,7 +185,7 @@ impl Session {
     /// never extended, so a host that goes silent, or that keeps
     /// restarting the exchange, cannot hold the controller.
     pub(crate) fn new(host: Arc<HostAuth>, now: Instant, timeout: Duration) -> Session {
-        let hash = host.hash;
+        let (hash, group) = (host.hash, host.dhgroup);
         Session {
             host,
             authenticated: false,
@@ -118,8 +193,12 @@ impl Session {
             step: Step::Negotiate,
             t_id: 0,
             hash,
+            group,
             seqnum: 0,
             challenge: Vec::new(),
+            dh: None,
+            session_key: None,
+            jobs: 0,
             reason: reason::FAILED,
             deadline: Some(now + timeout),
         }
@@ -142,23 +221,61 @@ impl Session {
         !self.authenticated || self.failed
     }
 
-    /// Takes one AUTH_SEND message.
-    fn accept(&mut self, cntlid: u16, msg: &[u8], hostnqn: &str, subsysnqn: &str) {
+    /// Starts a DH job: the step becomes [`Step::Busy`] with its number,
+    /// which is returned.
+    fn start_job(&mut self) -> u32 {
+        self.jobs = self.jobs.wrapping_add(1);
+        self.step = Step::Busy(self.jobs);
+        self.jobs
+    }
+
+    /// Whether `job` is still the session's: the step has not left
+    /// [`Step::Busy`] for it. A handler checks this after awaiting the job,
+    /// and drops the result when it is false.
+    fn owns_job(&self, job: u32) -> bool {
+        self.step == Step::Busy(job)
+    }
+
+    /// Forgets the exchange's values: C1, the key pair and the session key.
+    fn clear_exchange(&mut self) {
+        self.challenge.clear();
+        self.dh = None;
+        self.session_key = None;
+    }
+
+    /// Takes one AUTH_SEND message. A Reply in an FFDHE group that passes
+    /// the checks made without DH work returns the job that computes the
+    /// shared secret: the caller runs it off the admin thread, and hands
+    /// the result to [`Session::finish_reply`].
+    fn accept<'m>(
+        &mut self,
+        cntlid: u16,
+        msg: &'m [u8],
+        hostnqn: &str,
+        subsysnqn: &str,
+    ) -> Option<SecretJob<'m>> {
         let Ok((prefix, _)) = MsgPrefix::ref_from_prefix(msg) else {
             // Not reached: `send` refuses a TL under 8 bytes.
-            return self.refuse(cntlid, reason::INCORRECT_PAYLOAD, "message under 6 bytes");
+            self.refuse(cntlid, reason::INCORRECT_PAYLOAD, "message under 6 bytes");
+            return None;
         };
         let t_id = prefix.t_id.get();
+        if self.failed || matches!(self.step, Step::Busy(_)) {
+            // Even a Negotiate: a failed session never restarts the
+            // exchange, and a session has at most one job in flight.
+            self.out_of_turn(cntlid, prefix.auth_type, prefix.auth_id);
+            return None;
+        }
         match (prefix.auth_type, prefix.auth_id) {
             (auth_type::COMMON, auth_id::NEGOTIATE) => {
                 // Restarts the exchange at any step. `authenticated` stays,
-                // so re-authentication does not gate the controller; a
-                // failed session stays failed.
+                // so re-authentication does not gate the controller.
                 self.t_id = t_id;
-                self.challenge.clear();
+                self.clear_exchange();
                 match self.negotiate(msg) {
-                    Ok(hash) => {
+                    Ok((hash, group)) => {
                         self.hash = hash;
+                        self.group = group;
                         self.step = Step::Challenge;
                     }
                     Err(code) => self.refuse(cntlid, code, "negotiate refused"),
@@ -166,16 +283,29 @@ impl Session {
             }
             (auth_type::DHCHAP, auth_id::REPLY) if self.step == Step::Reply => {
                 if t_id != self.t_id {
-                    return self.refuse(cntlid, reason::INCORRECT_PAYLOAD, "reply t_id mismatch");
+                    self.refuse(cntlid, reason::INCORRECT_PAYLOAD, "reply t_id mismatch");
+                    return None;
                 }
-                match self.check_reply(msg, hostnqn, subsysnqn) {
-                    Ok(()) => {
-                        self.authenticated = true;
-                        self.step = Step::Success1;
-                        info!(cntlid, hash = self.hash.name(), "host authenticated");
+                let reply = match self.check_reply(msg) {
+                    Ok(reply) => reply,
+                    Err(code) => {
+                        self.refuse(cntlid, code, "reply refused");
+                        return None;
                     }
-                    Err(code) => self.refuse(cntlid, code, "reply refused"),
+                };
+                if self.group == DhGroup::Null {
+                    // Ca1 is C1 itself.
+                    let verdict = self.check_response(&reply, &self.challenge, hostnqn, subsysnqn);
+                    self.conclude_reply(cntlid, verdict);
+                    return None;
                 }
+                let Some(dh) = self.dh.take() else {
+                    // Not reached: the Challenge left a key pair.
+                    self.refuse(cntlid, reason::FAILED, "no key pair");
+                    return None;
+                };
+                let job = self.start_job();
+                return Some(SecretJob { job, dh, reply });
             }
             (auth_type::DHCHAP, auth_id::SUCCESS2) if self.step == Step::Success2 => {
                 if t_id != self.t_id {
@@ -184,11 +314,12 @@ impl Session {
             }
             (kind, id) => self.out_of_turn(cntlid, kind, id),
         }
+        None
     }
 
-    /// Checks a Negotiate in nvmet's order; the hash it settles on, or the
-    /// failure reason.
-    fn negotiate(&self, msg: &[u8]) -> Result<HashId, u8> {
+    /// Checks a Negotiate in nvmet's order; the hash and DH group it
+    /// settles on, or the failure reason.
+    fn negotiate(&self, msg: &[u8]) -> Result<(HashId, DhGroup), u8> {
         let (neg, _) = Negotiate::ref_from_prefix(msg).map_err(|_| reason::INCORRECT_PAYLOAD)?;
         // No secure channel concatenation (issue #7).
         if neg.sc_c != 0 {
@@ -214,34 +345,56 @@ impl Session {
                 .find_map(|&id| HashId::from_id(id))
                 .ok_or(reason::HASH_UNUSABLE)?
         };
-        if !desc.dh_ids().contains(&auth::DHGROUP_NULL) {
+        // The configured group, only if offered.
+        let group = self.host.dhgroup;
+        if !desc.dh_ids().contains(&group.id()) {
             return Err(reason::DHGROUP_UNUSABLE);
         }
-        Ok(hash)
+        Ok((hash, group))
     }
 
-    /// Checks a Reply whose t_id matched, in nvmet's order: the lengths,
-    /// the DH value, the response, then the controller authentication this
-    /// target cannot do yet.
-    fn check_reply(&self, msg: &[u8], hostnqn: &str, subsysnqn: &str) -> Result<(), u8> {
+    /// The checks of a Reply whose t_id matched that need no DH work, in
+    /// order: the lengths; a DH value in the NULL group; in an FFDHE group,
+    /// a missing, wrongly sized or out-of-range DH value; then `hl`.
+    fn check_reply<'m>(&self, msg: &'m [u8]) -> Result<Reply<'m>, u8> {
         let (hdr, values) =
             ReplyHeader::ref_from_prefix(msg).map_err(|_| reason::INCORRECT_PAYLOAD)?;
         let hl = usize::from(hdr.hl);
         let dhvlen = usize::from(hdr.dhvlen.get());
         // R1 and C2 (`hl` bytes each), then the DH value.
-        if 2 * hl + dhvlen > values.len() {
-            return Err(reason::INCORRECT_PAYLOAD);
-        }
-        // The NULL group has no DH value.
-        if dhvlen != 0 {
-            return Err(reason::INCORRECT_PAYLOAD);
+        let (response_and_c2, rest) = values
+            .split_at_checked(2 * hl)
+            .ok_or(reason::INCORRECT_PAYLOAD)?;
+        let dh_value = rest.get(..dhvlen).ok_or(reason::INCORRECT_PAYLOAD)?;
+        if self.group == DhGroup::Null {
+            if dhvlen != 0 {
+                return Err(reason::INCORRECT_PAYLOAD);
+            }
+        } else if self.group.check_peer(dh_value).is_err() {
+            return Err(reason::DHGROUP_UNUSABLE);
         }
         if hl != self.hash.digest_len() {
             return Err(reason::FAILED);
         }
-        let response = values.get(..hl).ok_or(reason::INCORRECT_PAYLOAD)?;
+        Ok(Reply {
+            response: response_and_c2.get(..hl).ok_or(reason::INCORRECT_PAYLOAD)?,
+            dh_value,
+            challenges_controller: hdr.cvalid == 1 && hdr.seqnum.get() != 0,
+        })
+    }
+
+    /// The rest of a Reply's checks, given Ca1 (C1 in the NULL group): the
+    /// response, then the controller authentication this target cannot do
+    /// yet.
+    fn check_response(
+        &self,
+        reply: &Reply<'_>,
+        ca1: &[u8],
+        hostnqn: &str,
+        subsysnqn: &str,
+    ) -> Result<(), u8> {
         let transcript = Transcript {
-            challenge: &self.challenge,
+            challenge: ca1,
             seqnum: self.seqnum,
             t_id: self.t_id,
             // A Negotiate with any other sc_c was refused.
@@ -254,14 +407,71 @@ impl Session {
             return Err(reason::FAILED);
         };
         let key = dhchap::transform_key(host_key, hostnqn);
-        if !dhchap::verify_host_response(self.hash, &key, &transcript, response) {
+        if !dhchap::verify_host_response(self.hash, &key, &transcript, reply.response) {
             return Err(reason::FAILED);
         }
         // A host challenge with S2 != 0 asks the controller to authenticate
         // too, which needs a controller key (issue #4).
-        if hdr.cvalid == 1 && hdr.seqnum.get() != 0 {
+        if reply.challenges_controller {
             return Err(reason::FAILED);
         }
+        Ok(())
+    }
+
+    /// Ends a Reply: the host is authenticated, or the exchange failed
+    /// with the reason.
+    fn conclude_reply(&mut self, cntlid: u16, verdict: Result<(), u8>) {
+        match verdict {
+            Ok(()) => {
+                self.authenticated = true;
+                self.step = Step::Success1;
+                info!(
+                    cntlid,
+                    hash = self.hash.name(),
+                    dhgroup = self.group.name(),
+                    "host authenticated"
+                );
+            }
+            Err(code) => self.refuse(cntlid, code, "reply refused"),
+        }
+    }
+
+    /// Ends a Reply in an FFDHE group with its job's shared secret: Ks is
+    /// its hash, Ca1 is C1 under Ks, and R1 is checked over Ca1. The
+    /// caller has checked that the session still owns the job.
+    fn finish_reply(
+        &mut self,
+        cntlid: u16,
+        secret: JobResult<Zeroizing<Vec<u8>>>,
+        reply: &Reply<'_>,
+        hostnqn: &str,
+        subsysnqn: &str,
+    ) -> Result<(), u16> {
+        let secret = match secret {
+            Ok(Ok(secret)) => secret,
+            // `check_reply` already checked the value, as nvmet's failed
+            // shared secret would have.
+            Ok(Err(_)) => {
+                self.refuse(cntlid, reason::DHGROUP_UNUSABLE, "no shared secret");
+                return Ok(());
+            }
+            // The job did not run (the pool was full, say), which says
+            // nothing of the host's key: INTERNAL for the AUTH_SEND, which
+            // a host retries by reconnecting. A Failure1 reads as a rejected
+            // key, and Linux 6.10 and later never reconnect after one. The
+            // key pair went with the job, so the session fails too.
+            Err(err) => {
+                warn!(cntlid, %err, "DH work failed");
+                self.refuse(cntlid, reason::FAILED, "no shared secret");
+                return Err(status::INTERNAL);
+            }
+        };
+        let ks = self
+            .session_key
+            .insert(dhchap::session_key(self.hash, &secret));
+        let ca1 = dhchap::augmented_challenge(self.hash, ks, &self.challenge);
+        let verdict = self.check_response(reply, &ca1, hostnqn, subsysnqn);
+        self.conclude_reply(cntlid, verdict);
         Ok(())
     }
 
@@ -269,7 +479,7 @@ impl Session {
     fn refuse(&mut self, cntlid: u16, code: u8, what: &str) {
         self.step = Step::Failure1;
         self.reason = code;
-        self.challenge.clear();
+        self.clear_exchange();
         warn!(cntlid, reason = code, "authentication failed: {what}");
     }
 
@@ -287,16 +497,34 @@ impl Session {
         self.reason = reason::INCORRECT_MESSAGE;
         self.failed = true;
         self.deadline = None;
-        self.challenge.clear();
+        self.clear_exchange();
     }
 
     /// The AUTH_RECEIVE answer for the current step: the message at offset
     /// 0 of `min(al, ADMIN_DATA_MAX)` zero-filled bytes, or the NVMe status
-    /// that refuses the command (the step then stays).
-    fn respond(&mut self, cntlid: u16, al: usize) -> Result<Vec<u8>, u16> {
-        let mut msg = match self.step {
-            Step::Challenge => self.challenge_msg(cntlid, al)?,
-            Step::Success1 => {
+    /// that refuses the command (the step then stays). An FFDHE Challenge
+    /// needs a key pair first: the caller runs that job off the admin
+    /// thread and hands the result to [`Session::finish_challenge`]. A
+    /// failed session answers a Failure1 at any step.
+    fn respond(&mut self, cntlid: u16, al: usize) -> Result<Answer, u16> {
+        let msg = match self.step {
+            Step::Challenge if !self.failed => {
+                // Refused before any DH work.
+                let hl = self.hash.digest_len();
+                if al < size_of::<ChallengeHeader>() + hl + self.group.prime_len() {
+                    warn!(cntlid, al, "AUTH_RECEIVE too short for the challenge");
+                    return Err(status::INTERNAL);
+                }
+                if self.group != DhGroup::Null {
+                    let group = self.group;
+                    return Ok(Answer::KeyPair {
+                        job: self.start_job(),
+                        group,
+                    });
+                }
+                self.challenge_msg(cntlid, None)?
+            }
+            Step::Success1 if !self.failed => {
                 if al < size_of::<Success1Header>() {
                     return Err(INVALID);
                 }
@@ -306,7 +534,7 @@ impl Session {
                 hdr.t_id.set(self.t_id);
                 hdr.hl = u8::try_from(self.hash.digest_len()).map_err(|_| status::INTERNAL)?;
                 // rvalid 0, R2 zero: no controller authentication.
-                self.challenge.clear();
+                self.clear_exchange();
                 self.deadline = None;
                 self.step = Step::Success2;
                 hdr.as_bytes().to_vec()
@@ -316,14 +544,14 @@ impl Session {
                     return Err(INVALID);
                 }
                 if step != Step::Failure1 {
-                    // An AUTH_RECEIVE out of turn.
+                    // An AUTH_RECEIVE out of turn, while a job runs too.
                     self.step = Step::Failure1;
                     self.reason = reason::FAILED;
                 }
                 self.authenticated = false;
                 self.failed = true;
                 self.deadline = None;
-                self.challenge.clear();
+                self.clear_exchange();
                 warn!(
                     cntlid,
                     reason = self.reason,
@@ -338,21 +566,42 @@ impl Session {
                 failure.as_bytes().to_vec()
             }
         };
-        // Every message fits: each arm checked `al`, and the longest, a
-        // SHA-512 Challenge, is 80 bytes.
-        msg.resize(al.min(ADMIN_DATA_MAX), 0);
-        Ok(msg)
+        Ok(Answer::Message(fit(msg, al)))
     }
 
-    /// The Challenge for the negotiated hash, with a fresh S1 and C1.
-    fn challenge_msg(&mut self, cntlid: u16, al: usize) -> Result<Vec<u8>, u16> {
+    /// Ends an FFDHE Challenge with its job's key pair: the Challenge, or
+    /// INTERNAL with the step back at Challenge. The caller has checked
+    /// that the session still owns the job, and `respond` checked `al`.
+    fn finish_challenge(
+        &mut self,
+        cntlid: u16,
+        al: usize,
+        pair: JobResult<DhKeyPair>,
+    ) -> Result<Vec<u8>, u16> {
+        self.step = Step::Challenge;
+        let pair = match pair {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                warn!(cntlid, %err, "no key pair for the challenge");
+                return Err(status::INTERNAL);
+            }
+            Err(err) => {
+                warn!(cntlid, %err, "DH work failed");
+                return Err(status::INTERNAL);
+            }
+        };
+        Ok(fit(self.challenge_msg(cntlid, Some(pair))?, al))
+    }
+
+    /// The Challenge for the negotiated hash and group, with a fresh S1
+    /// and C1, and `pair`'s public value in an FFDHE group.
+    fn challenge_msg(&mut self, cntlid: u16, pair: Option<DhKeyPair>) -> Result<Vec<u8>, u16> {
         let hl = self.hash.digest_len();
-        if al < size_of::<ChallengeHeader>() + hl {
-            warn!(cntlid, al, "AUTH_RECEIVE too short for the challenge");
-            return Err(status::INTERNAL);
-        }
+        let dh_value = pair.as_ref().map_or(&[][..], DhKeyPair::public_value);
         let mut hdr = ChallengeHeader::new_zeroed();
         hdr.hl = u8::try_from(hl).map_err(|_| status::INTERNAL)?;
+        hdr.dhvlen
+            .set(u16::try_from(dh_value.len()).map_err(|_| status::INTERNAL)?);
         let (seqnum, challenge) = fresh_challenge(hl).map_err(|err| {
             warn!(cntlid, %err, "no random bytes for the challenge");
             status::INTERNAL
@@ -361,19 +610,27 @@ impl Session {
         hdr.auth_id = auth_id::CHALLENGE;
         hdr.t_id.set(self.t_id);
         hdr.hashid = self.hash.id();
-        // dhvlen stays 0: the NULL group has no DH value.
-        hdr.dhgid = auth::DHGROUP_NULL;
+        hdr.dhgid = self.group.id();
         hdr.seqnum.set(seqnum);
         let mut msg = hdr.as_bytes().to_vec();
         msg.extend_from_slice(&challenge);
+        msg.extend_from_slice(dh_value);
         self.seqnum = seqnum;
         self.challenge = challenge;
+        self.dh = pair;
         self.step = Step::Reply;
         Ok(msg)
     }
 }
 
-const _: () = assert!(ADMIN_DATA_MAX >= size_of::<ChallengeHeader>() + 64);
+/// `msg` zero-filled to `min(al, ADMIN_DATA_MAX)` bytes. Every message
+/// fits: the caller checked `al`, and none is longer than
+/// [`LONGEST_CHALLENGE`].
+fn fit(mut msg: Vec<u8>, al: usize) -> Vec<u8> {
+    const { assert!(LONGEST_CHALLENGE <= ADMIN_DATA_MAX) };
+    msg.resize(al.min(ADMIN_DATA_MAX), 0);
+    msg
+}
 
 /// A fresh S1 (random, never 0) and C1 (`hl` random bytes).
 fn fresh_challenge(hl: usize) -> std::io::Result<(u32, Vec<u8>)> {
@@ -388,10 +645,11 @@ fn fresh_challenge(hl: usize) -> std::io::Result<(u32, Vec<u8>)> {
 
 /// AUTH_SEND (fabrics `0x05`): one host message of the exchange. A
 /// malformed command completes with an NVMe error status and changes
-/// nothing; any other completes SUCCESS, its outcome going in-band.
-pub(crate) fn send<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
+/// nothing; any other completes SUCCESS, its outcome going in-band, except
+/// a Reply whose DH job could not run: INTERNAL.
+pub(crate) async fn send<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
     let cmd = AuthCommand::ref_from_bytes(sqe.as_bytes()).expect("64B, align 1");
-    let code = match take_host_message(ctx, tag, cmd) {
+    let code = match take_host_message(ctx, tag, cmd).await {
         Ok(()) => status::SUCCESS,
         Err(code) => {
             warn!(qid = ctx.queue.qid, status = code, "AUTH_SEND refused");
@@ -401,8 +659,13 @@ pub(crate) fn send<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Out
     Outcome::status(ctx.cqe(0, cmd.cid.get(), code))
 }
 
-/// AUTH_SEND's command checks, in order, then the message.
-fn take_host_message<B: Backend>(ctx: &ConnCtx<B>, tag: u16, cmd: &AuthCommand) -> Result<(), u16> {
+/// AUTH_SEND's command checks, in order, then the message, and the shared
+/// secret's job when the Reply needs one.
+async fn take_host_message<B: Backend>(
+    ctx: &ConnCtx<B>,
+    tag: u16,
+    cmd: &AuthCommand,
+) -> Result<(), u16> {
     let admin = admin_queue(ctx, cmd)?;
     let slot = ctx.queue.slot(tag);
     let tl = cmd.tl.get();
@@ -413,32 +676,62 @@ fn take_host_message<B: Backend>(ctx: &ConnCtx<B>, tag: u16, cmd: &AuthCommand) 
         return Err(status::DATA_SGL_LEN_INVALID | status::DNR);
     }
     let tl = usize::try_from(tl).map_err(|_| INVALID)?;
-    // Under 8 bytes is not even a Failure2.
+    // Under 8 bytes is not even a Failure2. Every Reply is under the limit.
+    const { assert!(LONGEST_REPLY <= ADMIN_DATA_MAX) };
     if tl < size_of::<Failure>() || tl > ADMIN_DATA_MAX {
         return Err(INVALID);
     }
-    let mut auth = admin.auth.borrow_mut();
-    let session = auth.as_mut().ok_or(INVALID)?;
+    if admin.auth.borrow().is_none() {
+        return Err(INVALID);
+    }
     // The transport gathered the host data into the slot before dispatch.
     let mut msg = Vec::with_capacity(tl);
     slot.data()
         .for_each_seg(0, tl, |chunk| msg.extend_from_slice(chunk));
-    let subsys = admin.subsys.borrow();
-    let subsysnqn = subsys.as_ref().map_or("", |s| s.nqn.as_str());
+    // Owned, not borrowed: the borrows below must not span the await.
+    let subsys = admin.subsys.borrow().clone();
+    let subsysnqn = subsys.as_deref().map_or("", |s| s.nqn.as_str());
+    let hostnqn = nqn_str(&ctx.connect_data.hostnqn);
     let cntlid = admin.cntlid.get();
+    let job = {
+        let mut auth = admin.auth.borrow_mut();
+        let session = auth.as_mut().ok_or(INVALID)?;
+        let was_pending = session.pending();
+        let job = session.accept(cntlid, &msg, hostnqn, subsysnqn);
+        if job.is_none() {
+            session.arm(Instant::now(), auth_timeout(admin));
+            mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
+        }
+        job
+    };
+    let Some(SecretJob { job, dh, reply }) = job else {
+        return Ok(());
+    };
+    let peer = reply.dh_value.to_vec();
+    let secret = offload::run(move || dh.shared_secret(&peer)).await;
+    if !serving(admin) {
+        return Err(INVALID);
+    }
+    let mut auth = admin.auth.borrow_mut();
+    let Some(session) = auth.as_mut().filter(|s| s.owns_job(job)) else {
+        // A message during the job, or the deadline, moved the session
+        // on; the command still completes SUCCESS.
+        debug!(cntlid, job, "late shared secret dropped");
+        return Ok(());
+    };
     let was_pending = session.pending();
-    session.accept(cntlid, &msg, nqn_str(&ctx.connect_data.hostnqn), subsysnqn);
+    let done = session.finish_reply(cntlid, secret, &reply, hostnqn, subsysnqn);
     session.arm(Instant::now(), auth_timeout(admin));
     mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
-    Ok(())
+    done
 }
 
 /// AUTH_RECEIVE (fabrics `0x06`): the controller's next message, by step,
 /// for the host's buffer of AL bytes.
-pub(crate) fn receive<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
+pub(crate) async fn receive<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
     let cmd = AuthCommand::ref_from_bytes(sqe.as_bytes()).expect("64B, align 1");
     let cid = cmd.cid.get();
-    match controller_message(ctx, cmd) {
+    match controller_message(ctx, cmd).await {
         Ok(msg) => {
             let len = crate::admin::fill_slot(ctx, tag, &msg);
             Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), len)
@@ -450,8 +743,12 @@ pub(crate) fn receive<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> 
     }
 }
 
-/// AUTH_RECEIVE's command checks, in order, then the message.
-fn controller_message<B: Backend>(ctx: &ConnCtx<B>, cmd: &AuthCommand) -> Result<Vec<u8>, u16> {
+/// AUTH_RECEIVE's command checks, in order, then the message, after the
+/// key pair's job when an FFDHE Challenge needs one.
+async fn controller_message<B: Backend>(
+    ctx: &ConnCtx<B>,
+    cmd: &AuthCommand,
+) -> Result<Vec<u8>, u16> {
     let admin = admin_queue(ctx, cmd)?;
     let al = cmd.tl.get();
     if al == 0 {
@@ -463,14 +760,31 @@ fn controller_message<B: Backend>(ctx: &ConnCtx<B>, cmd: &AuthCommand) -> Result
     if al != host_buffer_len(&cmd.dptr) {
         return Err(status::DATA_SGL_LEN_INVALID | status::DNR);
     }
-    let mut auth = admin.auth.borrow_mut();
-    let session = auth.as_mut().ok_or(INVALID)?;
     let al = usize::try_from(al).unwrap_or(usize::MAX);
     let cntlid = admin.cntlid.get();
-    let was_pending = session.pending();
-    let msg = session.respond(cntlid, al)?;
-    mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
-    Ok(msg)
+    let (job, group) = {
+        let mut auth = admin.auth.borrow_mut();
+        let session = auth.as_mut().ok_or(INVALID)?;
+        let was_pending = session.pending();
+        match session.respond(cntlid, al)? {
+            Answer::Message(msg) => {
+                mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
+                return Ok(msg);
+            }
+            Answer::KeyPair { job, group } => (job, group),
+        }
+    };
+    let pair = offload::run(move || DhKeyPair::generate(group)).await;
+    if !serving(admin) {
+        return Err(INVALID);
+    }
+    let mut auth = admin.auth.borrow_mut();
+    let Some(session) = auth.as_mut().filter(|s| s.owns_job(job)) else {
+        debug!(cntlid, job, "late key pair dropped");
+        return Err(INVALID);
+    };
+    // A Challenge leaves the gate as it was.
+    session.finish_challenge(cntlid, al, pair)
 }
 
 /// The length of the host buffer an SGL descriptor describes. A keyed SGL
@@ -487,22 +801,46 @@ fn host_buffer_len(sgl: &crate::spec::SglDescriptor) -> u32 {
 }
 
 /// The checks both commands open with: an admin queue still serving its
-/// controller, and DH-HMAC-CHAP's security protocol. The Linux host never sends either on an IO queue
-/// (since 6.16; older hosts do during re-authentication).
+/// controller, and DH-HMAC-CHAP's security protocol. The Linux host never
+/// sends either on an IO queue (since 6.16; older hosts do during
+/// re-authentication); dispatch refuses those first
+/// ([`refuse_on_io_queue`]).
 fn admin_queue<'a, B>(ctx: &'a ConnCtx<B>, cmd: &AuthCommand) -> Result<&'a AdminState<B>, u16> {
     let Role::Admin(admin) = &ctx.role else {
         return Err(INVALID);
     };
-    // As Connect: a slot task running after `close` or the controller's
-    // retirement must not write registry state by a cntlid that may
-    // already belong to another controller.
-    if admin.closing.get() || admin.retired.get() {
+    if !serving(admin) {
         return Err(INVALID);
     }
     if (cmd.secp, cmd.spsp0, cmd.spsp1) != (auth::SECP, auth::SPSP, auth::SPSP) {
         return Err(INVALID);
     }
     Ok(admin)
+}
+
+/// AUTH_SEND or AUTH_RECEIVE on an IO queue: refused as [`admin_queue`]
+/// refuses it, without the handlers' boxed futures, so the IO thread does
+/// not allocate for it.
+pub(crate) fn refuse_on_io_queue<B: Backend>(ctx: &ConnCtx<B>, sqe: &Sqe) -> Outcome {
+    let what = if sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND {
+        "AUTH_SEND"
+    } else {
+        "AUTH_RECEIVE"
+    };
+    warn!(
+        qid = ctx.queue.qid,
+        status = INVALID,
+        "{what} refused on an IO queue"
+    );
+    Outcome::status(ctx.cqe(0, sqe.cid.get(), INVALID))
+}
+
+/// Whether the admin queue still serves its controller. As Connect: a
+/// slot task running after `close` or the controller's retirement, or
+/// one whose DH job ended after them, must not write registry state by a
+/// cntlid that may already belong to another controller.
+fn serving<B>(admin: &AdminState<B>) -> bool {
+    !admin.closing.get() && !admin.retired.get()
 }
 
 /// Keeps the registry's IO-queue gate equal to [`Session::pending`]: open
@@ -538,6 +876,9 @@ impl<B> AdminState<B> {
     /// exchange is rewound to Negotiate, as nvmet's `auth_expired_work`
     /// does, and the controller and its IO queues stay. That covers a
     /// stalled re-authentication and a refused Success1 fetch.
+    ///
+    /// Either way a DH job in flight is no longer the session's, and its
+    /// result is dropped.
     pub(crate) fn auth_ended(&self, now: Instant) -> Option<bool> {
         let mut auth = self.auth.borrow_mut();
         let session = auth.as_mut()?;
@@ -546,9 +887,9 @@ impl<B> AdminState<B> {
         }
         if session.deadline.is_some_and(|deadline| now >= deadline) {
             session.deadline = None;
+            session.clear_exchange();
             if session.authenticated {
                 session.step = Step::Negotiate;
-                session.challenge.clear();
                 // nvmet sets dhchap_tid to -1.
                 session.t_id = u16::MAX;
                 debug!(
@@ -557,12 +898,13 @@ impl<B> AdminState<B> {
                 );
                 return None;
             }
-            session.failed = true;
             warn!(
                 cntlid = self.cntlid.get(),
                 step = ?session.step,
                 "authentication failed: timed out"
             );
+            session.failed = true;
+            session.step = Step::Failure2;
             return Some(true);
         }
         None
@@ -571,9 +913,18 @@ impl<B> AdminState<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
     use crate::auth;
     use crate::testutil::{connect_sqe, discovery_admin};
+
+    /// Polls `f` once with a waker that does nothing. A handler that never
+    /// awaits (the NULL group, a refused command) is then ready.
+    fn poll_once<F: Future>(f: F) -> Poll<F::Output> {
+        pin!(f).poll(&mut Context::from_waker(Waker::noop()))
+    }
 
     const KEY: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
 
@@ -583,7 +934,7 @@ mod tests {
     -> (Arc<Registry>, Rc<ConnCtx<crate::testutil::NoBackend>>) {
         let registry = Registry::new(1, 0xffef);
         let ctx = discovery_admin(&registry);
-        let outcome = crate::fabrics_exec::execute(&ctx, 0, &connect_sqe(0));
+        let outcome = crate::fabrics_exec::execute(&ctx, &connect_sqe(0));
         assert_eq!(outcome.cqe.status.get() >> 1, status::SUCCESS);
         let Role::Admin(admin) = &ctx.role else {
             unreachable!("admin queue")
@@ -595,7 +946,7 @@ mod tests {
         );
         session.authenticated = true;
         session.step = Step::Failure1;
-        *admin.auth.borrow_mut() = Some(session);
+        *admin.auth.borrow_mut() = Some(Box::new(session));
         ctx.close();
         (registry, ctx)
     }
@@ -607,7 +958,10 @@ mod tests {
         (cmd.secp, cmd.spsp0, cmd.spsp1) = (auth::SECP, auth::SPSP, auth::SPSP);
         cmd.tl.set(20);
         cmd.dptr.length.set(20);
-        assert_eq!(controller_message(&ctx, &cmd).unwrap_err(), INVALID);
+        assert_eq!(
+            poll_once(controller_message(&ctx, &cmd)),
+            Poll::Ready(Err(INVALID))
+        );
         assert!(!registry.snapshot()[0].auth_pending, "gate untouched");
     }
 
@@ -624,7 +978,7 @@ mod tests {
     fn admin_ctx() -> Rc<ConnCtx<crate::testutil::NoBackend>> {
         let registry = Registry::new(1, 0xffef);
         let ctx = discovery_admin(&registry);
-        let outcome = crate::fabrics_exec::execute(&ctx, 0, &connect_sqe(0));
+        let outcome = crate::fabrics_exec::execute(&ctx, &connect_sqe(0));
         assert_eq!(outcome.cqe.status.get() >> 1, status::SUCCESS);
         ctx
     }
@@ -643,7 +997,7 @@ mod tests {
         s.step = Step::Reply;
         s.t_id = 7;
         s.challenge = vec![1; 32];
-        *admin.auth.borrow_mut() = Some(s);
+        *admin.auth.borrow_mut() = Some(Box::new(s));
         assert_eq!(admin.auth_ended(t0 + Duration::from_secs(59)), None);
         assert_eq!(admin.auth_ended(late), None);
         let auth = admin.auth.borrow();
@@ -655,11 +1009,195 @@ mod tests {
         assert!(!s.pending() && !s.failed);
         drop(auth);
         // Not yet authenticated: the same deadline fails the session.
-        *admin.auth.borrow_mut() = Some(session(t0, Duration::from_secs(60)));
+        *admin.auth.borrow_mut() = Some(Box::new(session(t0, Duration::from_secs(60))));
         assert_eq!(admin.auth_ended(late), Some(true));
         let auth = admin.auth.borrow();
         let s = auth.as_ref().unwrap();
         assert!(s.failed && s.pending());
+    }
+
+    /// A Negotiate offering every hash and group, in transaction `t_id`.
+    fn negotiate_msg(t_id: u16) -> Vec<u8> {
+        let mut neg = Negotiate::new_zeroed();
+        neg.auth_type = auth_type::COMMON;
+        neg.auth_id = auth_id::NEGOTIATE;
+        neg.t_id.set(t_id);
+        neg.napd = 1;
+        neg.desc.authid = auth::AUTHID_DHCHAP;
+        (neg.desc.halen, neg.desc.dhlen) = (3, 6);
+        neg.desc.idlist[..3].copy_from_slice(&[1, 2, 3]);
+        neg.desc.idlist[auth::MAX_IDS..auth::MAX_IDS + 6].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
+        neg.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn messages_during_dh_work_fail_the_session() {
+        let mut reply = ReplyHeader::new_zeroed();
+        reply.auth_type = auth_type::DHCHAP;
+        reply.auth_id = auth_id::REPLY;
+        reply.t_id.set(7);
+        reply.hl = 32;
+        let mut reply = reply.as_bytes().to_vec();
+        reply.resize(reply.len() + 64, 0);
+        for (what, msg) in [("negotiate", negotiate_msg(7)), ("reply", reply)] {
+            let mut s = session(Instant::now(), Duration::from_secs(60));
+            s.t_id = 7;
+            s.step = Step::Busy(1);
+            assert!(s.accept(1, &msg, "h", "s").is_none(), "{what}: no job");
+            assert!(s.failed && s.pending(), "{what}");
+            assert_eq!(s.reason, reason::INCORRECT_MESSAGE, "{what}");
+            assert!(!s.owns_job(1), "{what}");
+        }
+        // An AUTH_RECEIVE: answered with a Failure1.
+        let mut s = session(Instant::now(), Duration::from_secs(60));
+        s.t_id = 7;
+        s.step = Step::Busy(1);
+        let Ok(Answer::Message(msg)) = s.respond(1, 4096) else {
+            panic!("a Failure1 is answered at once");
+        };
+        let (failure, _) = Failure::ref_from_prefix(&msg).unwrap();
+        assert_eq!(
+            (failure.auth_id, failure.rescode_exp),
+            (auth_id::FAILURE1, reason::FAILED)
+        );
+        assert!(s.failed && s.pending());
+        assert!(!s.owns_job(1));
+    }
+
+    /// A session for `KEY` in ffdhe8192, deadline 60 s after `t0`.
+    fn ffdhe_session(t0: Instant) -> Session {
+        let mut host = HostAuth::new(KEY, HashId::Sha256).expect("test key");
+        host.dhgroup = DhGroup::Ffdhe8192;
+        Session::new(Arc::new(host), t0, Duration::from_secs(60))
+    }
+
+    /// Whether `answer` is a Failure1, the one answer a failed session
+    /// gives.
+    fn is_failure1(answer: Result<Answer, u16>) -> bool {
+        let Ok(Answer::Message(msg)) = answer else {
+            return false;
+        };
+        Failure::ref_from_prefix(&msg).is_ok_and(|(f, _)| f.auth_id == auth_id::FAILURE1)
+    }
+
+    #[test]
+    fn failed_session_starts_no_dh_job() {
+        let t0 = Instant::now();
+        // A session that works: the Negotiate leads to a job.
+        let mut s = ffdhe_session(t0);
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s").is_none());
+        assert!(matches!(
+            s.respond(1, 4096),
+            Ok(Answer::KeyPair { job: 1, .. })
+        ));
+
+        // Failed by a message during the job, by a delivered Failure1, and
+        // by the deadline before the first authentication.
+        let during_job = |s: &mut Session| {
+            assert!(matches!(s.respond(1, 4096), Ok(Answer::KeyPair { .. })));
+            let mut reply = ReplyHeader::new_zeroed();
+            (reply.auth_type, reply.auth_id) = (auth_type::DHCHAP, auth_id::REPLY);
+            assert!(s.accept(1, reply.as_bytes(), "h", "s").is_none());
+        };
+        let failure1_delivered = |s: &mut Session| {
+            s.accept(1, &negotiate_msg(7)[..40], "h", "s");
+            assert!(is_failure1(s.respond(1, 4096)));
+        };
+        let deadline = |s: &mut Session| {
+            let ctx = admin_ctx();
+            let Role::Admin(admin) = &ctx.role else {
+                unreachable!("admin queue")
+            };
+            *admin.auth.borrow_mut() = Some(Box::new(std::mem::replace(s, ffdhe_session(t0))));
+            assert_eq!(admin.auth_ended(t0 + Duration::from_secs(61)), Some(true));
+            *s = *admin.auth.borrow_mut().take().unwrap();
+        };
+        /// A way to fail a session, by name.
+        type Fail<'f> = (&'static str, &'f dyn Fn(&mut Session));
+        let ways: [Fail<'_>; 3] = [
+            ("message during a job", &during_job),
+            ("Failure1 delivered", &failure1_delivered),
+            ("deadline", &deadline),
+        ];
+        for (what, fail) in ways {
+            let mut s = ffdhe_session(t0);
+            s.accept(1, &negotiate_msg(7), "h", "s");
+            fail(&mut s);
+            assert!(s.failed, "{what}");
+            let jobs = s.jobs;
+            // A Negotiate does not bring the failed session back...
+            assert!(s.accept(1, &negotiate_msg(8), "h", "s").is_none(), "{what}");
+            assert!(s.failed, "{what}");
+            // ...so the next AUTH_RECEIVE answers its Failure1, no job.
+            assert!(is_failure1(s.respond(1, 4096)), "{what}");
+            assert!(is_failure1(s.respond(1, 4096)), "{what}: again");
+            assert_eq!(s.jobs, jobs, "{what}: no job started");
+        }
+
+        // Whatever the step, a failed session's AUTH_RECEIVE starts no job.
+        for step in [Step::Challenge, Step::Success1] {
+            let mut s = ffdhe_session(t0);
+            s.failed = true;
+            s.step = step;
+            assert!(is_failure1(s.respond(1, 4096)), "{step:?}");
+            assert_eq!(s.jobs, 0, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn stale_dh_result_is_dropped() {
+        let ctx = admin_ctx();
+        let Role::Admin(admin) = &ctx.role else {
+            unreachable!("admin queue")
+        };
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(61);
+        let mut s = session(t0, Duration::from_secs(60));
+        s.authenticated = true;
+        s.step = Step::Reply;
+        *admin.auth.borrow_mut() = Some(Box::new(s));
+        let job = admin.auth.borrow_mut().as_mut().unwrap().start_job();
+        assert_eq!(job, 1);
+        assert!(admin.auth.borrow().as_ref().unwrap().owns_job(1));
+        // The deadline rewinds the authenticated session to Negotiate.
+        assert_eq!(admin.auth_ended(late), None);
+        let auth = admin.auth.borrow();
+        let s = auth.as_ref().unwrap();
+        assert_eq!(s.step, Step::Negotiate);
+        assert!(!s.owns_job(1));
+        drop(auth);
+        // Not yet authenticated: the deadline fails the session, which
+        // owns no job either.
+        let mut s = session(t0, Duration::from_secs(60));
+        let job = s.start_job();
+        *admin.auth.borrow_mut() = Some(Box::new(s));
+        assert_eq!(admin.auth_ended(late), Some(true));
+        assert!(!admin.auth.borrow().as_ref().unwrap().owns_job(job));
+    }
+
+    #[test]
+    fn dh_group_ids_are_the_wire_constants() {
+        for (group, id) in [
+            (DhGroup::Null, auth::DHGROUP_NULL),
+            (DhGroup::Ffdhe2048, auth::DHGROUP_FFDHE2048),
+            (DhGroup::Ffdhe3072, auth::DHGROUP_FFDHE3072),
+            (DhGroup::Ffdhe4096, auth::DHGROUP_FFDHE4096),
+            (DhGroup::Ffdhe6144, auth::DHGROUP_FFDHE6144),
+            (DhGroup::Ffdhe8192, auth::DHGROUP_FFDHE8192),
+        ] {
+            assert_eq!((group.id(), DhGroup::from_id(id)), (id, Some(group)));
+        }
+    }
+
+    #[test]
+    fn longest_messages_are_the_largest_hash_and_group() {
+        let (hl, p_size) = (HashId::Sha512.digest_len(), DhGroup::Ffdhe8192.prime_len());
+        assert_eq!(
+            LONGEST_CHALLENGE,
+            size_of::<ChallengeHeader>() + hl + p_size
+        );
+        assert_eq!(LONGEST_REPLY, size_of::<ReplyHeader>() + 2 * hl + p_size);
+        assert_eq!((LONGEST_CHALLENGE, LONGEST_REPLY), (1104, 1168));
     }
 
     #[test]

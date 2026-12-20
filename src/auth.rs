@@ -17,6 +17,16 @@ pub const AUTHID_DHCHAP: u8 = 1;
 pub const MAX_IDS: usize = 30;
 /// The null DH group identifier.
 pub const DHGROUP_NULL: u8 = 0;
+/// The ffdhe2048 DH group identifier (RFC 7919).
+pub const DHGROUP_FFDHE2048: u8 = 1;
+/// The ffdhe3072 DH group identifier (RFC 7919).
+pub const DHGROUP_FFDHE3072: u8 = 2;
+/// The ffdhe4096 DH group identifier (RFC 7919).
+pub const DHGROUP_FFDHE4096: u8 = 3;
+/// The ffdhe6144 DH group identifier (RFC 7919).
+pub const DHGROUP_FFDHE6144: u8 = 4;
+/// The ffdhe8192 DH group identifier (RFC 7919).
+pub const DHGROUP_FFDHE8192: u8 = 5;
 /// `rescode` of a Failure message: authentication failed.
 pub const RESCODE_FAILED: u8 = 1;
 

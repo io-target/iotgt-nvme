@@ -337,6 +337,7 @@ impl Subsystem {
 mod tests {
     use super::*;
     use crate::dhchap::HashId;
+    use crate::ffdhe::DhGroup;
 
     /// Parse a document expected to define exactly one `trtype` port.
     fn parse(json: &str, trtype: TransportType) -> Result<NvmetTarget, String> {
@@ -715,10 +716,9 @@ mod tests {
 
     #[test]
     fn unsupported_settings_are_refused_only_where_the_host_is_challenged() {
-        let ffdhe = format!(r#""key": "{DHCHAP_KEY}", "dhgroup": "ffdhe2048""#);
         let lone_ctrl = format!(r#""ctrl_key": "{DHCHAP_KEY}""#);
         let both = format!(r#""key": "{DHCHAP_KEY}", "ctrl_key": "{DHCHAP_KEY}""#);
-        for dhchap in [&ffdhe, &lone_ctrl, &both] {
+        for dhchap in [&lone_ctrl, &both] {
             // Linked only to an allow_any_host subsystem: never challenged.
             parse(
                 &hosts_doc(&host_with(dhchap), "1", r#"[ "nqn.h" ]"#),
@@ -748,17 +748,23 @@ mod tests {
             assert!(err.contains("subsystem 'nqn.b'"), "{dhchap}: {err}");
         }
         let err = parse(
-            &hosts_doc(&host_with(&ffdhe), "0", r#"[ "nqn.h" ]"#),
-            TransportType::Tcp,
-        )
-        .unwrap_err();
-        assert!(err.contains("issue #4") && err.contains("dhgroup"), "{err}");
-        let err = parse(
             &hosts_doc(&host_with(&lone_ctrl), "0", r#"[ "nqn.h" ]"#),
             TransportType::Tcp,
         )
         .unwrap_err();
         assert!(err.contains("ctrl_key without key"), "{err}");
+    }
+
+    #[test]
+    fn keyed_ffdhe_host_loads_on_a_served_acl_subsystem() {
+        let hosts = host_with(&format!(r#""key": "{DHCHAP_KEY}", "dhgroup": "ffdhe8192""#));
+        let t = parse(
+            &hosts_doc(&hosts, "0", r#"[ "nqn.h" ]"#),
+            TransportType::Tcp,
+        )
+        .unwrap();
+        assert!(t.hosts["nqn.h"].key.is_some());
+        assert_eq!(t.hosts["nqn.h"].dhgroup, DhGroup::Ffdhe8192);
     }
 
     #[test]
@@ -801,8 +807,8 @@ mod tests {
     #[test]
     fn duplicate_host_entry_is_refused() {
         // configfs holds one host per NQN, so a duplicate is a hand-written
-        // mistake. Letting the last entry win would drop a key (or an
-        // FFDHE refusal) and admit the host without authentication.
+        // mistake. Letting the last entry win would drop a key and admit
+        // the host without authentication.
         let keyed = format!(r#"{{ "nqn": "nqn.h", "dhchap": {{ "key": "{DHCHAP_KEY}" }} }}"#);
         let bare = r#"{ "nqn": "nqn.h" }"#;
         let ffdhe = format!(

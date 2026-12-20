@@ -443,7 +443,7 @@ mod tests {
         // The zeroed Connect data names no configured subsystem.
         let failed = admin_ctx(&registry, TransportType::Tcp);
         assert_eq!(failed.liveness_interval(), TICK_MIN, "before Connect");
-        let outcome = crate::fabrics_exec::execute(&failed, 0, &connect_sqe(1_000));
+        let outcome = crate::fabrics_exec::execute(&failed, &connect_sqe(1_000));
         assert_ne!(outcome.cqe.status.get() >> 1, crate::status::SUCCESS);
         assert!(registry.is_empty(), "no controller created");
         assert_eq!(
@@ -455,7 +455,7 @@ mod tests {
 
         let connected = discovery_admin(&registry);
         assert_eq!(connected.liveness_interval(), TICK_MIN, "before Connect");
-        let outcome = crate::fabrics_exec::execute(&connected, 0, &connect_sqe(1_000));
+        let outcome = crate::fabrics_exec::execute(&connected, &connect_sqe(1_000));
         assert_eq!(outcome.cqe.status.get() >> 1, crate::status::SUCCESS);
         assert_eq!(connected.liveness_interval(), interval_for(1_000));
     }
@@ -469,7 +469,7 @@ mod tests {
         let registry = Registry::new(1, 0xffef);
         let io = io_ctx(&registry);
         // Connect data with cntlid 0: no such controller.
-        let outcome = crate::fabrics_exec::execute(&io, 0, &connect_sqe(0));
+        let outcome = crate::fabrics_exec::execute(&io, &connect_sqe(0));
         assert_ne!(outcome.cqe.status.get() >> 1, crate::status::SUCCESS);
         assert_eq!(io.liveness_interval(), TICK_MIN);
     }

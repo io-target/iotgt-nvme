@@ -10,7 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::fabrics::ConnectData;
+use zerocopy::IntoBytes;
+
+use crate::fabrics::{ConnectData, fctype};
 use crate::spec::{Cqe, Sqe, admin_opcode};
 use crate::sqhd::SqHead;
 use crate::status;
@@ -92,8 +94,9 @@ pub struct AdminState<B> {
     /// [`ConnCtx::retire`]); neither may run twice.
     pub(crate) retired: Cell<bool>,
     /// Host authentication state, set at Connect for a keyed host.
-    /// `None`: no authentication is required.
-    pub(crate) auth: RefCell<Option<crate::auth_exec::Session>>,
+    /// `None`: no authentication is required. Boxed: most controllers
+    /// have none, and the IO queues' `Role` stays small.
+    pub(crate) auth: RefCell<Option<Box<crate::auth_exec::Session>>>,
 }
 
 impl<B> AdminState<B> {
@@ -102,7 +105,7 @@ impl<B> AdminState<B> {
         self.auth
             .borrow()
             .as_ref()
-            .is_some_and(crate::auth_exec::Session::pending)
+            .is_some_and(|session| session.pending())
     }
 }
 
@@ -336,7 +339,18 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
     // Fabrics commands are legal on both queue types.
     if sqe.opcode == admin_opcode::FABRICS {
         iotgt::engine::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
-        return crate::fabrics_exec::execute(ctx, tag, sqe);
+        // The in-band authentication commands may await DH work done off
+        // this thread. Boxed, so that rare wait does not grow every slot
+        // task's future, the IO queues' included. An IO queue refuses them
+        // before the box, so an IO thread does not allocate for one.
+        return match sqe.as_bytes()[4] {
+            fctype::AUTH_SEND | fctype::AUTH_RECEIVE if matches!(ctx.role, Role::Io(_)) => {
+                crate::auth_exec::refuse_on_io_queue(ctx, sqe)
+            }
+            fctype::AUTH_SEND => Box::pin(crate::auth_exec::send(ctx, tag, sqe)).await,
+            fctype::AUTH_RECEIVE => Box::pin(crate::auth_exec::receive(ctx, tag, sqe)).await,
+            _ => crate::fabrics_exec::execute(ctx, sqe),
+        };
     }
 
     match &ctx.role {
@@ -362,5 +376,50 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
             crate::admin::execute(ctx, admin, tag, sqe).await
         }
         Role::Io(io) => crate::io::execute(ctx, io, tag, sqe).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use zerocopy::{FromBytes, FromZeros};
+
+    use super::*;
+    use crate::fabrics::AuthCommand;
+    use crate::testutil::{allocations, io_ctx};
+
+    #[test]
+    fn auth_command_on_an_io_queue_is_refused_without_allocating() {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = io_ctx(&registry);
+        for fct in [fctype::AUTH_SEND, fctype::AUTH_RECEIVE] {
+            let mut cmd = AuthCommand::new_zeroed();
+            cmd.opcode = admin_opcode::FABRICS;
+            cmd.fctype = fct;
+            cmd.cid.set(9);
+            (cmd.secp, cmd.spsp0, cmd.spsp1) =
+                (crate::auth::SECP, crate::auth::SPSP, crate::auth::SPSP);
+            cmd.tl.set(16);
+            let sqe = Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let before = allocations();
+            let polled = pin!(execute(&ctx, 0, &sqe)).poll(&mut cx);
+            let allocated = allocations() - before;
+            let Poll::Ready(outcome) = polled else {
+                panic!("fctype {fct:#x}: not refused at once");
+            };
+            assert_eq!(
+                outcome.cqe.status.get() >> 1,
+                status::INVALID_FIELD | status::DNR,
+                "fctype {fct:#x}"
+            );
+            assert_eq!(outcome.cqe.cid.get(), 9, "fctype {fct:#x}");
+            assert_eq!(
+                allocated, 0,
+                "fctype {fct:#x}: allocations on the IO thread"
+            );
+        }
     }
 }
