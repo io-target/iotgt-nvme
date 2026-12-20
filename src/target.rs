@@ -70,6 +70,7 @@ pub fn build_port(
             spec.model.clone(),
             spec.allow_any_host,
             spec.allowed_hosts.clone(),
+            spec.host_auth.clone(),
             namespaces,
         ));
         subsystems.insert(spec.nqn.clone(), subsystem);

@@ -14,6 +14,8 @@ use std::sync::{Arc, RwLock};
 
 use iotgt::engine::backend::Backend;
 
+use crate::dhchap::HostAuth;
+
 /// Fabric transport serving a port. Protocol wire encodings (e.g. the
 /// NVMe-oF discovery-log TRTYPE byte) are the protocol layer's concern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub struct Subsystem<B> {
     pub allow_any_host: bool,
     /// Hostnqns admitted when `allow_any_host` is off (nvmet-style ACL).
     pub allowed_hosts: Vec<String>,
+    host_auth: BTreeMap<String, Arc<HostAuth>>,
     namespaces: RwLock<NsMap<B>>,
     generation: AtomicU64,
 }
@@ -116,6 +119,7 @@ impl<B: Backend> Subsystem<B> {
         model: String,
         allow_any_host: bool,
         allowed_hosts: Vec<String>,
+        host_auth: BTreeMap<String, Arc<HostAuth>>,
         namespaces: BTreeMap<u32, Arc<Namespace<B>>>,
     ) -> Self {
         Subsystem {
@@ -124,6 +128,7 @@ impl<B: Backend> Subsystem<B> {
             model,
             allow_any_host,
             allowed_hosts,
+            host_auth,
             namespaces: RwLock::new(Arc::new(namespaces)),
             generation: AtomicU64::new(1),
         }
@@ -133,6 +138,11 @@ impl<B: Backend> Subsystem<B> {
     /// `allowed_hosts`.
     pub fn admits(&self, hostnqn: &str) -> bool {
         self.allow_any_host || self.allowed_hosts.iter().any(|h| h == hostnqn)
+    }
+
+    /// The DH-HMAC-CHAP settings of `hostnqn`, if it must authenticate.
+    pub fn host_auth(&self, hostnqn: &str) -> Option<&Arc<HostAuth>> {
+        self.host_auth.get(hostnqn)
     }
 
     /// Current table snapshot (control plane and admin/cold paths).
