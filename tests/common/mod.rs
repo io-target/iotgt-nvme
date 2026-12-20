@@ -568,6 +568,24 @@ pub fn group_target(
     )
 }
 
+/// A target where [`HOSTNQN`] must authenticate with `key`, `hash` and the
+/// DH group `group`, and the controller holds `ctrl_key` to answer a host
+/// challenge.
+pub fn ctrl_key_target(
+    key: &str,
+    ctrl_key: &str,
+    hash: iotgt_nvme::dhchap::HashId,
+    group: DhGroup,
+) -> std::net::SocketAddr {
+    let mut auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
+    auth.dhgroup = group;
+    auth.ctrl_key = Some(dhchap::Secret::parse(ctrl_key).expect("test ctrl key"));
+    table_target(
+        [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
+        true,
+    )
+}
+
 /// A target whose host table is `hosts`, and whose subsystem admits those
 /// hosts and [`HOSTNQN`].
 pub fn hosts_target(
@@ -747,14 +765,39 @@ pub fn host_r1(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
 /// `cvalid` 0 and a non-zero S2. In an FFDHE group it draws a key pair,
 /// computes R1 over the augmented challenge, and sends its public value.
 pub fn reply_to(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
+    host_reply(key, challenge, t_id, false, HOST_S2).msg
+}
+
+/// The S2 the test host sends, as the Linux host sends a random non-zero one.
+pub const HOST_S2: u32 = 0x5EED;
+
+/// A Reply as [`host_reply`] built it.
+pub struct HostReply {
+    /// The message.
+    pub msg: Vec<u8>,
+    /// The negotiated hash, from the Challenge.
+    pub hash: dhchap::HashId,
+    /// Ca2, when the Reply carries a host challenge: C2 itself in the NULL
+    /// group, else C2 under the session key.
+    pub ca2: Option<Vec<u8>>,
+}
+
+/// The host's Reply to `challenge` with `key`, as [`HOSTNQN`] to [`NQN`]
+/// in transaction `t_id`: R1 over Ca1, then C2 (random with `cvalid`, else
+/// zero), S2 = `s2`, and the host's public value in an FFDHE group.
+pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32) -> HostReply {
     let (ch, rest) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
     assert_eq!(ch.auth_id, auth::auth_id::CHALLENGE, "expected a Challenge");
     let hash = dhchap::HashId::from_id(ch.hashid).expect("a known hash");
     let group = DhGroup::from_id(ch.dhgid).expect("a known DH group");
     let hl = usize::from(ch.hl);
     let c1 = &rest[..hl];
-    let (ca1, dh_value) = if group == DhGroup::Null {
-        (c1.to_vec(), Vec::new())
+    let mut c2 = vec![0; hl];
+    if cvalid {
+        dhchap::fill_random(&mut c2).unwrap();
+    }
+    let (ca1, ca2, dh_value) = if group == DhGroup::Null {
+        (c1.to_vec(), c2.clone(), Vec::new())
     } else {
         let ctrl_value = &rest[hl..hl + usize::from(ch.dhvlen.get())];
         let pair = DhKeyPair::generate(group).unwrap();
@@ -764,6 +807,7 @@ pub fn reply_to(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
         let ks = dhchap::session_key(hash, &shared);
         (
             dhchap::augmented_challenge(hash, &ks, c1).to_vec(),
+            dhchap::augmented_challenge(hash, &ks, &c2).to_vec(),
             pair.public_value().to_vec(),
         )
     };
@@ -777,7 +821,61 @@ pub fn reply_to(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
         subsysnqn: NQN,
     };
     let r1 = dhchap::host_response(hash, &dhchap::transform_key(&secret, HOSTNQN), &transcript);
-    reply_msg_dh(t_id, &r1, &vec![0; hl], 0, 0x5EED, &dh_value)
+    HostReply {
+        msg: reply_msg_dh(t_id, &r1, &c2, u8::from(cvalid), s2, &dh_value),
+        hash,
+        ca2: cvalid.then_some(ca2),
+    }
+}
+
+/// The controller's response R2 that `ctrl_key` gives over `ca2` and
+/// `s2`, from [`NQN`] to [`HOSTNQN`] in transaction `t_id`.
+pub fn controller_r2(
+    ctrl_key: &str,
+    hash: dhchap::HashId,
+    ca2: &[u8],
+    s2: u32,
+    t_id: u16,
+) -> Vec<u8> {
+    let secret = dhchap::Secret::parse(ctrl_key).unwrap();
+    let transcript = dhchap::Transcript {
+        challenge: ca2,
+        seqnum: s2,
+        t_id,
+        sc_c: 0,
+        hostnqn: HOSTNQN,
+        subsysnqn: NQN,
+    };
+    dhchap::controller_response(hash, &dhchap::transform_key(&secret, NQN), &transcript)
+}
+
+/// R2 in `success1`, if it is a Success1 with `rvalid` set.
+pub fn r2_of(success1: &[u8]) -> Option<&[u8]> {
+    let (s1, rest) = auth::Success1Header::ref_from_prefix(success1).ok()?;
+    if s1.rvalid != 1 {
+        return None;
+    }
+    rest.get(..usize::from(s1.hl))
+}
+
+/// A Success2 in transaction `t_id`.
+pub fn success2_msg(t_id: u16) -> Vec<u8> {
+    let mut msg = auth::Success2::new_zeroed();
+    msg.auth_type = auth::auth_type::DHCHAP;
+    msg.auth_id = auth::auth_id::SUCCESS2;
+    msg.t_id.set(t_id);
+    msg.as_bytes().to_vec()
+}
+
+/// A host Failure2 in transaction `t_id` with reason `reason`.
+pub fn failure2_msg(t_id: u16, reason: u8) -> Vec<u8> {
+    let mut msg = auth::Failure::new_zeroed();
+    msg.auth_type = auth::auth_type::COMMON;
+    msg.auth_id = auth::auth_id::FAILURE2;
+    msg.t_id.set(t_id);
+    msg.rescode = auth::RESCODE_FAILED;
+    msg.rescode_exp = reason;
+    msg.as_bytes().to_vec()
 }
 
 /// `msg`'s rescode_exp if it is a Failure1 for `t_id`.
@@ -798,7 +896,9 @@ fn failure1_reason(msg: &[u8], t_id: u16) -> Option<u8> {
 pub struct HostExchange<'a> {
     /// The host's secret.
     pub key: &'a str,
-    /// The controller's secret, to authenticate the controller.
+    /// The controller's secret, to authenticate the controller: the host
+    /// sends a challenge (`cvalid` 1, a random C2, S2 [`HOST_S2`]) and
+    /// checks R2 with it.
     pub ctrl_key: Option<&'a str>,
     /// The transaction id.
     pub t_id: u16,
@@ -818,7 +918,8 @@ pub enum ExchangeResult {
     },
     /// The controller sent Failure1 with this reason.
     Failure1 { reason: u8 },
-    /// The host refused the controller's response R2.
+    /// The host refused the controller's response R2 (wrong, or missing)
+    /// and sent a Failure2.
     ControllerRejected,
 }
 
@@ -868,9 +969,11 @@ impl Client {
     }
 
     /// Run one exchange as the Linux host does: Negotiate (`sc_c` 0), the
-    /// Challenge (AL 4096), a one-way Reply ([`reply_to`]), then Success1
-    /// (AL 4096). Every command must complete SUCCESS; the outcome is
-    /// in-band.
+    /// Challenge (AL 4096), the Reply ([`host_reply`], with a host
+    /// challenge when `ex.ctrl_key` is set), then Success1 (AL 4096). With
+    /// a controller key, the host checks R2 and sends Success2 when it is
+    /// right, or Failure2 (FAILED) when it is wrong or missing. Every
+    /// command must complete SUCCESS; the outcome is in-band.
     pub fn run_exchange(&mut self, ex: &HostExchange<'_>) -> ExchangeResult {
         let negotiate = negotiate_msg(ex.t_id, 0, ex.hashes, ex.groups);
         let cqe = self.auth_send(&negotiate, 0x7001);
@@ -880,7 +983,8 @@ impl Client {
         if let Some(reason) = failure1_reason(&challenge, ex.t_id) {
             return ExchangeResult::Failure1 { reason };
         }
-        let cqe = self.auth_send(&reply_to(ex.key, &challenge, ex.t_id), 0x7003);
+        let reply = host_reply(ex.key, &challenge, ex.t_id, ex.ctrl_key.is_some(), HOST_S2);
+        let cqe = self.auth_send(&reply.msg, 0x7003);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "reply");
         let (cqe, success1) = self.auth_receive(4096, 0x7004);
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "success1");
@@ -893,6 +997,17 @@ impl Client {
             (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, ex.t_id),
             "expected Success1"
         );
+        if let (Some(ctrl_key), Some(ca2)) = (ex.ctrl_key, &reply.ca2) {
+            let want = controller_r2(ctrl_key, reply.hash, ca2, HOST_S2, ex.t_id);
+            if r2_of(&success1) != Some(&want[..]) {
+                let failure2 = failure2_msg(ex.t_id, auth::reason::FAILED);
+                let cqe = self.auth_send(&failure2, 0x7005);
+                assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "failure2");
+                return ExchangeResult::ControllerRejected;
+            }
+            let cqe = self.auth_send(&success2_msg(ex.t_id), 0x7005);
+            assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "success2");
+        }
         ExchangeResult::Authenticated {
             challenge,
             success1,
