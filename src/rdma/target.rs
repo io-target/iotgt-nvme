@@ -1687,6 +1687,7 @@ mod tests {
             recv_buf_bytes: 0,
             poll: false,
             subsystems: BTreeMap::new(),
+            hosts: Arc::default(),
         })
     }
 

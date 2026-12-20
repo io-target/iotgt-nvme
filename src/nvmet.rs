@@ -48,6 +48,9 @@ pub struct NvmetTarget {
     /// several ports is instantiated independently by each port's
     /// process.
     pub subsystems: Vec<SubsystemConfig>,
+    /// Every `hosts[]` entry of the file, keyed or not, by hostnqn. Hosts
+    /// are global in nvmet: they do not depend on the exported subsystems.
+    pub hosts: BTreeMap<String, Arc<HostAuth>>,
 }
 
 /// Load and validate a config file: one [`NvmetTarget`] per port
@@ -198,7 +201,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
         let attrs =
             HostAuth::from_attrs(&host.dhchap).map_err(|e| format!("host '{}': {e}", host.nqn))?;
         let parsed = ParsedHost {
-            auth: attrs.auth.map(Arc::new),
+            auth: Arc::new(attrs.auth),
             unsupported: attrs.unsupported,
         };
         // configfs holds one host per NQN. Letting the last entry win
@@ -207,6 +210,10 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             return Err(format!("host '{}' is listed more than once", host.nqn));
         }
     }
+    let hosts: BTreeMap<String, Arc<HostAuth>> = host_auth
+        .iter()
+        .map(|(nqn, host)| ((*nqn).to_owned(), Arc::clone(&host.auth)))
+        .collect();
     let mut ports: Vec<&Port> = config
         .ports
         .iter()
@@ -249,6 +256,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             portid: port.portid,
             listen: SocketAddr::new(ip, svc),
             subsystems,
+            hosts: hosts.clone(),
         });
     }
     Ok(targets)
@@ -256,8 +264,8 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
 
 /// A host entry after its format checks.
 struct ParsedHost {
-    /// Its DH-HMAC-CHAP settings, if it has a key.
-    auth: Option<Arc<HostAuth>>,
+    /// Its DH-HMAC-CHAP settings.
+    auth: Arc<HostAuth>,
     /// Why the target cannot honor the entry yet. Refused only where
     /// the host would be challenged.
     unsupported: Option<String>,
@@ -293,22 +301,18 @@ impl Subsystem {
         }
         let allow_any_host = self.attr.get("allow_any_host").is_some_and(|v| v == "1");
         // nvmet_setup_auth: only a subsystem that checks the ACL asks a
-        // listed host to authenticate.
-        let mut challenged = BTreeMap::new();
+        // listed host to authenticate, so only there is a setting the
+        // target cannot honor yet refused.
         if !allow_any_host {
             for nqn in &self.allowed_hosts {
-                let Some(host) = host_auth.get(nqn.as_str()) else {
-                    continue;
-                };
-                if let Some(why) = &host.unsupported {
+                if let Some(why) = host_auth
+                    .get(nqn.as_str())
+                    .and_then(|h| h.unsupported.as_ref())
+                {
                     return Err(format!("subsystem '{}': host '{nqn}': {why}", self.nqn));
-                }
-                if let Some(auth) = &host.auth {
-                    challenged.insert(nqn.clone(), Arc::clone(auth));
                 }
             }
         }
-        let host_auth = challenged;
         Ok(SubsystemConfig {
             nqn: self.nqn.clone(),
             serial: self
@@ -324,7 +328,6 @@ impl Subsystem {
             // Kernel default: deny unless listed.
             allow_any_host,
             allowed_hosts: self.allowed_hosts.clone(),
-            host_auth,
             namespaces,
         })
     }
@@ -646,13 +649,31 @@ mod tests {
     const DHCHAP_KEY: &str = "DHHC-1:00:ia6zGodOr4SEG0Zzaw398rpY0wqipUWj4jWjUh4HWUz6aQ2n:";
 
     #[test]
-    fn keyed_host_is_attached_to_its_subsystem() {
+    fn keyed_host_reaches_the_table() {
         let doc = hosts_doc(&dhchap_host(DHCHAP_KEY, ""), "0", r#"[ "nqn.h" ]"#);
         let t = parse(&doc, TransportType::Tcp).unwrap();
-        assert_eq!(
-            t.subsystems[0].host_auth.get("nqn.h").unwrap().hash,
-            HashId::Sha256
+        let host = &t.hosts["nqn.h"];
+        assert!(host.key.is_some());
+        assert_eq!(host.hash, HashId::Sha256);
+    }
+
+    #[test]
+    fn every_host_entry_reaches_the_table() {
+        let hosts = format!(
+            r#"[ {{ "nqn": "nqn.keyed", "dhchap": {{ "key": "{DHCHAP_KEY}" }} }},
+                 {{ "nqn": "nqn.keyless", "dhchap": {{ "hash": "hmac(sha512)" }} }},
+                 {{ "nqn": "nqn.unlinked" }} ]"#
         );
+        let t = parse(
+            &hosts_doc(&hosts, "0", r#"[ "nqn.keyed", "nqn.keyless" ]"#),
+            TransportType::Tcp,
+        )
+        .unwrap();
+        assert_eq!(t.hosts.len(), 3);
+        assert!(t.hosts["nqn.keyed"].key.is_some());
+        assert!(t.hosts["nqn.keyless"].key.is_none());
+        assert_eq!(t.hosts["nqn.keyless"].hash, HashId::Sha512);
+        assert!(t.hosts["nqn.unlinked"].key.is_none());
     }
 
     #[test]
@@ -731,10 +752,7 @@ mod tests {
             TransportType::Tcp,
         )
         .unwrap_err();
-        assert!(
-            err.contains("issue #4") && err.contains("ffdhe2048"),
-            "{err}"
-        );
+        assert!(err.contains("issue #4") && err.contains("dhgroup"), "{err}");
         let err = parse(
             &hosts_doc(&host_with(&lone_ctrl), "0", r#"[ "nqn.h" ]"#),
             TransportType::Tcp,
@@ -753,7 +771,7 @@ mod tests {
             TransportType::Tcp,
         )
         .unwrap();
-        assert!(t.subsystems[0].host_auth.is_empty());
+        assert!(t.hosts["nqn.h"].key.is_none());
         // A name nobody knows is a format error wherever the host is.
         let hosts = host_with(r#""dhgroup": "ffdhe1024""#);
         let err = parse(&hosts_doc(&hosts, "1", "[]"), TransportType::Tcp).unwrap_err();
@@ -820,7 +838,7 @@ mod tests {
             TransportType::Tcp,
         )
         .unwrap();
-        assert_eq!(t.subsystems[0].host_auth["nqn.h"].hash, HashId::Sha256);
+        assert_eq!(t.hosts["nqn.h"].hash, HashId::Sha256);
     }
 
     #[test]
@@ -845,7 +863,11 @@ mod tests {
             r#"[ {{ "nqn": "nqn.x", "dhchap": {{ "key": "{DHCHAP_KEY}", "hash": "md5" }} }} ]"#
         );
         let err = parse(&hosts_doc(&hosts, "1", "[]"), TransportType::Tcp).unwrap_err();
-        assert!(err.contains("host 'nqn.x'") && err.contains("md5"), "{err}");
+        assert!(
+            err.contains("host 'nqn.x'") && err.contains("dhchap hash"),
+            "{err}"
+        );
+        assert!(!err.contains("md5"), "{err}");
     }
 
     #[test]
@@ -868,17 +890,15 @@ mod tests {
         for (hosts, any, allowed) in cases {
             let t = parse(&hosts_doc(&hosts, any, allowed), TransportType::Tcp)
                 .unwrap_or_else(|e| panic!("{hosts} any={any} {allowed}: {e}"));
-            assert!(
-                t.subsystems[0].host_auth.is_empty(),
-                "{hosts} {any} {allowed}"
-            );
+            // Loaded without refusal; the entry is in the table either way.
+            assert_eq!(t.hosts.len(), 1, "{hosts} {any} {allowed}");
         }
     }
 
     #[test]
     fn only_exported_subsystems_get_host_auth() {
         // nqn.b makes nqn.h authenticate but no tcp port exports it, so
-        // nothing of it reaches the served model.
+        // no subsystem of it reaches the served model.
         let doc = format!(
             r#"{{ "hosts": {},
                  "ports": [ {{ "addr": {{ "traddr": "127.0.0.1", "trsvcid": "4420",
@@ -892,7 +912,7 @@ mod tests {
         );
         let config = parse(&doc, TransportType::Tcp).unwrap();
         assert_eq!(config.subsystems.len(), 1);
-        assert!(config.subsystems[0].host_auth.is_empty());
+        assert!(config.hosts["nqn.h"].key.is_some());
     }
 
     #[test]

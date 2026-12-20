@@ -14,6 +14,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Sha256, Sha384, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ffdhe::DhGroup;
+
 /// An HMAC hash of DH-HMAC-CHAP, numbered as on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashId {
@@ -106,6 +108,7 @@ impl fmt::Display for SecretError {
 impl std::error::Error for SecretError {}
 
 /// A parsed `DHHC-1` secret: the key bytes and the optional transform hash.
+#[derive(Clone)]
 pub struct Secret {
     key: Zeroizing<Vec<u8>>,
     transform: Option<HashId>,
@@ -172,19 +175,87 @@ impl fmt::Debug for Secret {
 }
 
 /// One host's DH-HMAC-CHAP settings.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HostAuth {
-    /// The host's secret.
-    pub key: Secret,
+    /// The host's secret; a host without one is not asked to authenticate.
+    pub key: Option<Secret>,
+    /// The controller's secret, for bidirectional authentication.
+    pub ctrl_key: Option<Secret>,
     /// The HMAC hash the target offers.
     pub hash: HashId,
+    /// The Diffie-Hellman group the target offers.
+    pub dhgroup: DhGroup,
+}
+
+impl Default for HostAuth {
+    /// No keys, SHA-256 and the NULL group.
+    fn default() -> HostAuth {
+        HostAuth {
+            key: None,
+            ctrl_key: None,
+            hash: HashId::Sha256,
+            dhgroup: DhGroup::Null,
+        }
+    }
 }
 
 impl HostAuth {
-    /// Builds settings from a secret text and a hash.
+    /// Builds settings from a secret text and a hash: no controller key,
+    /// the NULL group.
     pub fn new(key: &str, hash: HashId) -> Result<HostAuth, String> {
         let key = Secret::parse(key).map_err(|e| format!("dhchap key: {e}"))?;
-        Ok(HostAuth { key, hash })
+        Ok(HostAuth {
+            key: Some(key),
+            hash,
+            ..HostAuth::default()
+        })
+    }
+
+    /// These settings with the `key`, `ctrl_key`, `hash` and `dhgroup`
+    /// attributes named in `attrs` replaced. Values are trimmed; an empty
+    /// value clears a secret, or returns `hash` or `dhgroup` to the
+    /// default. Errors name the attribute, never its value. The values may
+    /// be any string type, so a caller can hold secrets in `Zeroizing`.
+    pub fn with_attrs<V: AsRef<str>>(
+        &self,
+        attrs: &BTreeMap<String, V>,
+    ) -> Result<HostAuth, String> {
+        let mut out = self.clone();
+        let get = |name: &str| attrs.get(name).map(|v| v.as_ref().trim());
+        let secret = |name: &str, v: &str| -> Result<Option<Secret>, String> {
+            if v.is_empty() {
+                return Ok(None);
+            }
+            Secret::parse(v)
+                .map(Some)
+                .map_err(|e| format!("dhchap {name}: {e}"))
+        };
+        if let Some(v) = get("key") {
+            out.key = secret("key", v)?;
+        }
+        if let Some(v) = get("ctrl_key") {
+            out.ctrl_key = secret("ctrl_key", v)?;
+        }
+        if let Some(v) = get("hash") {
+            out.hash = if v.is_empty() {
+                HashId::Sha256
+            } else {
+                HashId::from_name(v).ok_or_else(|| {
+                    "dhchap hash is not one of hmac(sha256), hmac(sha384), hmac(sha512)".to_owned()
+                })?
+            };
+        }
+        if let Some(v) = get("dhgroup") {
+            out.dhgroup = if v.is_empty() {
+                DhGroup::Null
+            } else {
+                DhGroup::from_name(v).ok_or_else(|| {
+                    "dhchap dhgroup is not one of null, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192"
+                        .to_owned()
+                })?
+            };
+        }
+        Ok(out)
     }
 
     /// Reads the nvmetcli `dhchap` attributes of a host entry.
@@ -194,44 +265,21 @@ impl HostAuth {
     /// honor yet are not: they come back in [`HostAttrs::unsupported`],
     /// for the caller to refuse where the host would be challenged.
     pub fn from_attrs(attrs: &BTreeMap<String, String>) -> Result<HostAttrs, String> {
-        let get = |name: &str| attrs.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
-        let key = get("key");
-        let mut unsupported = None;
-        if let Some(ctrl_key) = get("ctrl_key") {
-            Secret::parse(ctrl_key).map_err(|e| format!("dhchap ctrl_key: {e}"))?;
-            unsupported = Some(if key.is_none() {
-                "dhchap ctrl_key without key".to_owned()
-            } else {
+        let auth = HostAuth::default().with_attrs(attrs)?;
+        let unsupported = if auth.ctrl_key.is_some() && auth.key.is_none() {
+            Some("dhchap ctrl_key without key".to_owned())
+        } else if auth.ctrl_key.is_some() {
+            Some(
                 "dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)"
-                    .to_owned()
-            });
-        }
-        let hash = match get("hash") {
-            None => HashId::Sha256,
-            Some(h) => HashId::from_name(h).ok_or_else(|| {
-                format!("dhchap hash '{h}' is not one of hmac(sha256), hmac(sha384), hmac(sha512)")
-            })?,
+                    .to_owned(),
+            )
+        } else if auth.key.is_some() && auth.dhgroup != DhGroup::Null {
+            // nvmet does not challenge a host without a key, so its group
+            // asks for nothing.
+            Some("dhchap dhgroup is not supported yet (FFDHE groups come with issue #4)".to_owned())
+        } else {
+            None
         };
-        match get("dhgroup") {
-            None | Some("null") => {}
-            Some(g @ ("ffdhe2048" | "ffdhe3072" | "ffdhe4096" | "ffdhe6144" | "ffdhe8192")) => {
-                // nvmet does not challenge a host without a key, so its
-                // group asks for nothing.
-                if key.is_some() {
-                    unsupported.get_or_insert_with(|| {
-                        format!(
-                            "dhchap dhgroup '{g}' is not supported yet (FFDHE groups come with issue #4)"
-                        )
-                    });
-                }
-            }
-            Some(g) => {
-                return Err(format!(
-                    "dhchap dhgroup '{g}' is not one of null, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192"
-                ));
-            }
-        }
-        let auth = key.map(|k| HostAuth::new(k, hash)).transpose()?;
         Ok(HostAttrs { auth, unsupported })
     }
 }
@@ -239,8 +287,9 @@ impl HostAuth {
 /// What [`HostAuth::from_attrs`] read from one host entry.
 #[derive(Debug)]
 pub struct HostAttrs {
-    /// The host's settings, or `None` when it has no `key`.
-    pub auth: Option<HostAuth>,
+    /// The host's settings; a keyless entry still carries its hash and
+    /// group.
+    pub auth: HostAuth,
     /// Why the target cannot honor the entry yet, if so. Refuse it only
     /// where the host would be challenged.
     pub unsupported: Option<String>,
@@ -528,15 +577,22 @@ mod tests {
         };
         // Defaults; an empty key means "no authentication".
         let auth = |p: &[(&str, &str)]| HostAuth::from_attrs(&attrs(p)).unwrap().auth;
-        let a = auth(&[("key", XX01)]).unwrap();
+        let a = auth(&[("key", XX01)]);
+        assert!(a.key.is_some());
         assert_eq!(a.hash, HashId::Sha256);
-        assert!(auth(&[("key", ""), ("hash", "hmac(sha256)"), ("dhgroup", "null")]).is_none());
+        assert!(
+            auth(&[("key", ""), ("hash", "hmac(sha256)"), ("dhgroup", "null")])
+                .key
+                .is_none()
+        );
         assert_eq!(
-            auth(&[("key", XX00), ("hash", "hmac(sha512)")])
-                .unwrap()
-                .hash,
+            auth(&[("key", XX00), ("hash", "hmac(sha512)")]).hash,
             HashId::Sha512
         );
+        // A keyless entry keeps its hash and group.
+        let k = auth(&[("hash", "hmac(sha384)"), ("dhgroup", "ffdhe3072")]);
+        assert!(k.key.is_none());
+        assert_eq!((k.hash, k.dhgroup), (HashId::Sha384, DhGroup::Ffdhe3072));
         // Not supported yet: parsed, and reported for the caller to scope.
         let unsupported = |p: &[(&str, &str)]| {
             HostAuth::from_attrs(&attrs(p))
@@ -567,5 +623,61 @@ mod tests {
         assert!(err(&[("key", XX00), ("hash", "hmac(md5)")]).contains("not one of"));
         let bad = err(&[("key", "DHHC-1:00:AAAA:")]);
         assert!(bad.contains("key") && !bad.contains("AAAA"), "{bad}");
+    }
+
+    fn attrs_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn with_attrs_changes_only_what_is_named() {
+        let base = HostAuth::new(XX01, HashId::Sha384).unwrap();
+        let out = base
+            .with_attrs(&attrs_of(&[
+                ("dhgroup", " ffdhe4096\n"),
+                ("ctrl_key", XX00),
+            ]))
+            .unwrap();
+        assert!(out.key.is_some() && out.ctrl_key.is_some());
+        assert_eq!(out.hash, HashId::Sha384);
+        assert_eq!(out.dhgroup, DhGroup::Ffdhe4096);
+        // The original is untouched.
+        assert!(base.ctrl_key.is_none() && base.dhgroup == DhGroup::Null);
+        // Nothing named, nothing changed.
+        let same = out.with_attrs(&BTreeMap::<String, String>::new()).unwrap();
+        assert_eq!((same.hash, same.dhgroup), (out.hash, out.dhgroup));
+        assert!(same.key.is_some() && same.ctrl_key.is_some());
+    }
+
+    #[test]
+    fn with_attrs_empty_clears_and_resets() {
+        let base = HostAuth::new(XX01, HashId::Sha512)
+            .unwrap()
+            .with_attrs(&attrs_of(&[("ctrl_key", XX00), ("dhgroup", "ffdhe2048")]))
+            .unwrap();
+        let out = base
+            .with_attrs(&attrs_of(&[
+                ("key", " "),
+                ("ctrl_key", ""),
+                ("hash", ""),
+                ("dhgroup", ""),
+            ]))
+            .unwrap();
+        assert!(out.key.is_none() && out.ctrl_key.is_none());
+        assert_eq!((out.hash, out.dhgroup), (HashId::Sha256, DhGroup::Null));
+    }
+
+    #[test]
+    fn with_attrs_errors_never_quote_the_value() {
+        for name in ["key", "ctrl_key", "hash", "dhgroup"] {
+            let err = HostAuth::default()
+                .with_attrs(&attrs_of(&[(name, "DHHC-1:00:not-a-key-SECRETMARK:")]))
+                .unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(!err.contains("SECRETMARK"), "{err}");
+        }
     }
 }

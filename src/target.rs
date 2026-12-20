@@ -70,7 +70,6 @@ pub fn build_port(
             spec.model.clone(),
             spec.allow_any_host,
             spec.allowed_hosts.clone(),
-            spec.host_auth.clone(),
             namespaces,
         ));
         subsystems.insert(spec.nqn.clone(), subsystem);
@@ -85,6 +84,7 @@ pub fn build_port(
         recv_buf_bytes: nvme.recv_buf_bytes,
         poll: nvme.poll,
         subsystems,
+        hosts: Arc::clone(&nvme.hosts),
     });
     let registry = Registry::new(nvme.cntlid_range.0, nvme.cntlid_range.1);
     Ok(Arc::new(NvmePort { port, registry }))

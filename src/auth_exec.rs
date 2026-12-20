@@ -249,7 +249,11 @@ impl Session {
             hostnqn,
             subsysnqn,
         };
-        let key = dhchap::transform_key(&self.host.key, hostnqn);
+        // Connect only starts a session for a host with a key.
+        let Some(host_key) = &self.host.key else {
+            return Err(reason::FAILED);
+        };
+        let key = dhchap::transform_key(host_key, hostnqn);
         if !dhchap::verify_host_response(self.hash, &key, &transcript, response) {
             return Err(reason::FAILED);
         }

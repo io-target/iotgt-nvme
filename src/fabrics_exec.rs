@@ -121,7 +121,15 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                         status::CONNECT_INVALID_HOST | status::DNR,
                     ));
                 }
-                host_auth = subsys.host_auth(hostnqn).cloned();
+                // nvmet_setup_auth: only a subsystem that checks the ACL
+                // asks a listed host with a key to authenticate.
+                if !subsys.allow_any_host {
+                    host_auth = ctx
+                        .port
+                        .hosts
+                        .get(hostnqn)
+                        .filter(|host| host.key.is_some());
+                }
                 *admin.subsys.borrow_mut() = Some(Arc::clone(subsys));
             }
             if data.cntlid.get() != 0xFFFF {

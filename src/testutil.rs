@@ -58,6 +58,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         recv_buf_bytes: 0,
         poll: false,
         subsystems: BTreeMap::new(),
+        hosts: Arc::default(),
     })
 }
 
