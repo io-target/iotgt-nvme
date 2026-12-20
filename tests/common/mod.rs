@@ -5,9 +5,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use iotgt_nvme::fabrics::{ConnectCommand, ConnectData, fctype};
+use iotgt_nvme::fabrics::{AuthCommand, ConnectCommand, ConnectData, fctype};
 use iotgt_nvme::pdu::{self, DecodedPdu, PduDecoder, PduKind};
-use iotgt_nvme::{digest, spec, status};
+use iotgt_nvme::{auth, dhchap, digest, spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 pub const NQN: &str = "nqn.2026-06.io.iotgt:test";
@@ -478,12 +478,9 @@ impl Client {
 
 /// The Task 1 DH-HMAC-CHAP test keys (`DHHC-1`, transform ids 0 to 3).
 pub const KEY_XX00: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
-#[allow(dead_code)]
 pub const KEY_XX01: &str = "DHHC-1:01:S05+q3gyOxfn44Dz8WS6C6zjMqqlG49a6qHOB3tz8pA+IePm:";
-#[allow(dead_code)]
 pub const KEY_XX02: &str =
     "DHHC-1:02:P4byn1Df/qngQFGBY1gDgid8wVA1Q3BvLNWgTckorBExl2duhKxVzvORGK5XMVCnDNr60w==:";
-#[allow(dead_code)]
 pub const KEY_XX03: &str = "DHHC-1:03:13bSioicOGVROYDC/AXiFBL9Q1ByfILWzdISP+5e6khDNzAF7Kn+/HbxDxokMODgO2by3CnnvQFrkEvTjWvhpgZAQRY=:";
 
 /// A single-memory target admitting only [`HOSTNQN`], with `host_auth`
@@ -502,19 +499,16 @@ fn restricted_target(
 }
 
 /// A target where [`HOSTNQN`] must authenticate with `key` and `hash`.
-#[allow(dead_code)]
 pub fn auth_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::SocketAddr {
     let auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
     restricted_target([(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into())
 }
 
 /// The same target with no host keys: [`HOSTNQN`] is admitted unauthenticated.
-#[allow(dead_code)]
 pub fn acl_target() -> std::net::SocketAddr {
     restricted_target(Default::default())
 }
 
-#[allow(dead_code)]
 impl Client {
     /// Admin Connect (qid 0, dynamic cntlid) to `nqn`; the full CQE.
     pub fn connect_admin(&mut self, nqn: &str, kato_ms: u32, cid: u16) -> spec::Cqe {
@@ -547,5 +541,157 @@ impl Client {
         let sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
         self.send_capsule(&sqe, &[]);
         self.recv_response()
+    }
+}
+
+/// An AUTH_SEND or AUTH_RECEIVE command with DH-HMAC-CHAP's SECP and SPSP,
+/// and `tl` as its TL (Send) or AL (Receive). An AUTH_RECEIVE's SGL is a
+/// host buffer of AL bytes, as the Linux host sends it.
+pub fn auth_cmd(fct: u8, tl: u32, cid: u16) -> AuthCommand {
+    let mut cmd = AuthCommand::new_zeroed();
+    cmd.opcode = spec::admin_opcode::FABRICS;
+    cmd.resv1 = spec::CMD_FLAGS_SGL_METABUF;
+    cmd.fctype = fct;
+    cmd.cid.set(cid);
+    cmd.secp = auth::SECP;
+    cmd.spsp0 = auth::SPSP;
+    cmd.spsp1 = auth::SPSP;
+    cmd.tl.set(tl);
+    if fct == fctype::AUTH_RECEIVE {
+        cmd.dptr.length.set(tl);
+        cmd.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    }
+    cmd
+}
+
+/// A Negotiate as the Linux host builds it (72 bytes, one DH-HMAC-CHAP
+/// descriptor) offering `hashes` and `groups`.
+pub fn negotiate_msg(t_id: u16, sc_c: u8, hashes: &[u8], groups: &[u8]) -> Vec<u8> {
+    let mut msg = auth::Negotiate::new_zeroed();
+    msg.auth_type = auth::auth_type::COMMON;
+    msg.auth_id = auth::auth_id::NEGOTIATE;
+    msg.t_id.set(t_id);
+    msg.sc_c = sc_c;
+    msg.napd = 1;
+    msg.desc.authid = auth::AUTHID_DHCHAP;
+    msg.desc.halen = u8::try_from(hashes.len()).unwrap();
+    msg.desc.dhlen = u8::try_from(groups.len()).unwrap();
+    msg.desc.idlist[..hashes.len()].copy_from_slice(hashes);
+    msg.desc.idlist[auth::MAX_IDS..auth::MAX_IDS + groups.len()].copy_from_slice(groups);
+    msg.as_bytes().to_vec()
+}
+
+/// A Reply carrying `r1`, then `r1.len()` zero bytes of C2, and no DH
+/// value; `hl` is only the header field, so a test can make it lie.
+pub fn reply_msg(t_id: u16, hl: u8, r1: &[u8], cvalid: u8, seqnum: u32) -> Vec<u8> {
+    let mut hdr = auth::ReplyHeader::new_zeroed();
+    hdr.auth_type = auth::auth_type::DHCHAP;
+    hdr.auth_id = auth::auth_id::REPLY;
+    hdr.t_id.set(t_id);
+    hdr.hl = hl;
+    hdr.cvalid = cvalid;
+    hdr.seqnum.set(seqnum);
+    let mut msg = hdr.as_bytes().to_vec();
+    msg.extend_from_slice(r1);
+    msg.resize(msg.len() + r1.len(), 0);
+    msg
+}
+
+/// The rescode, rescode_exp and t_id of `msg`, asserting it is a Failure1.
+pub fn failure_of(msg: &[u8]) -> (u8, u8, u16) {
+    let (f, _) = auth::Failure::ref_from_prefix(msg).expect("a Failure1 is 8 bytes");
+    assert_eq!(
+        (f.auth_type, f.auth_id),
+        (auth::auth_type::COMMON, auth::auth_id::FAILURE1),
+        "expected a Failure1"
+    );
+    (f.rescode, f.rescode_exp, f.t_id.get())
+}
+
+/// The host's response R1 to `challenge` (a whole Challenge message) with
+/// `key`, as [`HOSTNQN`] to [`NQN`] in transaction `t_id`, `sc_c` 0.
+pub fn host_r1(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
+    let (ch, rest) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
+    assert_eq!(ch.auth_id, auth::auth_id::CHALLENGE, "expected a Challenge");
+    let hash = dhchap::HashId::from_id(ch.hashid).expect("a known hash");
+    let secret = dhchap::Secret::parse(key).unwrap();
+    let transcript = dhchap::Transcript {
+        challenge: &rest[..usize::from(ch.hl)],
+        seqnum: ch.seqnum.get(),
+        t_id,
+        sc_c: 0,
+        hostnqn: HOSTNQN,
+        subsysnqn: NQN,
+    };
+    dhchap::host_response(hash, &dhchap::transform_key(&secret, HOSTNQN), &transcript)
+}
+
+/// The Linux host's one-way Reply to `challenge`: R1 from `key`, C2 zero,
+/// `cvalid` 0 and a non-zero S2.
+pub fn reply_to(key: &str, challenge: &[u8], t_id: u16) -> Vec<u8> {
+    let r1 = host_r1(key, challenge, t_id);
+    reply_msg(t_id, u8::try_from(r1.len()).unwrap(), &r1, 0, 0x5EED)
+}
+
+impl Client {
+    /// AUTH_SEND `msg` in-capsule, with TL = `msg.len()`; the completion.
+    pub fn auth_send(&mut self, msg: &[u8], cid: u16) -> spec::Cqe {
+        let cmd = auth_cmd(fctype::AUTH_SEND, u32::try_from(msg.len()).unwrap(), cid);
+        self.auth_send_cmd(&cmd, msg)
+    }
+
+    /// Send `cmd` with `data` in-capsule (its SGL describes the capsule
+    /// data; TL stays as given); the completion.
+    pub fn auth_send_cmd(&mut self, cmd: &AuthCommand, data: &[u8]) -> spec::Cqe {
+        let mut sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+        sqe.dptr.length.set(u32::try_from(data.len()).unwrap());
+        sqe.dptr.sgl_type = spec::sgl::TYPE_DATA_BLOCK_OFFSET;
+        self.send_capsule(&sqe, data);
+        self.recv_response()
+    }
+
+    /// AUTH_RECEIVE with allocation length `al`: the completion and the
+    /// data returned (empty when the command failed).
+    pub fn auth_receive(&mut self, al: u32, cid: u16) -> (spec::Cqe, Vec<u8>) {
+        self.auth_receive_cmd(&auth_cmd(fctype::AUTH_RECEIVE, al, cid))
+    }
+
+    /// Send AUTH_RECEIVE `cmd` as given (its SGL is the host buffer); the
+    /// completion and the data returned.
+    pub fn auth_receive_cmd(&mut self, cmd: &AuthCommand) -> (spec::Cqe, Vec<u8>) {
+        let sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+        self.send_capsule(&sqe, &[]);
+        let mut data = Vec::new();
+        loop {
+            let (decoded, payload) = self.recv_pdu();
+            match decoded.kind {
+                PduKind::C2HData { .. } => data.extend_from_slice(&payload),
+                PduKind::CapsuleResp(cqe) => return (cqe, data),
+                other => panic!("unexpected PDU {other:?}"),
+            }
+        }
+    }
+
+    /// Authenticate as the Linux host does with `key`: Negotiate (hashes
+    /// 1 to 3, groups NULL and the five FFDHE, `sc_c` 0), the Challenge
+    /// (AL 4096), a one-way Reply, then Success1 (AL 4096). Asserts every
+    /// step succeeds; returns the Challenge and Success1 payloads.
+    pub fn authenticate(&mut self, key: &str, t_id: u16) -> (Vec<u8>, Vec<u8>) {
+        let negotiate = negotiate_msg(t_id, 0, &[1, 2, 3], &[0, 1, 2, 3, 4, 5]);
+        let cqe = self.auth_send(&negotiate, 0x7001);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "negotiate");
+        let (cqe, challenge) = self.auth_receive(4096, 0x7002);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "challenge");
+        let cqe = self.auth_send(&reply_to(key, &challenge, t_id), 0x7003);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "reply");
+        let (cqe, success1) = self.auth_receive(4096, 0x7004);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "success1");
+        let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(
+            (s1.auth_type, s1.auth_id, s1.t_id.get()),
+            (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, t_id),
+            "expected Success1"
+        );
+        (challenge, success1)
     }
 }

@@ -3,7 +3,8 @@
 //! Pure data, no IO: [`Secret`] parses the `DHHC-1` text form (the rules of
 //! kernel nvmet's `nvme_auth_extract_key`), [`HostAuth`] is one host's
 //! settings from the nvmetcli `hosts[].dhchap` attributes. Key bytes are
-//! zeroized on drop and never reach `Debug` or error text.
+//! zeroized on drop and never reach `Debug` or error text. The one system
+//! call is [`fill_random`], the source of the controller's challenges.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -331,9 +332,44 @@ pub fn verify_host_response(hash: HashId, key: &[u8], t: &Transcript<'_>, respon
     }
 }
 
+/// Fills `buf` from the kernel's CSPRNG: `getrandom(2)` with no flags,
+/// which blocks only until the pool is first seeded. A call a signal
+/// interrupts is retried, and a short read continues where it stopped.
+pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while let Some(rest) = buf.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+        // SAFETY: `rest` is a live, exclusively borrowed region of
+        // `rest.len()` writable bytes for the duration of the call.
+        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        match usize::try_from(n) {
+            Ok(0) => return Err(std::io::Error::other("getrandom returned no bytes")),
+            Ok(n) => filled += n,
+            Err(_) => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_random_reaches_the_end_of_the_buffer() {
+        // 300 bytes, past getrandom's 256-byte uninterruptible read. A
+        // 44-byte tail left zero by chance is a 2^-352 event.
+        let (mut a, mut b) = ([0u8; 300], [0u8; 300]);
+        fill_random(&mut a).unwrap();
+        fill_random(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert!(a[256..].iter().any(|&x| x != 0) && b[256..].iter().any(|&x| x != 0));
+        fill_random(&mut []).unwrap();
+    }
 
     const XX00: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
     const XX01: &str = "DHHC-1:01:S05+q3gyOxfn44Dz8WS6C6zjMqqlG49a6qHOB3tz8pA+IePm:";

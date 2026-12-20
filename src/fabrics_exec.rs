@@ -1,4 +1,5 @@
-//! Fabrics command execution: Connect (admin + IO) and Property Get/Set.
+//! Fabrics command execution: Connect (admin + IO), Property Get/Set, and
+//! routing AUTH_SEND / AUTH_RECEIVE to `auth_exec`.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,14 +37,16 @@ fn queue_info<B: Backend>(ctx: &ConnCtx<B>) -> QueueInfo {
     }
 }
 
-/// Route one fabrics command (Connect / Property Get / Property Set).
+/// Route one fabrics command (Connect, Property Get / Set, and the
+/// in-band authentication commands, which `auth_exec` runs).
 pub fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> Outcome {
-    let _ = tag;
     let cmd_bytes = sqe.as_bytes();
     let fct = cmd_bytes[4];
     match fct {
         fctype::CONNECT => connect(ctx, sqe),
         fctype::PROPERTY_GET | fctype::PROPERTY_SET => property(ctx, sqe, fct),
+        fctype::AUTH_SEND => crate::auth_exec::send(ctx, tag, sqe),
+        fctype::AUTH_RECEIVE => crate::auth_exec::receive(ctx, tag, sqe),
         _ => {
             warn!(
                 qid = ctx.queue.qid,
