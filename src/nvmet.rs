@@ -76,8 +76,28 @@ struct NvmetConfig {
 struct Host {
     #[serde(default)]
     nqn: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "dhchap_attrs")]
     dhchap: BTreeMap<String, String>,
+}
+
+/// The `dhchap` attribute group, read without serde's own type errors:
+/// those quote the offending value, and here that may be a key.
+fn dhchap_attrs<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let serde_json::Value::Object(map) = serde_json::Value::deserialize(deserializer)? else {
+        return Err(D::Error::custom("hosts[].dhchap must be an object"));
+    };
+    map.into_iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(text) => Ok((name, text)),
+            _ => Err(D::Error::custom(format!(
+                "hosts[].dhchap '{name}' must be a string"
+            ))),
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -801,6 +821,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.subsystems[0].host_auth["nqn.h"].hash, HashId::Sha256);
+    }
+
+    #[test]
+    fn a_misshapen_dhchap_group_does_not_echo_the_key() {
+        for shape in [
+            format!(r#""{DHCHAP_KEY}""#),
+            format!(r#"[ "{DHCHAP_KEY}" ]"#),
+            format!(r#"{{ "key": [ "{DHCHAP_KEY}" ] }}"#),
+            format!(r#"{{ "key": {{ "k": "{DHCHAP_KEY}" }} }}"#),
+        ] {
+            let hosts = format!(r#"[ {{ "nqn": "nqn.h", "dhchap": {shape} }} ]"#);
+            let err = parse(&hosts_doc(&hosts, "0", "[]"), TransportType::Tcp).unwrap_err();
+            assert!(!err.contains("DHHC-1"), "{err}");
+            assert!(err.contains("dhchap"), "{err}");
+        }
     }
 
     #[test]
