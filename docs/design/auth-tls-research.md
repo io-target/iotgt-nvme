@@ -2551,10 +2551,26 @@ issues follow in brackets.
    transport treats AUTH_SEND data specially (in-capsule size limits,
    or R2T for a large Reply: 16 + 2*64 + 1024 bytes with ffdhe8192),
    iotgt's TCP inline-data or RDMA paths may need the same.
+   **Settled in issue #3** by the VM run (`testing/run_dhchap.sh`, guest
+   kernel 7.3.7, nvme-cli 2.16). Yes for the message handling, no for
+   the data paths. Over RDMA the Linux host sends AUTH_SEND data by
+   keyed SGL, so the target must pull it with an RDMA READ before it
+   dispatches the command. Over TCP the messages the NULL group needs
+   (at most 8 + 16 + 2 * 64 bytes) fit in the capsule. iotgt also takes
+   the R2T path, pinned by `tests/auth.rs` rather than by a stock host.
+   The run found one more transport detail: AUTH_RECEIVE's SGL on RDMA
+   is a keyed descriptor with a 24-bit length, followed by the key, so
+   reading 32 bits made AL differ from the buffer length and failed
+   every AUTH_RECEIVE. Fixed in `auth_exec`, with a wire test.
 5. Do the ATR (bit 17) and ASCR (bit 18) positions in Connect response
    DW0 (`linux:include/linux/nvme.h:1725-1728`) match the NVMe
    specification text [#7]? They were not checked against the spec. If
    iotgt sets them wrong, hosts will not authenticate.
+   **Settled in issue #3** by the VM run: ATR is bit 17. The Linux host
+   authenticated against iotgt over TCP and RDMA for all four (key, hash)
+   pairs, and it runs the exchange only when the admin Connect result has
+   that bit. ASCR (bit 18) is not exercised by this run: it belongs to secure
+   concatenation, issue #7.
 6. Which flag does the installed nvme-cli take for the hash in
    `gen-dhchap-key` and `gen-tls-key` [#6]? The v2.16 man text says
    `-h` for `--hmac`; the source and blktests use `-m`. `--help` could

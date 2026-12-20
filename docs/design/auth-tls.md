@@ -195,12 +195,12 @@ difference, the row says so.
 | Topic | nvmet | iotgt | Why |
 |---|---|---|---|
 | DH group (6.8) | keeps the configured group even if the host did not offer it (auth-08) | configured group if offered, else DHGROUP_UNUSABLE | nvmet's choice can pick a group the host never offered |
-| Stalled exchange (6.10) | the timer only rewinds the step to NEGOTIATE (auth-25) | the timer fails the controller | otherwise a half-authenticated controller lives forever |
+| Stalled exchange (6.10) | the timer, armed after each AUTH_SEND, only rewinds the step to NEGOTIATE (auth-25) | before the first authentication, one limit from Connect, never extended, fails the controller; once authenticated, the timer only rewinds the step, as in nvmet | otherwise a half-authenticated controller lives forever, and a host could hold it by restarting the exchange |
 | DH key pair (6.11) | one per controller, reused | fresh per exchange | ephemeral as the spec intends, and no key pair state to keep; exchanges happen only at connect and re-auth |
 | Failure quirks (6.12) | Success1 build failure not fatal; reload failure reported late (auth-17, auth-35, auth-36) | same in-band Failure1/Failure2 reporting without the quirks | quirks are accidents of nvmet's code |
 | Plaintext detection on a "not required" port (6.13) | blocking 8-byte MSG_PEEK; a short peek or an error falls back to plaintext (tls-05) | wait for 8 bytes with a deadline; an error or timeout closes | a short first segment must not downgrade the port |
 | PSK identity NQN (6.14) | not checked (tls-35) | the hostnqn in the identity must equal the Connect's; otherwise the Connect fails with CONNECT_INVALID_HOST\|DNR. The subsysnqn is not compared | access lists are by host NQN, so without this a host holding any valid PSK can claim another host's NQN. One PSK reused for several subsystems or for discovery still works. A host that uses a PSK made for a different host NQN (`--tls-key`) is refused, where nvmet accepts it |
-| `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup (already so since issue #2's PR) | a key that silently does nothing looks like protection |
+| `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup, for a host this process would challenge | a key that silently does nothing looks like protection |
 | IO-queue Connect before authentication | accepted; IO commands then fail, because CC.EN cannot be set before authentication (auth-28) | refused with AUTH_REQUIRED\|DNR | iotgt's IO commands do not check CC.EN (`src/io.rs`), so the Connect is the only gate. The Linux host connects IO queues only after authenticating |
 
 ## 6. Design
@@ -220,12 +220,22 @@ attribute names and value syntax (research §1.12):
 
 - Defaults as nvmet: `hash` = `hmac(sha256)`, `dhgroup` = `null`. An
   empty string means unset, as configfs shows it.
-- Checked at load, and any failure refuses to start: the DHHC-1 format
-  and CRC (research §1.7), hash and group names, and `ctrl_key`
-  without `key`.
-- While only issue #3 has landed, `ctrl_key` and any `dhgroup` other
-  than `null` are refused at load with a message naming issue #4.
-  Partial support must fail closed, as issue #2 did.
+- Format checks run on every `hosts[]` entry, linked or not, and any
+  failure refuses to start: the DHHC-1 format and CRC of `key` and
+  `ctrl_key` (research §1.7), and the hash and group names. A `hosts[]`
+  NQN listed twice is refused too: configfs cannot hold two, and letting
+  the last entry win could drop a key.
+- While only issue #3 has landed, three settings are refused at load:
+  `ctrl_key` with `key` (issue #4), a `ctrl_key` without `key`, and any
+  `dhgroup` other than `null` on a host with a `key` (issue #4). A group
+  without a key asks for nothing, as in nvmet. The refusal is scoped to a
+  host this process would challenge: one listed in `allowed_hosts` of a
+  subsystem that a port of this process's transport exports and that
+  has `allow_any_host` off. The error names that subsystem. Any other
+  host loads, since one config file is often shared by the TCP and the
+  RDMA process. Partial support must fail closed where it matters, as
+  issue #2 did. A `ctrl_key` without `key` stays refused on purpose: a
+  key that silently does nothing looks like protection.
 - `check_host_auth` (`src/nvmet.rs:95`) stops refusing keyed hosts and
   instead hands their keys to the subsystem model, so Connect can find
   them. The subsystem's allowed-hosts check stays as it is.
@@ -365,18 +375,37 @@ Flow:
   Property Set gets the same in `fabrics_exec`. Property Get,
   AUTH_SEND and AUTH_RECEIVE are never gated.
 - **IO queues:** AUTH_SEND and AUTH_RECEIVE are refused
-  (INVALID_FIELD|DNR). The Linux host never sends them there, because
-  ATR is never set on an IO queue, and this keeps all of it off the
-  queue threads. An IO-queue Connect to a controller whose admin queue
+  (INVALID_FIELD|DNR), which keeps all of it off the queue threads. The
+  Linux host sends none at Connect, because ATR is never set on an IO
+  queue. During re-authentication (a `dhchap_secret` write in sysfs)
+  the host runs the exchange on IO queues only in older kernels. Linux
+  6.16 and later (kernel commit f791252b6496) skip every IO queue that
+  has not authenticated, and neither nvmet nor iotgt sets ATR on an IO
+  queue, so such a host sends no AUTH command there and logs nothing.
+  A host before 6.16 runs the exchange on each IO queue after qid 0,
+  with the same key. After a key change the qid 0 exchange fails first,
+  and the controller ends on both targets. nvmet accepts the commands
+  on IO queues (`nvmet_parse_fabrics_io_cmd`). Against iotgt an old host
+  logs one `qid N: authentication failed` warning per IO queue, since
+  that is soft state, and keeps working.
+  An IO-queue Connect to a controller whose admin queue
   has not authenticated gets AUTH_REQUIRED|DNR (5.3). The controller
   registry holds that flag, because iotgt's IO commands do not check
   CC.EN the way nvmet's do.
 - **Exchange:** as research §1.5, with the selection rules of 5.3. A
   final failure tears the controller down (§1.8).
-- **Timer:** armed at Negotiate with nvmet's duration (KATO, or 120 s
-  when KATO is 0; auth-25). When it fires before success, the
-  controller fails. The builder decides whether this hooks into the
-  admin queue's liveness tick (`src/liveness.rs`) or runs separately.
+- **Timer:** nvmet's duration (KATO, or 120 s when KATO is 0;
+  auth-25). nvmet arms it after each AUTH_SEND and, when it fires, only
+  rewinds the step. iotgt arms it at the admin Connect of a host that
+  must authenticate. Before the first authentication it is one limit
+  from Connect and an AUTH_SEND does not extend it, so a host that goes
+  silent, or restarts the exchange again and again, cannot hold the
+  controller. When it passes, the controller fails. Once the host has
+  authenticated, each AUTH_SEND re-arms it as in nvmet, and when it
+  passes the exchange is rewound to Negotiate: the controller and its
+  IO queues stay. Delivering Success1 or Failure1 clears it, and a
+  delivered Failure1 still ends the controller. It runs in the admin
+  queue's liveness tick (`src/liveness.rs`).
 - **Data:** AUTH_SEND carries host data (up to 1168 bytes for an
   ffdhe8192 Reply) and AUTH_RECEIVE returns data. Today, the only
   fabrics command with host data is Connect, and the handshake reads
@@ -453,7 +482,7 @@ does not exist on RDMA.
 | Issue | Delivers |
 |---|---|
 | #3 | codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`; `ctrl_key` and other groups still refused |
-| #4 | FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP` |
+| #4 | FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP`, and, only if hosts before 6.16 matter, the exchange on IO queues (those hosts run it on each when re-authenticating, 6.6) |
 | #5 | spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
 | #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
 | #7 | secure concatenation |
@@ -490,8 +519,8 @@ These get settled inside the issues named:
 
 | Question (research §7) | Settled in |
 |---|---|
-| 4: transport data paths for AUTH_SEND | issue #3 |
-| 5: ATR and ASCR bit positions | issue #3 interop run |
+| 4: transport data paths for AUTH_SEND | settled in issue #3 (research §7) |
+| 5: ATR and ASCR bit positions | ATR settled in issue #3 (research §7); ASCR belongs to issue #7 |
 | 9: blktests nvme/044 invalid ctrl key | issue #4 |
 | 15, 16: tlshd readiness and systemd in the guest | issue #5 |
 | 17: cipher suites tlshd offers | issue #5 |
