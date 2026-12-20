@@ -202,6 +202,7 @@ difference, the row says so.
 | PSK identity NQN (6.14) | not checked (tls-35) | the hostnqn in the identity must equal the Connect's; otherwise the Connect fails with CONNECT_INVALID_HOST\|DNR. The subsysnqn is not compared | access lists are by host NQN, so without this a host holding any valid PSK can claim another host's NQN. One PSK reused for several subsystems or for discovery still works. A host that uses a PSK made for a different host NQN (`--tls-key`) is refused, where nvmet accepts it |
 | `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup, for a host this process would challenge | a key that silently does nothing looks like protection |
 | IO-queue Connect before authentication | accepted; IO commands then fail, because CC.EN cannot be set before authentication (auth-28) | refused with AUTH_REQUIRED\|DNR | iotgt's IO commands do not check CC.EN (`src/io.rs`), so the Connect is the only gate. The Linux host connects IO queues only after authenticating |
+| AUTH commands on IO queues (6.9) | accepted (`nvmet_parse_fabrics_io_cmd`), though no IO queue gets ATR | refused with INVALID_FIELD\|DNR, kept so by issue #4 | no authentication work runs on a queue thread. A host from Linux 6.16 sends none there. A host before 6.16 that re-authenticates logs one `qid N: authentication failed` warning per IO queue, and keeps working |
 
 ## 6. Design
 
@@ -225,16 +226,15 @@ attribute names and value syntax (research §1.12):
   `ctrl_key` (research §1.7), and the hash and group names. A `hosts[]`
   NQN listed twice is refused too: configfs cannot hold two, and letting
   the last entry win could drop a key.
-- While only issue #3 has landed, three settings are refused at load:
-  `ctrl_key` with `key` (issue #4), a `ctrl_key` without `key`, and any
-  `dhgroup` other than `null` on a host with a `key` (issue #4). A group
-  without a key asks for nothing, as in nvmet. The refusal is scoped to a
-  host this process would challenge: one listed in `allowed_hosts` of a
+- One setting is refused at load: a `ctrl_key` without `key`. Issue #3
+  also refused `ctrl_key` with `key`, and any `dhgroup` other than
+  `null` on a host with a `key`; issue #4 serves both. A group without a
+  key asks for nothing, as in nvmet. The refusal is scoped to a host
+  this process would challenge: one listed in `allowed_hosts` of a
   subsystem that a port of this process's transport exports and that
   has `allow_any_host` off. The error names that subsystem. Any other
   host loads, since one config file is often shared by the TCP and the
-  RDMA process. Partial support must fail closed where it matters, as
-  issue #2 did. A `ctrl_key` without `key` stays refused on purpose: a
+  RDMA process. A `ctrl_key` without `key` stays refused on purpose: a
   key that silently does nothing looks like protection.
 - `check_host_auth` (`src/nvmet.rs:95`) stops refusing keyed hosts and
   instead hands their keys to the subsystem model, so Connect can find
@@ -429,7 +429,10 @@ Flow:
 Issue #4 must measure how long ffdhe8192 key generation plus the
 shared secret takes. If it would stall the admin thread for long
 enough to delay other controllers' keep-alives, move that work off the
-admin thread. How is the builder's call.
+admin thread. How is the builder's call. Measured in issue #4 (research
+§7, question 8): about 20 ms for the pair (key generation plus shared
+secret) in ffdhe8192, so all FFDHE work runs on helper threads
+(`offload`) and the admin thread awaits it.
 
 ### 6.7 Secure concatenation (issue #7)
 
@@ -481,14 +484,14 @@ does not exist on RDMA.
 
 | Issue | Delivers |
 |---|---|
-| #3 | codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`; `ctrl_key` and other groups still refused |
-| #4 | FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP`, and, only if hosts before 6.16 matter, the exchange on IO queues (those hosts run it on each when re-authenticating, 6.6) |
-| #5 | spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
-| #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
-| #7 | secure concatenation |
+| issue #3 | done: codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`. It refused `ctrl_key` and the FFDHE groups, which issue #4 then added |
+| issue #4 | done: FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP`. The exchange on IO queues was left out: hosts from 6.16 do not run it there, and older ones only log a warning per IO queue (5.3) |
+| issue #5 | spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
+| issue #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
+| issue #7 | secure concatenation |
 
-The auth track (#3, #4) and the TLS track (#5, #6) can proceed in
-parallel. Issue #7 needs both.
+The auth track (issue #3, issue #4) and the TLS track (issue #5,
+issue #6) can proceed in parallel. Issue #7 needs both.
 
 ### 6.11 Documents to update with the code
 
@@ -521,7 +524,7 @@ These get settled inside the issues named:
 |---|---|
 | 4: transport data paths for AUTH_SEND | settled in issue #3 (research §7) |
 | 5: ATR and ASCR bit positions | ATR settled in issue #3 (research §7); ASCR belongs to issue #7 |
-| 9: blktests nvme/044 invalid ctrl key | issue #4 |
+| 9: blktests nvme/044 invalid ctrl key | settled in issue #4 (research §7) |
 | 15, 16: tlshd readiness and systemd in the guest | issue #5 |
 | 17: cipher suites tlshd offers | issue #5 |
 | 21, 22: nvmet alert parsing and stalls | moot: non-data records end the connection |

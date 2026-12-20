@@ -98,7 +98,7 @@ cargo run --release --example loadgen -- \
 | Area | Modules |
 |---|---|
 | sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` (DH-HMAC-CHAP messages) |
-| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
+| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses) with `ffdhe` (the RFC 7919 groups, DH key pairs and shared secrets), `offload` (helper threads for the FFDHE work, awaited on the admin ring), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
 | target model | `subsystem`, `registry`, `event` (`CtrlEvent`) |
 | NVMe side of the harness | `config` (`NvmeConfig`), `nvmet` (the nvmetcli JSON schema), `target` (port model `NvmePort`, qid routing), `ctl` (NVMe control ops as `CtlOps`), `client` (`list`/`stat` renderers) |
 | `tcp` | NVMe/TCP: handshake, PDU recv loop, `NvmeTcpQueue` over its `Queue<Sqe, SendWork>`, `StreamSender` send loop; `tcp::spawn_target()` |

@@ -161,7 +161,7 @@ flowchart TB
         tcp["tcp"]
         rdma["rdma (feature rdma)"]
     end
-    tr --> exec["command execution<br/>dispatch, admin, io, fabrics_exec,<br/>auth_exec, dhchap, controller, liveness"]
+    tr --> exec["command execution<br/>dispatch, admin, io, fabrics_exec,<br/>auth_exec, dhchap, ffdhe, offload,<br/>controller, liveness"]
     tr --> hs["NVMe side of the harness<br/>config, nvmet, target, ctl, client"]
     exec --> model["target model<br/>subsystem, registry, event"]
     hs --> model
@@ -175,7 +175,7 @@ flowchart TB
 | Area | Modules | Job |
 |------|---------|-----|
 | Codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` | bytes ↔ structs. Shared by the target, the test client and the fuzz test |
-| Command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec`, `dhchap`, `controller`, `liveness` | run one command. Mirrors kernel nvmet's `core.c` |
+| Command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec`, `dhchap`, `ffdhe`, `offload`, `controller`, `liveness` | run one command. Mirrors kernel nvmet's `core.c`. `offload` runs the FFDHE work on helper threads |
 | Target model | `subsystem`, `registry`, `event` | subsystems, namespaces, live controllers, `CtrlEvent` |
 | NVMe side of the harness | `config`, `nvmet`, `target`, `ctl`, `client` | `NvmeConfig`, the nvmetcli config loader, the port model `NvmePort`, control operations, `list` / `stat` output |
 | Transports | `tcp`, `rdma` | the wire. `rdma` has `cmproto`, `admit`, `sgl`, `flow`, `target`, `transport` |
@@ -403,29 +403,35 @@ Edge cases:
   change: an IO tick still asleep on the old interval reports its
   traffic before the new limit applies.
 
-**Host authentication** (DH-HMAC-CHAP, hash-only: the NULL DH group).
-A host entry with a `dhchap` key makes its controller wait for the host
-to authenticate. It is on the admin queue only; the code is
-`auth_exec.rs`, with the secrets and HMACs in `dhchap.rs` and the
-message layouts in the sans-IO `auth.rs`.
+**Host authentication** (DH-HMAC-CHAP: the NULL group and the five
+FFDHE groups, with or without controller authentication). A host entry
+with a `dhchap` key makes its controller wait for the host to
+authenticate. It is on the admin queue only; the code is
+`auth_exec.rs`, with the secrets, HMACs, R2 and the session key in
+`dhchap.rs`, the RFC 7919 groups in `ffdhe.rs`, the helper threads in
+`offload.rs`, and the message layouts in the sans-IO `auth.rs`.
 
 | Step | As built |
 |------|----------|
-| Connect | for a keyed host on a non-discovery subsystem, the admin Connect result carries ATR (bit 17) and the admin queue's `AdminState` holds an `auth_exec::Session`. The registry marks the controller `auth_pending` |
+| Host table | one `subsystem::HostTable` per port process holds every `hosts[]` entry, keyed or not. `NvmeConfig` and `PortConfig` share one `Arc` of it, so the table alone owns the entries. Copy-on-write like the namespace table: a reader clones the `Arc` of the current map, `SET_HOST_DHCHAP` swaps in a changed copy, and a replaced entry's secrets are zeroed when its last reference drops |
+| Connect | for a host listed by a non-discovery subsystem with `allow_any_host` off, whose table entry holds a key, the admin Connect result carries ATR (bit 17) and the admin queue's `AdminState` holds an `auth_exec::Session` with that entry. The registry marks the controller `auth_pending` |
 | Gate | until the session authenticates, admin commands other than Fabrics ones, and Property Set, complete AUTH_REQUIRED\|DNR (`dispatch::execute`, `fabrics_exec`). An admin command before CC.EN gets CONNECT_CTRL_BUSY first, since the ready check comes before the gate. Property Get, AUTH_SEND and AUTH_RECEIVE are never gated |
 | IO-queue Connect | refused with AUTH_REQUIRED\|DNR while the registry flag is set. IO commands themselves are unchanged |
-| Exchange | AUTH_SEND takes a host message, AUTH_RECEIVE returns the next controller message (Negotiate, Challenge, Reply, Success1; Failure1 on a refusal). The hash is the configured one if the host offers it, else the first known id it offers. The DH group must be NULL and offered. AUTH_RECEIVE's AL must equal the host buffer length (a keyed SGL's length is 24 bits). A Negotiate restarts the exchange at any step; `authenticated` stays set, so re-authentication does not gate a live controller |
+| Exchange | AUTH_SEND takes a host message (Negotiate, Reply, Success2, Failure2), AUTH_RECEIVE returns the next controller message (Challenge, Success1; Failure1 on a refusal). The hash is the configured one if the host offers it, else the first known id it offers. The DH group is the configured one, and only if the host offers it (else DHGROUP_UNUSABLE). AUTH_RECEIVE's AL must equal the host buffer length (a keyed SGL's length is 24 bits). A Negotiate restarts the exchange at any step; `authenticated` stays set, so re-authentication does not gate a live controller |
+| FFDHE | the Challenge carries the public value of a key pair drawn for this exchange. An AUTH_RECEIVE whose AL cannot hold it is refused with INTERNAL before any DH work, and the step stays. The Reply's host value must be p_size bytes with 1 < g^x < p − 1, else DHGROUP_UNUSABLE. The shared secret, left-padded to p_size, hashes to the session key Ks, and R1 is checked over Ca1 = HMAC(Ks, C1) |
+| DH work | key generation and the shared secret run in `offload`: a pool of min(available_parallelism, 4) `iotgt-offload` threads, started on first use, so after the per-port fork. The handler marks the session `Busy` with a job number, drops its borrow, and awaits the result on the admin ring through a mailbox: other controllers' admin commands run meanwhile, and no borrow of the session spans the await. A session has at most one job; any AUTH command while one runs fails the session. A result the session no longer owns (it timed out or failed, or the host disconnected) is dropped. A failed session stays failed, even for a Negotiate, so it starts no more jobs. The pool holds at most 4 jobs per thread, queued or running, for the whole process; past that a job is refused at once (`offload pool busy`): the host's AUTH_RECEIVE for the Challenge completes with INTERNAL and the step stays at Challenge, and its AUTH_SEND for the Reply completes with INTERNAL and the session fails. INTERNAL carries no DNR, so the host reconnects and tries again; an in-band Failure1 would read as a rejected key, after which Linux 6.10 and later never reconnect. The cap also bounds how long a closing connection waits for its job. A disconnect does not cancel the job: the queue's teardown waits for it, behind at most the cap's other jobs, about four job times (some 40 ms in ffdhe8192), well inside the library's teardown budget. The NULL group never awaits |
+| Controller authentication | a Reply with `cvalid` = 1 and S2 ≠ 0 challenges the controller. Without a `ctrl_key` that is the Reply's last refusal (FAILED). Otherwise Success1 carries R2 (`rvalid` = 1): the HMAC of Ca2 (C2 in the NULL group, else HMAC(Ks, C2)) under the controller key transformed for the subsystem NQN. In the first exchange the host is authenticated at its Success2, not at the Reply, so the controller stays shut until then. In a re-authentication the controller stays usable while the Success2 is due. A host Failure2 ends the controller either way. S2 = 0 with `cvalid` = 1 is one-way, as in nvmet |
+| Re-authentication | each admin-queue Negotiate reloads the host's entry from the port's table (`Session::reload`), so a changed key, controller key, hash or group applies from the next exchange; a running exchange finishes with the settings it started with. An entry without a key leaves all the old settings in place (research §1.11) |
 | Host data | AUTH_SEND data arrives in the capsule or by R2T on TCP, and by keyed SGL and an RDMA READ on RDMA (`rdma::sgl::host_data_in`). A host-resident AUTH_SEND longer than `ADMIN_DATA_MAX` is refused with INVALID_FIELD\|DNR before any buffer is leased: no R2T on TCP (`handle_capsule_cmd`), no RDMA READ on RDMA (`route`). IO queues refuse both commands with INVALID_FIELD\|DNR |
-| Failure and teardown | a Failure1 delivered, a host Failure2, or an out-of-turn message ends the controller. So does a host that does not authenticate in time: the limit is KATO, or 120 s when KATO is 0. It starts at the admin Connect and an AUTH_SEND does not extend it, so a host that never sends AUTH_SEND, or restarts the exchange again and again, is closed too. After the host has authenticated, each AUTH_SEND re-arms the deadline as in nvmet, and a missed one only rewinds the exchange to Negotiate; the controller stays. Delivering Success1 or Failure1 clears it. The admin liveness tick reports `Verdict::AuthFailed { timed_out }`, marks the controller gone, and closes the queue; the registry flag is shut again, so no IO queue joins. Both transports act on the verdict |
+| Failure and teardown | a Failure1 delivered, a host Failure2, or an out-of-turn message ends the controller. So does a host that does not authenticate in time: the limit is KATO, or 120 s when KATO is 0. It starts at the admin Connect and an AUTH_SEND does not extend it, so a host that never sends AUTH_SEND, or restarts the exchange again and again, is closed too. After the host has authenticated, each AUTH_SEND re-arms the deadline as in nvmet, and a missed one only rewinds the exchange to Negotiate; the controller stays. A Success2 that comes after that rewind is out of turn. Delivering Failure1, or Success1 when no Success2 is due, clears the deadline; otherwise the Success2 does. The admin liveness tick reports `Verdict::AuthFailed { timed_out }`, marks the controller gone, and closes the queue; the registry flag is shut again, so no IO queue joins. Both transports act on the verdict |
 
-Not built yet: `ctrl_key` (bidirectional authentication) and the FFDHE
-groups. They are refused at config load, but only for a host this
-process would challenge: one linked by `allowed_hosts` to a served
-subsystem with `allow_any_host` off. A `ctrl_key` without `key` is
-refused the same way. Format errors are refused for every host entry.
-Re-authentication reloads the host's current settings from the port's
-table at each Negotiate (`SET_HOST_DHCHAP` changes them). AUTH commands
-on IO queues get INVALID_FIELD|DNR.
+Config load refuses a `ctrl_key` without `key`, but only for a host
+this process would challenge: one linked by `allowed_hosts` to a served
+subsystem with `allow_any_host` off. Format errors are refused for every
+host entry. AUTH commands on IO queues get INVALID_FIELD|DNR: no ATR is
+set there, and hosts from Linux 6.16 skip unauthenticated IO queues when
+they re-authenticate. `dispatch` refuses them before the handlers' boxed
+futures, so an IO thread does not allocate for one.
 
 **Queue teardown order** (like nvmet's `percpu_ref`):
 
@@ -500,7 +506,7 @@ The pool itself is the library's (library spec §8). How NVMe uses it:
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | change at run time. Connected hosts get a notification for the edited subsystem and rescan without reconnecting |
 | `LIST_NAMESPACE` | namespaces per subsystem |
 | `LIST_CONTROLLER` | live controllers: queues, thread ids, the live KATO, namespaces |
-| `SET_HOST_DHCHAP` | changes a host's key, controller key, hash or DH group in the port's host table. Connect and every Negotiate read the table, so re-authentication uses the new settings; the reply and the log carry no secrets |
+| `SET_HOST_DHCHAP` | changes a host's key, controller key, hash or DH group in the port's host table. Connect and every Negotiate read the table, so re-authentication uses the new settings; the reply and the log carry no secrets. Each port process has its own table: with several ports, send it to each port's socket |
 | `GET_STATS` | the library's, plus `controllers`, `controller_info` and `subsystems`. Each queue reports its owner under `cntlid` |
 
 The operations are the `ctl` module (`NvmeCtl`, built by
@@ -533,7 +539,7 @@ meet matching target cores.
 | Fuzz | seeded decoder torture (`tests/decoder_fuzz.rs`) |
 | Layering | the codec does no IO (`tests/layering.rs`) |
 | Integration | `tests/`: a Rust client on the same codec, over localhost. Malformed frames, disconnect in the middle of a write, zero-copy send, receive ring, ACLs, several ports, idle teardown |
-| VM authentication | `testing/run_dhchap.sh`: kernel nvmet and iotgt with the same host keys, driven by the stock Linux host over TCP and soft-RoCE: the four (key, hash) pairs, no secret, wrong secret. It compares `nvme connect`'s status, the controller, and the `qid 0:` kernel log lines. `tests/auth.rs` pins the wire behavior and `tests/dhchap_kat.rs` known answers captured from nvmet |
+| VM authentication | `testing/run_dhchap.sh`: kernel nvmet and iotgt with the same host keys, driven by the stock Linux host over TCP and soft-RoCE: the four (key, hash) pairs, no secret, wrong secret, the five FFDHE groups, controller authentication (right, absent, wrong and invalid controller key, as blktests nvme/044), and re-authentication through sysfs: the same key, a rotated key, and blktests nvme/045's changes of hash, group, key and controller key, made with configfs on nvmet and `SET_HOST_DHCHAP` on iotgt. It compares `nvme connect`'s status, the controller, and the host's `qid 0:` kernel log lines, per re-authentication step. `tests/auth.rs` pins the wire behavior and `tests/dhchap_kat.rs` known answers captured from nvmet |
 | VM interop (primary) | `testing/run_interop.sh`: a virtme-ng guest runs `nvme discover` / `connect` / `id-*`, fio with `--verify=crc32c`, and disconnect, against `10.0.2.2:14420` (not 4420, which is often taken), for each digest mode and queue count. See [`testing/README.md`](../testing/README.md) |
 | Performance | real-wire comparison with nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
@@ -562,7 +568,8 @@ The library's own tests are in library spec §11.
 | M16 | NVMe/RDMA performance | done (fixed-buffer pool, park-probe, in-capsule writes; at or above nvmet-rdma on every single-job phase: 64k +38–44%, 4k within ±3%) |
 | M17 | adaptive `--poll` (RDMA) | done (busy-poll while busy, +200 µs grace; QD1 latency: randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs; QD128 unchanged; admin exempt) |
 
-Landed after M17: hash-only DH-HMAC-CHAP host authentication,
+Landed after M17: DH-HMAC-CHAP (the NULL and FFDHE groups, controller
+authentication, re-authentication with `SET_HOST_DHCHAP`),
 nvmetcli config, one process per port, host ACLs, TBKAS (TCP, later
 RDMA), volatile write cache, block-device discard / write-zeroes / LBA
 size / topology, receive ring, fixed-buffer disk IO, zero-copy send.
