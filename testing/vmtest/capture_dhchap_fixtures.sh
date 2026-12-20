@@ -3,7 +3,7 @@
 #              as fixtures for tests/dhchap_kat.rs
 # vmtest-requires: root nvme-cli tcpdump tshark
 #
-# For each of four test keys: configure the host entry of a kernel nvmet
+# For each of four test keys, and two with a controller key: configure the host entry of a kernel nvmet
 # subsystem, run `nvme connect --dhchap-secret` over loopback under tcpdump,
 # and write the admin queue's two byte streams (TCP stream 0) to
 # tests/fixtures/dhchap/<case>.txt. The guest reaches that directory through
@@ -89,17 +89,25 @@ controller_present() {
 	return 1
 }
 
-# capture CASE KEY HASH
+# capture CASE KEY HASH [CTRL_KEY]: with a CTRL_KEY the host also asks the
+# controller to authenticate itself (R2, Success2).
 capture() {
-	local name="$1" key="$2" hash="$3" pcap="$WORK/$1.pcap" i
-	echo ">> $name ($hash)"
+	local name="$1" key="$2" hash="$3" ctrl="${4:-}" pcap="$WORK/$1.pcap" i
+	local -a ctrl_arg=()
+	echo ">> $name ($hash${ctrl:+, controller key})"
 	echo "$hash" > "$CFG/hosts/$HOSTNQN/dhchap_hash"
 	echo "$key" > "$CFG/hosts/$HOSTNQN/dhchap_key"
+	if [ -n "$ctrl" ]; then
+		echo "$ctrl" > "$CFG/hosts/$HOSTNQN/dhchap_ctrl_key"
+		ctrl_arg=(--dhchap-ctrl-secret="$ctrl")
+	else
+		echo > "$CFG/hosts/$HOSTNQN/dhchap_ctrl_key" 2>/dev/null || true
+	fi
 	tcpdump -i lo -U -w "$pcap" port "$PORT" >/dev/null 2>"$WORK/tcpdump.err" &
 	TCPDUMP_PID=$!
 	sleep 1
 	nvme connect -t tcp -a 127.0.0.1 -s "$PORT" -n "$NQN" \
-		--hostnqn="$HOSTNQN" --hostid="$HOSTID" --dhchap-secret="$key" ||
+		--hostnqn="$HOSTNQN" --hostid="$HOSTID" --dhchap-secret="$key" "${ctrl_arg[@]}" ||
 		fail "$name: nvme connect failed"
 	for i in $(seq 1 50); do controller_present && break; sleep 0.1; done
 	controller_present || fail "$name: no controller for $NQN"
@@ -119,6 +127,7 @@ capture() {
 		echo "# kernel nvmet DH-HMAC-CHAP exchange, captured by testing/capture-dhchap-fixtures.sh"
 		echo "# kernel $(uname -r), $(nvme version | head -1)"
 		echo "secret $key"
+		[ -n "$ctrl" ] && echo "ctrl_secret $ctrl"
 		echo "hash $hash"
 		echo "hostnqn $HOSTNQN"
 		echo "subsysnqn $NQN"
@@ -132,4 +141,6 @@ capture sha256-xx00 "$XX00" "hmac(sha256)"
 capture sha256-xx01 "$XX01" "hmac(sha256)"
 capture sha384-xx02 "$XX02" "hmac(sha384)"
 capture sha512-xx03 "$XX03" "hmac(sha512)"
+capture sha256-xx00-ctrl-xx01 "$XX00" "hmac(sha256)" "$XX01"
+capture sha512-xx03-ctrl-xx02 "$XX03" "hmac(sha512)" "$XX02"
 echo "[capture] RESULT: PASS"

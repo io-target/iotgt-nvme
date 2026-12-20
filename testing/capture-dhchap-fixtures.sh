@@ -1,7 +1,7 @@
 #!/bin/bash
 # Capture kernel nvmet DH-HMAC-CHAP exchanges for the known-answer test
 # (tests/dhchap_kat.rs). Boots the vmtest guest, which runs kernel nvmet-tcp
-# and the kernel nvme-tcp host over loopback for four keys and writes
+# and the kernel nvme-tcp host over loopback for four keys and two key pairs and writes
 # tests/fixtures/dhchap/*.txt. Needs KVM and virtme-ng, like every VM test:
 #
 #   testing/capture-dhchap-fixtures.sh

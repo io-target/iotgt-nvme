@@ -297,24 +297,67 @@ pub fn transform_key(secret: &Secret, nqn: &str) -> Zeroizing<Vec<u8>> {
     }
 }
 
-/// The bytes R1 is computed over: `C1 || seqnum || t_id || sc_c ||
-/// "HostHost" || hostnqn || 0x00 || subsysnqn`, integers little-endian.
-fn response_input(t: &Transcript<'_>) -> Vec<u8> {
-    let mut m = Vec::with_capacity(t.challenge.len() + 16 + t.hostnqn.len() + t.subsysnqn.len());
+/// Which side's response a [`response_input`] is built for.
+#[derive(Clone, Copy)]
+enum Role {
+    /// The host's R1.
+    Host,
+    /// The controller's R2.
+    Controller,
+}
+
+/// The bytes a response is computed over: `Ca || seqnum || t_id || sc_c ||
+/// label || first nqn || 0x00 || second nqn`, integers little-endian. R1 uses
+/// `"HostHost"` with the host NQN first; R2 uses `"Controller"` with the
+/// subsystem NQN first.
+fn response_input(role: Role, t: &Transcript<'_>) -> Vec<u8> {
+    let (label, first, second): (&[u8], &str, &str) = match role {
+        Role::Host => (b"HostHost", t.hostnqn, t.subsysnqn),
+        Role::Controller => (b"Controller", t.subsysnqn, t.hostnqn),
+    };
+    let mut m = Vec::with_capacity(t.challenge.len() + 16 + first.len() + second.len() + 1);
     m.extend_from_slice(t.challenge);
     m.extend_from_slice(&t.seqnum.to_le_bytes());
     m.extend_from_slice(&t.t_id.to_le_bytes());
     m.push(t.sc_c);
-    m.extend_from_slice(b"HostHost");
-    m.extend_from_slice(t.hostnqn.as_bytes());
+    m.extend_from_slice(label);
+    m.extend_from_slice(first.as_bytes());
     m.push(0);
-    m.extend_from_slice(t.subsysnqn.as_bytes());
+    m.extend_from_slice(second.as_bytes());
     m
 }
 
 /// The host's response R1: `HMAC_H(key, `[`response_input`]`)`.
 pub fn host_response(hash: HashId, key: &[u8], t: &Transcript<'_>) -> Vec<u8> {
-    hmac(hash, key, &[&response_input(t)])
+    hmac(hash, key, &[&response_input(Role::Host, t)])
+}
+
+/// The controller's response R2: `HMAC_H(key, Ca2 || S2 || T_ID || SC_C ||
+/// "Controller" || subsysnqn || 0x00 || hostnqn)`. `key` is
+/// `T(Kc, subsysnqn)`; `t.challenge` is Ca2 (C2 for the NULL group) and
+/// `t.seqnum` is S2.
+pub fn controller_response(hash: HashId, key: &[u8], t: &Transcript<'_>) -> Vec<u8> {
+    hmac(hash, key, &[&response_input(Role::Controller, t)])
+}
+
+/// The session key Ks = `H(shared_secret)`, `shared_secret` being the DH
+/// shared secret left-padded to the prime's size.
+pub fn session_key(hash: HashId, shared_secret: &[u8]) -> Zeroizing<Vec<u8>> {
+    use sha2::Digest;
+    Zeroizing::new(match hash {
+        HashId::Sha256 => Sha256::digest(shared_secret).to_vec(),
+        HashId::Sha384 => Sha384::digest(shared_secret).to_vec(),
+        HashId::Sha512 => Sha512::digest(shared_secret).to_vec(),
+    })
+}
+
+/// The augmented challenge Ca = `HMAC_H(Ks, challenge)`.
+pub fn augmented_challenge(
+    hash: HashId,
+    session_key: &[u8],
+    challenge: &[u8],
+) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(hmac(hash, session_key, &[challenge]))
 }
 
 /// Whether `response` is the host's R1, compared in constant time.
@@ -324,7 +367,7 @@ pub fn verify_host_response(hash: HashId, key: &[u8], t: &Transcript<'_>, respon
         mac.update(msg);
         mac.verify_slice(response).is_ok()
     }
-    let msg = response_input(t);
+    let msg = response_input(Role::Host, t);
     match hash {
         HashId::Sha256 => check::<Hmac<Sha256>>(key, &msg, response),
         HashId::Sha384 => check::<Hmac<Sha384>>(key, &msg, response),
@@ -369,6 +412,47 @@ mod tests {
         assert_ne!(a, b);
         assert!(a[256..].iter().any(|&x| x != 0) && b[256..].iter().any(|&x| x != 0));
         fill_random(&mut []).unwrap();
+    }
+
+    #[test]
+    fn session_key_is_the_plain_hash() {
+        let want = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7";
+        let got: String = session_key(HashId::Sha384, b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn augmented_challenge_is_hmac_under_ks() {
+        for hash in [HashId::Sha256, HashId::Sha384, HashId::Sha512] {
+            let ks = session_key(hash, &[7u8; 256]);
+            let c = [9u8; 48];
+            assert_eq!(
+                *augmented_challenge(hash, &ks, &c),
+                hmac(hash, &ks, &[&c[..]])
+            );
+        }
+    }
+
+    #[test]
+    fn r2_swaps_the_role_and_nqns() {
+        let t = Transcript {
+            challenge: &[1u8; 32],
+            seqnum: 5,
+            t_id: 3,
+            sc_c: 0,
+            hostnqn: "nqn.host",
+            subsysnqn: "nqn.subsys",
+        };
+        let key = [4u8; 32];
+        let r1 = host_response(HashId::Sha256, &key, &t);
+        let r2 = controller_response(HashId::Sha256, &key, &t);
+        assert_ne!(r1, r2);
+        let tail = |role| response_input(role, &t)[32 + 7..].to_vec();
+        assert_eq!(tail(Role::Host), b"HostHostnqn.host\0nqn.subsys");
+        assert_eq!(tail(Role::Controller), b"Controllernqn.subsys\0nqn.host");
     }
 
     const XX00: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
