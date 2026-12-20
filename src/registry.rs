@@ -124,7 +124,8 @@ pub struct ControllerEntry {
     /// and a snapshot reports the live KATO.
     pub liveness: Arc<Liveness>,
     /// The host must authenticate before this controller may attach IO
-    /// queues; cleared by [`Registry::mark_authenticated`].
+    /// queues; cleared by [`Registry::mark_authenticated`], set again by
+    /// [`Registry::mark_unauthenticated`].
     pub auth_pending: bool,
 }
 
@@ -270,6 +271,23 @@ impl Registry {
             .get_mut(&cntlid)
         {
             entry.auth_pending = false;
+        }
+    }
+
+    /// The host of `cntlid` failed to authenticate, or to re-authenticate:
+    /// refuse its IO-queue Connects again, as before
+    /// [`mark_authenticated`](Self::mark_authenticated), so no new queue
+    /// joins a failed controller. Queues already installed are left to the
+    /// controller's teardown. A no-op for an unknown controller.
+    pub fn mark_unauthenticated(&self, cntlid: u16) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .expect("registry poisoned")
+            .controllers
+            .get_mut(&cntlid)
+        {
+            entry.auth_pending = true;
         }
     }
 
@@ -430,6 +448,26 @@ mod tests {
         );
         registry.mark_authenticated(cntlid);
         assert!(registry.install_io_queue(cntlid, "nqn.host", qi(1)).is_ok());
+    }
+
+    /// A failed (re-)authentication closes the controller to new IO
+    /// queues again; the queues already installed stay.
+    #[test]
+    fn mark_unauthenticated_refuses_new_io_queues() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let cntlid = registry
+            .allocate("nqn.a", "nqn.host", 2, 0, qi(0), false, true)
+            .unwrap();
+        registry.mark_authenticated(cntlid);
+        assert!(registry.install_io_queue(cntlid, "nqn.host", qi(1)).is_ok());
+        registry.mark_unauthenticated(cntlid);
+        assert_eq!(
+            registry
+                .install_io_queue(cntlid, "nqn.host", qi(2))
+                .unwrap_err(),
+            IoConnectError::AuthPending
+        );
+        assert_eq!(registry.snapshot()[0].queues.len(), 2, "admin and qid 1");
     }
 
     #[test]

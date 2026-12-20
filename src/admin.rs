@@ -68,7 +68,7 @@ pub async fn execute<B: Backend>(
 
 /// Copy `data` into a freshly leased slot buffer, capped at the admin
 /// data limit (the admin pool is sized so this lease never blocks).
-fn fill_slot<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, data: &[u8]) -> u32 {
+pub(crate) fn fill_slot<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, data: &[u8]) -> u32 {
     let n = data.len().min(crate::ADMIN_DATA_MAX);
     ctx.queue.lease_or_owned(tag, n.max(1));
     let slot = ctx.queue.slot(tag);
