@@ -79,7 +79,10 @@ Open:
   per-port discovery log pages, and port identity in `GET_STATS`. Queue
   threads and the registry need no change: controllers are keyed by
   (subsystem, host), not by port.
-- TLS (kTLS or userspace) for NVMe/TCP.
+- Auth/TLS (design: [`design/auth-tls.md`](design/auth-tls.md)).
+  Done: hash-only DH-HMAC-CHAP host authentication (issue #3). Open:
+  `ctrl_key`, FFDHE groups and re-authentication (issue #4), TLS for
+  NVMe/TCP (issues #5, #6), secure concatenation (issue #7).
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.

@@ -20,7 +20,7 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 1 | No in-band auth (DH-HMAC-CHAP), no TLS | any deployment outside a lab needs one | L | open |
+| 1 | No TLS; DH-HMAC-CHAP is hash-only | any deployment outside a lab needs TLS | L | partly done: hash-only DH-HMAC-CHAP (issue #3) |
 | 2 | No ANA | multipath works, but no failover or preferred-path signalling | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
@@ -38,8 +38,12 @@ does not repeat that.
   secure concatenation. TLS 1.3 PSK through the kernel keyring
   (`nvmet_tcp_tls_handshake`, `nvmet_tcp_tls_key_lookup`), with plaintext
   fallback (`nvmet_tcp_try_peek_pdu`) when `addr_treq` allows it.
-- **iotgt:** none. The only Connect-time check is the host ACL
-  (`Subsystem::admits`, `N/fabrics_exec.rs`).
+- **iotgt:** hash-only DH-HMAC-CHAP on the admin queue is done (issue #3):
+  the NULL DH group, all three hashes, the AUTH_REQUIRED gate, TCP and
+  RDMA. Not done: `ctrl_key`, the FFDHE groups, re-authentication
+  with a new key, AUTH commands on IO queues (issue #4), TLS (issues
+  #5, #6) and secure concatenation (issue #7). Connect also checks the
+  host ACL (`Subsystem::admits`, `N/fabrics_exec.rs`).
 
 ### 2. ANA
 

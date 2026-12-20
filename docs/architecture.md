@@ -161,11 +161,11 @@ flowchart TB
         tcp["tcp"]
         rdma["rdma (feature rdma)"]
     end
-    tr --> exec["command execution<br/>dispatch, admin, io, fabrics_exec,<br/>controller, liveness"]
+    tr --> exec["command execution<br/>dispatch, admin, io, fabrics_exec,<br/>auth_exec, dhchap, controller, liveness"]
     tr --> hs["NVMe side of the harness<br/>config, nvmet, target, ctl, client"]
     exec --> model["target model<br/>subsystem, registry, event"]
     hs --> model
-    exec --> codec["codec (no IO)<br/>spec, pdu, identify, fabrics, status, digest"]
+    exec --> codec["codec (no IO)<br/>spec, pdu, identify, fabrics, status, digest, auth"]
     tr --> codec
     tr --> lib["iotgt library"]
     exec --> lib
@@ -174,8 +174,8 @@ flowchart TB
 
 | Area | Modules | Job |
 |------|---------|-----|
-| Codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest` | bytes ↔ structs. Shared by the target, the test client and the fuzz test |
-| Command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `controller`, `liveness` | run one command. Mirrors kernel nvmet's `core.c` |
+| Codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` | bytes ↔ structs. Shared by the target, the test client and the fuzz test |
+| Command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec`, `dhchap`, `controller`, `liveness` | run one command. Mirrors kernel nvmet's `core.c` |
 | Target model | `subsystem`, `registry`, `event` | subsystems, namespaces, live controllers, `CtrlEvent` |
 | NVMe side of the harness | `config`, `nvmet`, `target`, `ctl`, `client` | `NvmeConfig`, the nvmetcli config loader, the port model `NvmePort`, control operations, `list` / `stat` output |
 | Transports | `tcp`, `rdma` | the wire. `rdma` has `cmproto`, `admit`, `sgl`, `flow`, `target`, `transport` |
@@ -403,6 +403,29 @@ Edge cases:
   change: an IO tick still asleep on the old interval reports its
   traffic before the new limit applies.
 
+**Host authentication** (DH-HMAC-CHAP, hash-only: the NULL DH group).
+A host entry with a `dhchap` key makes its controller wait for the host
+to authenticate. It is on the admin queue only; the code is
+`auth_exec.rs`, with the secrets and HMACs in `dhchap.rs` and the
+message layouts in the sans-IO `auth.rs`.
+
+| Step | As built |
+|------|----------|
+| Connect | for a keyed host on a non-discovery subsystem, the admin Connect result carries ATR (bit 17) and the admin queue's `AdminState` holds an `auth_exec::Session`. The registry marks the controller `auth_pending` |
+| Gate | until the session authenticates, admin commands other than Fabrics ones, and Property Set, complete AUTH_REQUIRED\|DNR (`dispatch::execute`, `fabrics_exec`). An admin command before CC.EN gets CONNECT_CTRL_BUSY first, since the ready check comes before the gate. Property Get, AUTH_SEND and AUTH_RECEIVE are never gated |
+| IO-queue Connect | refused with AUTH_REQUIRED\|DNR while the registry flag is set. IO commands themselves are unchanged |
+| Exchange | AUTH_SEND takes a host message, AUTH_RECEIVE returns the next controller message (Negotiate, Challenge, Reply, Success1; Failure1 on a refusal). The hash is the configured one if the host offers it, else the first known id it offers. The DH group must be NULL and offered. AUTH_RECEIVE's AL must equal the host buffer length (a keyed SGL's length is 24 bits). A Negotiate restarts the exchange at any step; `authenticated` stays set, so re-authentication does not gate a live controller |
+| Host data | AUTH_SEND data arrives in the capsule or by R2T on TCP, and by keyed SGL and an RDMA READ on RDMA (`rdma::sgl::host_data_in`). A host-resident AUTH_SEND longer than `ADMIN_DATA_MAX` is refused with INVALID_FIELD\|DNR before any buffer is leased: no R2T on TCP (`handle_capsule_cmd`), no RDMA READ on RDMA (`route`). IO queues refuse both commands with INVALID_FIELD\|DNR |
+| Failure and teardown | a Failure1 delivered, a host Failure2, or an out-of-turn message ends the controller. So does a host that does not authenticate in time: the limit is KATO, or 120 s when KATO is 0. It starts at the admin Connect and an AUTH_SEND does not extend it, so a host that never sends AUTH_SEND, or restarts the exchange again and again, is closed too. After the host has authenticated, each AUTH_SEND re-arms the deadline as in nvmet, and a missed one only rewinds the exchange to Negotiate; the controller stays. Delivering Success1 or Failure1 clears it. The admin liveness tick reports `Verdict::AuthFailed { timed_out }`, marks the controller gone, and closes the queue; the registry flag is shut again, so no IO queue joins. Both transports act on the verdict |
+
+Not built yet: `ctrl_key` (bidirectional authentication) and the FFDHE
+groups. They are refused at config load, but only for a host this
+process would challenge: one linked by `allowed_hosts` to a served
+subsystem with `allow_any_host` off. A `ctrl_key` without `key` is
+refused the same way. Format errors are refused for every host entry.
+Re-authentication that reloads a changed key, and AUTH commands on IO
+queues (which get INVALID_FIELD|DNR), are also issue #4.
+
 **Queue teardown order** (like nvmet's `percpu_ref`):
 
 ```mermaid
@@ -436,7 +459,7 @@ reports the backend's `topology()` (library spec §7), like nvmet's
 | Class | Commands |
 |-------|----------|
 | Admin | Identify CNS 0x00–0x03; Get Features (NUM_QUEUES, KATO, async event config, VWC); Set Features (NUM_QUEUES, KATO, async event config, host ID); Keep Alive; AER; Get Log Page (error, SMART, FW slot, changed NS, discovery) |
-| Fabrics | Connect; Property Get / Set (CAP, VS, CC, CSTS) |
+| Fabrics | Connect; Property Get / Set (CAP, VS, CC, CSTS); Authentication Send / Receive (admin queue only) |
 | IO | Read, Write, Flush, Write Zeroes, DSM deallocate (ONCS). VWC is always present |
 
 ## 6. Buffers per transport
@@ -508,6 +531,7 @@ meet matching target cores.
 | Fuzz | seeded decoder torture (`tests/decoder_fuzz.rs`) |
 | Layering | the codec does no IO (`tests/layering.rs`) |
 | Integration | `tests/`: a Rust client on the same codec, over localhost. Malformed frames, disconnect in the middle of a write, zero-copy send, receive ring, ACLs, several ports, idle teardown |
+| VM authentication | `testing/run_dhchap.sh`: kernel nvmet and iotgt with the same host keys, driven by the stock Linux host over TCP and soft-RoCE: the four (key, hash) pairs, no secret, wrong secret. It compares `nvme connect`'s status, the controller, and the `qid 0:` kernel log lines. `tests/auth.rs` pins the wire behavior and `tests/dhchap_kat.rs` known answers captured from nvmet |
 | VM interop (primary) | `testing/run_interop.sh`: a virtme-ng guest runs `nvme discover` / `connect` / `id-*`, fio with `--verify=crc32c`, and disconnect, against `10.0.2.2:14420` (not 4420, which is often taken), for each digest mode and queue count. See [`testing/README.md`](../testing/README.md) |
 | Performance | real-wire comparison with nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
@@ -536,10 +560,10 @@ The library's own tests are in library spec §11.
 | M16 | NVMe/RDMA performance | done (fixed-buffer pool, park-probe, in-capsule writes; at or above nvmet-rdma on every single-job phase: 64k +38–44%, 4k within ±3%) |
 | M17 | adaptive `--poll` (RDMA) | done (busy-poll while busy, +200 µs grace; QD1 latency: randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs; QD128 unchanged; admin exempt) |
 
-Landed after M17: nvmetcli config, one process per port, host ACLs,
-TBKAS (TCP, later RDMA), volatile write cache, block-device discard /
-write-zeroes / LBA size / topology, receive ring, fixed-buffer disk IO,
-zero-copy send.
+Landed after M17: hash-only DH-HMAC-CHAP host authentication,
+nvmetcli config, one process per port, host ACLs, TBKAS (TCP, later
+RDMA), volatile write cache, block-device discard / write-zeroes / LBA
+size / topology, receive ring, fixed-buffer disk IO, zero-copy send.
 
 ## 10. Risks
 

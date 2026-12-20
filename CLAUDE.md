@@ -67,6 +67,7 @@ testing/run_interop.sh iotgt_fio       # only the fio data-integrity stage
 testing/run_affinity.sh                # multi-NUMA guest: spread_cpus placement (default-on)
 testing/run_rdma_loopback.sh           # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh            # rxe: kernel nvme-rdma host bring-up
+testing/run_dhchap.sh                  # DH-HMAC-CHAP: stock host vs nvmet and iotgt, TCP and rxe
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
@@ -96,8 +97,8 @@ cargo run --release --example loadgen -- \
 
 | Area | Modules |
 |---|---|
-| sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest` |
-| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
+| sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` (DH-HMAC-CHAP messages) |
+| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
 | target model | `subsystem`, `registry`, `event` (`CtrlEvent`) |
 | NVMe side of the harness | `config` (`NvmeConfig`), `nvmet` (the nvmetcli JSON schema), `target` (port model `NvmePort`, qid routing), `ctl` (NVMe control ops as `CtlOps`), `client` (`list`/`stat` renderers) |
 | `tcp` | NVMe/TCP: handshake, PDU recv loop, `NvmeTcpQueue` over its `Queue<Sqe, SendWork>`, `StreamSender` send loop; `tcp::spawn_target()` |
@@ -116,7 +117,7 @@ same `Queue`, with one reap loop in place of the recv and send loops.
 
 - **The codec modules stay sans-IO**: no sockets, no async, no
   allocation-driven APIs in `spec`/`pdu`/`identify`/`fabrics`/`status`/
-  `digest` — the decoder fuzz test and the control-thread handshake
+  `digest`/`auth` — the decoder fuzz test and the control-thread handshake
   depend on it (`tests/layering.rs` scans those modules for IO/transport
   imports, since they share a package with the transports).
 - Protocol behavior mirrors kernel nvmet (`drivers/nvme/target/tcp.c`);

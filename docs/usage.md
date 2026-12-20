@@ -85,11 +85,11 @@ vs module parameters).
 | Key | Meaning |
 |-----|---------|
 | `ports[].addr` | only ports whose `trtype` matches the binary (`tcp` / `rdma`) are used; `traddr` + `trsvcid` = listen address |
-| `ports[].addr.treq`, `ports[].addr.tsas` | a port that asks for a secure channel (`treq` = `required`, or `tsas` = `tls1.3` on TCP) is refused: iotgt has no TLS or in-band authentication yet, and serving the port in plaintext would be a silent downgrade. Unrecognized values are refused too. On RDMA `tsas` is the QP type and is not checked. |
+| `ports[].addr.treq`, `ports[].addr.tsas` | a port that asks for a secure channel (`treq` = `required`, or `tsas` = `tls1.3` on TCP) is refused: iotgt has no TLS yet, and serving the port in plaintext would be a silent downgrade. Unrecognized values are refused too. On RDMA `tsas` is the QP type and is not checked. |
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
-| `hosts[].dhchap.key`, `hosts[].dhchap.ctrl_key` | a subsystem that would make a host authenticate (not `allow_any_host`, and the host in `allowed_hosts` has either key set) is refused, as with a secure-channel port: iotgt has no in-band authentication yet. Only subsystems a served port exports are checked. nvmetcli 0.8 does not save these keys. |
+| `hosts[].dhchap` | DH-HMAC-CHAP key for a host: `key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
 | `subsystems[].attr.model` | parsed but not used: hosts always see `iotgt` |
 | `namespaces[].device.path` | required: file or block device |
@@ -97,16 +97,65 @@ vs module parameters).
 | `namespaces[].enable` | `0` hides the namespace (default `1`) |
 
 Ignored, like nvmetcli's error-skipping restore: `hosts` (except
-DH-HMAC-CHAP keys), `param.*`, ANA groups, referrals, PI / cntlid
+DH-HMAC-CHAP settings), `param.*`, ANA groups, referrals, PI / cntlid
 tuning, `nguid`. Config namespaces are always device-backed (as in the
 kernel); for `memory` / `null` use `--backend` or `ADD_NAMESPACE`.
 
 The file is checked before any thread starts. Errors name the item: no
 port for the fabric, duplicate portid, bad address, a port that requires
-a secure channel or has an unrecognized `treq` / `tsas`, a subsystem that
-would make a host authenticate, undefined exported subsystem, NQN not
+a secure channel or has an unrecognized `treq` / `tsas`, a DH-HMAC-CHAP
+setting iotgt cannot honor (see below), undefined exported subsystem, NQN not
 1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate, missing device path,
 bad UUID.
+
+### Host authentication
+
+A host entry may carry a DH-HMAC-CHAP key. That host must authenticate
+on the admin queue before it can use the controller, as with kernel
+nvmet. A stock Linux host does this with `nvme connect
+--dhchap-secret=<key>`.
+
+```json
+"hosts": [
+  { "nqn": "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-444444444440",
+    "dhchap": { "key": "DHHC-1:01:<base64>:",
+                "hash": "hmac(sha256)", "dhgroup": "null" } }
+],
+"subsystems": [
+  { "attr": { "allow_any_host": "0" },
+    "allowed_hosts": [ "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-444444444440" ],
+    ... }
+]
+```
+
+| Field | Meaning |
+|-------|---------|
+| `key` | the host's secret, `DHHC-1:<00..03>:<base64>:`, as `nvme gen-dhchap-key` prints it. Surrounding whitespace is trimmed |
+| `hash` | `hmac(sha256)` (default), `hmac(sha384)` or `hmac(sha512)`. Used if the host offers it, else the first known hash it offers |
+| `dhgroup` | `null` (default). The group must also be offered by the host |
+
+- The key applies on subsystems with `allow_any_host` off, to a host
+  listed in `allowed_hosts`. The discovery subsystem never asks for it.
+- Until the host authenticates, its admin commands (other than Fabrics
+  ones) and Property Set fail with AUTH_REQUIRED, and its IO-queue
+  Connect is refused.
+- A failed exchange ends the controller. So does a host that has not
+  authenticated in time: one limit, the host's KATO or 120 s when it
+  has none, runs from Connect, and restarting the exchange does not
+  extend it. After the host has authenticated, a stalled
+  re-authentication only rewinds the exchange, as in nvmet.
+- Neither the key nor anything derived from it is logged.
+- Refused at config load, until issue #4: `ctrl_key` (bidirectional
+  authentication), and any `dhgroup` other than `null` on a host with a `key`. These are
+  refused only for a host that this process would challenge: one in
+  `allowed_hosts` of a subsystem it serves that has `allow_any_host`
+  off. The error names the subsystem. Other hosts load, so one file can
+  serve both transports. A `ctrl_key` without `key` is refused the same
+  way. A bad key format, or an unknown `hash` or `dhgroup` name, is
+  refused for every host entry, and so is a host NQN listed twice.
+- Re-authentication from the host's sysfs works for the same key. A new
+  key needs a restart (issue #4).
+- nvmetcli 0.8 does not save these fields: write them by hand.
 
 **Several ports = one process per port.** The parent keeps the lowest
 `portid` and the given socket path. It forks one child per extra port;
