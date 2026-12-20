@@ -15,6 +15,7 @@ use iotgt::stream::StreamReader;
 use iotgt::uring::bufring::BufRing;
 use iotgt::uring::ops;
 use tracing::{debug, error, warn};
+use zerocopy::IntoBytes;
 
 /// Transport-side [`RingProvider`]: the bridge that lets a core
 /// [`SlotData::ring`] lease carry the recv-ring sub-buffer's fixed-buffer
@@ -317,9 +318,13 @@ fn finish_payload(queue: &Rc<NvmeTcpQueue>, tag: u16, kind: PayloadKind) -> Resu
 pub const H2C_DIRECT_MIN: u32 = 16 * 1024;
 
 /// True when this command moves data host→controller (opcode bits 1:0
-/// = 01b) and the host kept it resident (transport SGL): solicit it.
+/// = 01b, or a Fabrics AUTH_SEND) and the host kept it resident
+/// (transport SGL): solicit it.
 fn needs_r2t(sqe: &Sqe) -> bool {
-    sqe.opcode & 0x3 == 0x1
+    let host_to_controller = sqe.opcode & 0x3 == 0x1
+        || (sqe.opcode == crate::spec::admin_opcode::FABRICS
+            && sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND);
+    host_to_controller
         && sqe.dptr.sgl_type == sgl::TYPE_TRANSPORT_DATA_BLOCK
         && sqe.dptr.length.get() > 0
 }
@@ -714,6 +719,23 @@ async fn handle_capsule_cmd(
         let length = sqe.dptr.length.get();
         if length > crate::MDTS_BYTES {
             return Err(RecvEnd::term(pdu::fes::DATA_LIMIT_EXCEEDED));
+        }
+        // The admin pool holds `depth x ADMIN_DATA_MAX`, and `auth_exec`
+        // refuses a longer AUTH_SEND once its data is here. Refuse it
+        // now: no lease, no R2T, no data to wait for.
+        if sqe.opcode == crate::spec::admin_opcode::FABRICS
+            && length as usize > crate::ADMIN_DATA_MAX
+            && sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND
+        {
+            let cqe = Cqe::new(
+                0,
+                queue.sqhd.advance(),
+                queue.qid,
+                sqe.cid.get(),
+                status::INVALID_FIELD | status::DNR,
+            );
+            queue.complete_receiving(tag, cqe);
+            return Ok(None);
         }
         queue.lease_or_owned(tag, length as usize);
         slot.set_data_len(length);
