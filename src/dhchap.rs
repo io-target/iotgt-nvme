@@ -186,16 +186,24 @@ impl HostAuth {
         Ok(HostAuth { key, hash })
     }
 
-    /// Reads the nvmetcli `dhchap` attributes of a host entry. `Ok(None)`
-    /// means the host does not authenticate.
-    pub fn from_attrs(attrs: &BTreeMap<String, String>) -> Result<Option<HostAuth>, String> {
+    /// Reads the nvmetcli `dhchap` attributes of a host entry.
+    ///
+    /// Format errors (a bad secret, an unknown hash or group name) are
+    /// `Err`. Settings that are well formed but that the target cannot
+    /// honor yet are not: they come back in [`HostAttrs::unsupported`],
+    /// for the caller to refuse where the host would be challenged.
+    pub fn from_attrs(attrs: &BTreeMap<String, String>) -> Result<HostAttrs, String> {
         let get = |name: &str| attrs.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
         let key = get("key");
-        if get("ctrl_key").is_some() {
-            if key.is_none() {
-                return Err("dhchap ctrl_key without key".into());
-            }
-            return Err("dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)".into());
+        let mut unsupported = None;
+        if let Some(ctrl_key) = get("ctrl_key") {
+            Secret::parse(ctrl_key).map_err(|e| format!("dhchap ctrl_key: {e}"))?;
+            unsupported = Some(if key.is_none() {
+                "dhchap ctrl_key without key".to_owned()
+            } else {
+                "dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)"
+                    .to_owned()
+            });
         }
         let hash = match get("hash") {
             None => HashId::Sha256,
@@ -206,9 +214,15 @@ impl HostAuth {
         match get("dhgroup") {
             None | Some("null") => {}
             Some(g @ ("ffdhe2048" | "ffdhe3072" | "ffdhe4096" | "ffdhe6144" | "ffdhe8192")) => {
-                return Err(format!(
-                    "dhchap dhgroup '{g}' is not supported yet (FFDHE groups come with issue #4)"
-                ));
+                // nvmet does not challenge a host without a key, so its
+                // group asks for nothing.
+                if key.is_some() {
+                    unsupported.get_or_insert_with(|| {
+                        format!(
+                            "dhchap dhgroup '{g}' is not supported yet (FFDHE groups come with issue #4)"
+                        )
+                    });
+                }
             }
             Some(g) => {
                 return Err(format!(
@@ -216,8 +230,19 @@ impl HostAuth {
                 ));
             }
         }
-        key.map(|k| HostAuth::new(k, hash)).transpose()
+        let auth = key.map(|k| HostAuth::new(k, hash)).transpose()?;
+        Ok(HostAttrs { auth, unsupported })
     }
+}
+
+/// What [`HostAuth::from_attrs`] read from one host entry.
+#[derive(Debug)]
+pub struct HostAttrs {
+    /// The host's settings, or `None` when it has no `key`.
+    pub auth: Option<HostAuth>,
+    /// Why the target cannot honor the entry yet, if so. Refuse it only
+    /// where the host would be challenged.
+    pub unsupported: Option<String>,
 }
 
 /// What the host's response R1 covers, besides the key.
@@ -382,31 +407,42 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         // Defaults; an empty key means "no authentication".
-        let a = HostAuth::from_attrs(&attrs(&[("key", XX01)]))
-            .unwrap()
-            .unwrap();
+        let auth = |p: &[(&str, &str)]| HostAuth::from_attrs(&attrs(p)).unwrap().auth;
+        let a = auth(&[("key", XX01)]).unwrap();
         assert_eq!(a.hash, HashId::Sha256);
-        assert!(
-            HostAuth::from_attrs(&attrs(&[
-                ("key", ""),
-                ("hash", "hmac(sha256)"),
-                ("dhgroup", "null")
-            ]))
-            .unwrap()
-            .is_none()
-        );
+        assert!(auth(&[("key", ""), ("hash", "hmac(sha256)"), ("dhgroup", "null")]).is_none());
         assert_eq!(
-            HostAuth::from_attrs(&attrs(&[("key", XX00), ("hash", "hmac(sha512)")]))
-                .unwrap()
+            auth(&[("key", XX00), ("hash", "hmac(sha512)")])
                 .unwrap()
                 .hash,
             HashId::Sha512
         );
-        // Refusals, with the exact reasons.
+        // Not supported yet: parsed, and reported for the caller to scope.
+        let unsupported = |p: &[(&str, &str)]| {
+            HostAuth::from_attrs(&attrs(p))
+                .unwrap()
+                .unsupported
+                .unwrap()
+        };
+        assert!(unsupported(&[("ctrl_key", XX00)]).contains("ctrl_key without key"));
+        assert!(unsupported(&[("key", XX00), ("ctrl_key", XX01)]).contains("issue #4"));
+        assert!(unsupported(&[("key", XX00), ("dhgroup", "ffdhe2048")]).contains("issue #4"));
+        // No key: nvmet does not challenge, so the group asks for nothing.
+        assert!(
+            HostAuth::from_attrs(&attrs(&[("dhgroup", "ffdhe2048")]))
+                .unwrap()
+                .unsupported
+                .is_none()
+        );
+        assert!(
+            HostAuth::from_attrs(&attrs(&[("key", XX00)]))
+                .unwrap()
+                .unsupported
+                .is_none()
+        );
+        // Format errors, with the exact reasons.
         let err = |p: &[(&str, &str)]| HostAuth::from_attrs(&attrs(p)).unwrap_err();
-        assert!(err(&[("ctrl_key", XX00)]).contains("ctrl_key without key"));
-        assert!(err(&[("key", XX00), ("ctrl_key", XX01)]).contains("issue #4"));
-        assert!(err(&[("key", XX00), ("dhgroup", "ffdhe2048")]).contains("issue #4"));
+        assert!(err(&[("ctrl_key", "DHHC-1:00:AAAA:")]).contains("ctrl_key"));
         assert!(err(&[("key", XX00), ("dhgroup", "ffdhe1024")]).contains("not one of"));
         assert!(err(&[("key", XX00), ("hash", "hmac(md5)")]).contains("not one of"));
         let bad = err(&[("key", "DHHC-1:00:AAAA:")]);
