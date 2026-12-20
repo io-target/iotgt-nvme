@@ -642,3 +642,59 @@ fn refused_success1_fetch_then_stall_keeps_the_controller() {
     }
     assert_eq!(identify_status(&mut c, 0x50), status::SUCCESS);
 }
+
+#[test]
+fn auth_send_data_by_r2t() {
+    let (mut c, t_id) = (keyed_admin(auth_target(KEY_XX00, HashId::Sha256)).0, 5);
+    let msg = negotiate_msg(t_id, 0, &HASHES, &GROUPS);
+    assert_eq!(msg.len(), 72);
+    // The host keeps the data resident: a transport SGL, no in-capsule data.
+    let cid = 0x30;
+    let cmd = auth_cmd(fctype::AUTH_SEND, 72, cid);
+    let mut sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+    sqe.dptr.length.set(72);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    c.send_capsule(&sqe, &[]);
+    let (decoded, _) = c.recv_pdu();
+    let PduKind::R2T {
+        cid: rcid,
+        ttag,
+        offset,
+        length,
+    } = decoded.kind
+    else {
+        panic!("expected an R2T, got {:?}", decoded.kind);
+    };
+    assert_eq!((rcid, offset, length), (cid, 0, 72));
+    c.send_h2c_data(cid, ttag, 0, &msg, true);
+    assert_eq!(st(&c.recv_response()), status::SUCCESS, "AUTH_SEND");
+    let (cqe, challenge) = c.auth_receive(4096, 0x31);
+    assert_eq!(st(&cqe), status::SUCCESS, "AUTH_RECEIVE");
+    assert_eq!(challenge[1], auth::auth_id::CHALLENGE, "a Challenge");
+}
+
+#[test]
+fn oversized_auth_send_refused_before_r2t() {
+    // The admin data pool holds ADMIN_DATA_MAX per command. A host that
+    // keeps the data resident and announces one byte more is refused
+    // before any buffer is leased: no R2T, and nothing sent after it.
+    let (mut c, _) = keyed_admin(auth_target(KEY_XX00, HashId::Sha256));
+    let len = u32::try_from(iotgt_nvme::ADMIN_DATA_MAX + 1).unwrap();
+    let cid = 0x32;
+    let cmd = auth_cmd(fctype::AUTH_SEND, len, cid);
+    let mut sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
+    sqe.dptr.length.set(len);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    c.send_capsule(&sqe, &[]);
+    let (decoded, _) = c.recv_pdu();
+    let PduKind::CapsuleResp(cqe) = decoded.kind else {
+        panic!("expected the refusal, got {:?}", decoded.kind);
+    };
+    assert_eq!(
+        (cqe.cid.get(), st(&cqe)),
+        (cid, status::INVALID_FIELD | status::DNR)
+    );
+    // The connection is still good, and the exchange has not started.
+    let challenge = negotiate_and_fetch(&mut c, 5);
+    assert_eq!(challenge[1], auth::auth_id::CHALLENGE);
+}

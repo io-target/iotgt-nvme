@@ -325,7 +325,7 @@ impl CommandFlow {
         // for the ring: the command has no response yet, so the host cannot
         // send a replacement capsule for its slot (nvmet holds its recv
         // through processing for the same reason).
-        let held = (host_data_in(self.io_queue, sqe.opcode)
+        let held = (host_data_in(self.io_queue, &sqe)
             && sqe.as_bytes()[SGL_TYPE_OFFSET] >> 4 != KEYED_SGL_TYPE_HI)
             .then_some(idx);
         let state = match self.core.claim_tag() {
@@ -527,7 +527,7 @@ impl CommandFlow {
         sqe: Sqe,
         held: Option<u32>,
     ) -> Result<Capsule, FlowError> {
-        if !host_data_in(self.io_queue, sqe.opcode) {
+        if !host_data_in(self.io_queue, &sqe) {
             self.core.submit(tag, sqe);
             return Ok(Capsule::Repost);
         }
@@ -553,6 +553,13 @@ impl CommandFlow {
         let len = staged_len(&sqe);
         if len == 0 {
             self.fail(tag, &sqe, status::DATA_SGL_LEN_INVALID | status::DNR);
+            return Ok(Capsule::Repost);
+        }
+        // The admin pool holds `depth x ADMIN_DATA_MAX`: a keyed AUTH_SEND
+        // past what the exchange accepts (`auth_exec`) could never lease
+        // its buffer and would block `pool_wait` for the connection's life.
+        if !self.io_queue && parse_keyed_sgl(&sqe).len as usize > crate::ADMIN_DATA_MAX {
+            self.fail(tag, &sqe, status::INVALID_FIELD | status::DNR);
             return Ok(Capsule::Repost);
         }
         if !self.try_stage_write(tag, sqe, len) {
@@ -1252,6 +1259,64 @@ mod tests {
         }
         assert!(flow.responses.try_next().is_none(), "nothing failed");
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "no READ");
+    }
+
+    #[test]
+    fn admin_queue_stages_keyed_auth_send() {
+        let mut flow = flow_with(false, 16 * PAGE);
+        let mut caps = capsules();
+        let mut cmd = with_op(
+            keyed_cmd(KEYED, 0xCAFE, 0x2_0000, 72),
+            crate::spec::admin_opcode::FABRICS,
+            7,
+        );
+        cmd.as_mut_bytes()[4] = crate::fabrics::fctype::AUTH_SEND;
+        put(&mut caps, 0, &cmd);
+        assert_eq!(flow.on_recv(&caps, 0), Ok(Capsule::Repost));
+        let tag = the_tag(&flow, SlotState::Receiving);
+        assert_eq!(flow.core.slot(tag).data_len(), 72);
+        let (reposts, reads) = flushed(&mut flow, &caps);
+        assert!(reposts.is_empty());
+        assert_eq!(
+            reads,
+            vec![PendingRead {
+                tag,
+                src: HostRegion {
+                    rkey: 0xCAFE,
+                    addr: 0x2_0000,
+                    len: 72,
+                },
+            }]
+        );
+        assert_eq!(flow.on_read_done(u32::from(tag)), Ok(()));
+        assert_eq!(flow.core.slot(tag).state(), SlotState::Ready);
+        assert_eq!(flow.core.violation(), None);
+    }
+
+    #[test]
+    fn admin_queue_fails_keyed_auth_send_past_the_admin_data_maximum() {
+        // The admin pool is sized `depth x ADMIN_DATA_MAX`: a longer lease
+        // could never be satisfied and would hold up `pool_wait` for good.
+        let mut flow = flow_with(false, 16 * PAGE);
+        let mut caps = capsules();
+        let too_long = n32(crate::ADMIN_DATA_MAX + 1);
+        let mut cmd = with_op(
+            keyed_cmd(KEYED, 0xCAFE, 0x2_0000, too_long),
+            crate::spec::admin_opcode::FABRICS,
+            7,
+        );
+        cmd.as_mut_bytes()[4] = crate::fabrics::fctype::AUTH_SEND;
+        put(&mut caps, 0, &cmd);
+        assert_eq!(flow.on_recv(&caps, 0), Ok(Capsule::Repost));
+        assert!(flow.pool_wait.is_empty(), "never queued for the pool");
+        let (reposts, reads) = flushed(&mut flow, &caps);
+        assert!(reposts.is_empty() && reads.is_empty(), "no RDMA READ");
+        let resp = flow.responses.try_next().expect("an error response");
+        assert_eq!(
+            resp.outcome.cqe.status.get() >> 1,
+            status::INVALID_FIELD | status::DNR
+        );
+        assert_eq!(flow.core.violation(), None);
     }
 
     #[test]

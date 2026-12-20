@@ -3,7 +3,7 @@
 //! a command SQE's `dptr`, plus the host→controller data-direction and
 //! staged-length helpers derived from them. Pure decode — no verbs, no I/O.
 
-use crate::spec::{Sqe, io_opcode};
+use crate::spec::{Sqe, admin_opcode, io_opcode};
 use zerocopy::IntoBytes;
 
 /// SGL descriptor type byte (dptr offset 15). High nibble `0x4` =
@@ -52,12 +52,18 @@ pub(in crate::rdma) struct KeyedSgl {
     pub(in crate::rdma) rkey: u32,
 }
 
-/// Whether `opcode` on this queue carries host→controller data the target must
-/// pull (RDMA READ) into a pool lease before dispatch. Admin commands in the
-/// connect/discovery path carry no host data. `io_queue` is true when the
-/// connection's dispatch role is `Role::Io`.
-pub(in crate::rdma) fn host_data_in(io_queue: bool, opcode: u8) -> bool {
-    io_queue && matches!(opcode, io_opcode::WRITE | io_opcode::DSM)
+/// Whether `sqe` on this queue carries host→controller data the target must
+/// pull (RDMA READ) into a pool lease before dispatch: IO WRITE and DSM on an
+/// IO queue, a Fabrics AUTH_SEND on the admin queue (the Linux host sends it
+/// by keyed SGL). Other admin commands carry no host data. `io_queue` is true
+/// when the connection's dispatch role is `Role::Io`.
+pub(in crate::rdma) fn host_data_in(io_queue: bool, sqe: &Sqe) -> bool {
+    if io_queue {
+        matches!(sqe.opcode, io_opcode::WRITE | io_opcode::DSM)
+    } else {
+        sqe.opcode == admin_opcode::FABRICS
+            && sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND
+    }
 }
 
 pub(in crate::rdma) fn parse_keyed_sgl(sqe: &Sqe) -> KeyedSgl {
@@ -147,11 +153,21 @@ mod tests {
 
     #[test]
     fn host_data_in_only_io_write_and_dsm() {
-        assert!(host_data_in(true, io_opcode::WRITE));
-        assert!(host_data_in(true, io_opcode::DSM));
-        assert!(!host_data_in(true, io_opcode::READ));
-        assert!(!host_data_in(true, io_opcode::FLUSH));
-        assert!(!host_data_in(false, io_opcode::WRITE));
-        assert!(!host_data_in(false, io_opcode::DSM));
+        let op = |opcode| Sqe {
+            opcode,
+            ..Sqe::new_zeroed()
+        };
+        assert!(host_data_in(true, &op(io_opcode::WRITE)));
+        assert!(host_data_in(true, &op(io_opcode::DSM)));
+        assert!(!host_data_in(true, &op(io_opcode::READ)));
+        assert!(!host_data_in(true, &op(io_opcode::FLUSH)));
+        assert!(!host_data_in(false, &op(io_opcode::WRITE)));
+        assert!(!host_data_in(false, &op(io_opcode::DSM)));
+        let mut auth = op(admin_opcode::FABRICS);
+        auth.as_mut_bytes()[4] = crate::fabrics::fctype::AUTH_SEND;
+        assert!(host_data_in(false, &auth), "admin AUTH_SEND");
+        assert!(!host_data_in(true, &auth), "IO-queue AUTH_SEND");
+        auth.as_mut_bytes()[4] = crate::fabrics::fctype::AUTH_RECEIVE;
+        assert!(!host_data_in(false, &auth), "AUTH_RECEIVE");
     }
 }
