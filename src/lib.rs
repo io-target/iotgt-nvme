@@ -45,6 +45,7 @@ pub mod identify;
 pub mod io;
 pub mod liveness;
 pub mod nvmet;
+pub(crate) mod offload;
 pub mod pdu;
 #[cfg(feature = "rdma")]
 pub mod rdma;
