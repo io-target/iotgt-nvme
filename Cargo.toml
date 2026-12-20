@@ -37,6 +37,8 @@ path = "src/main.rs"
 iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", version = "0.1.0", default-features = false, features = ["control", "harness"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.23"
+# FFDHE modular exponentiation (`ffdhe`); constant-time `BoxedMontyForm`.
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["alloc", "zeroize"] }
 crc32c = "0.6"
 crc32fast = "1.5"
 hmac = { version = "0.13", features = ["zeroize"] }
@@ -65,6 +67,8 @@ rdma-mummy-sys = { version = "0.2.6", optional = true }
 iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", default-features = false, features = ["test-helpers"] }
 # The nvmetcli-config test spawns a target from a written config file.
 tempfile = "3"
+# Independent cross-check of the FFDHE arithmetic (`ffdhe` tests) only.
+num-bigint = "0.4"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -83,6 +87,16 @@ must_use_candidate = "allow"
 lto = "thin"
 debug = true
 codegen-units = 1
+
+# crypto-bigint's constant-time code relies on these settings (release has
+# them already) and the FFDHE tests crawl without them.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.num-bigint]
+opt-level = 3
 
 [profile.bench]
 inherits = "release"
