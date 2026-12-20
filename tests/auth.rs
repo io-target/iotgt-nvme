@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::{
     Client, KEY_XX00, KEY_XX01, KEY_XX02, KEY_XX03, NQN, acl_target, auth_cmd, auth_target,
-    connect_cqe, failure_of, host_r1, negotiate_msg, reply_msg, reply_to,
+    connect_cqe, failure_of, host_r1, negotiate_msg, open_keyed_target, reply_msg, reply_to,
 };
 use iotgt_nvme::dhchap::HashId;
 use iotgt_nvme::fabrics::fctype;
@@ -28,6 +28,13 @@ fn keyed_host_is_asked_to_authenticate() {
 #[test]
 fn unkeyed_host_is_not_asked() {
     let cqe = connect_cqe(acl_target(), NQN);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    assert_eq!(cqe.result.get() & fabrics::CONNECT_ATR, 0);
+}
+
+#[test]
+fn keyed_host_on_an_open_subsystem_is_not_asked() {
+    let cqe = connect_cqe(open_keyed_target(KEY_XX00, HashId::Sha256), NQN);
     assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
     assert_eq!(cqe.result.get() & fabrics::CONNECT_ATR, 0);
 }

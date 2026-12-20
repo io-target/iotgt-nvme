@@ -106,7 +106,6 @@ pub struct Subsystem<B> {
     pub allow_any_host: bool,
     /// Hostnqns admitted when `allow_any_host` is off (nvmet-style ACL).
     pub allowed_hosts: Vec<String>,
-    host_auth: BTreeMap<String, Arc<HostAuth>>,
     namespaces: RwLock<NsMap<B>>,
     generation: AtomicU64,
 }
@@ -119,7 +118,6 @@ impl<B: Backend> Subsystem<B> {
         model: String,
         allow_any_host: bool,
         allowed_hosts: Vec<String>,
-        host_auth: BTreeMap<String, Arc<HostAuth>>,
         namespaces: BTreeMap<u32, Arc<Namespace<B>>>,
     ) -> Self {
         Subsystem {
@@ -128,7 +126,6 @@ impl<B: Backend> Subsystem<B> {
             model,
             allow_any_host,
             allowed_hosts,
-            host_auth,
             namespaces: RwLock::new(Arc::new(namespaces)),
             generation: AtomicU64::new(1),
         }
@@ -138,11 +135,6 @@ impl<B: Backend> Subsystem<B> {
     /// `allowed_hosts`.
     pub fn admits(&self, hostnqn: &str) -> bool {
         self.allow_any_host || self.allowed_hosts.iter().any(|h| h == hostnqn)
-    }
-
-    /// The DH-HMAC-CHAP settings of `hostnqn`, if it must authenticate.
-    pub fn host_auth(&self, hostnqn: &str) -> Option<&Arc<HostAuth>> {
-        self.host_auth.get(hostnqn)
     }
 
     /// Current table snapshot (control plane and admin/cold paths).
@@ -217,6 +209,60 @@ impl<B: Backend> NsCache<B> {
     }
 }
 
+/// The DH-HMAC-CHAP settings of every configured host on a port, by
+/// hostnqn. Hosts are global in nvmet, not per subsystem. Copy-on-write
+/// like the namespace table: readers clone the `Arc` of an immutable map,
+/// [`update`](HostTable::update) swaps in a changed copy.
+#[derive(Default)]
+pub struct HostTable {
+    hosts: RwLock<Arc<BTreeMap<String, Arc<HostAuth>>>>,
+}
+
+impl std::fmt::Debug for HostTable {
+    /// The entry count only: no hostnqn, no key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.hosts.read().map(|h| h.len()).unwrap_or(0);
+        write!(f, "HostTable {{ hosts: {n} }}")
+    }
+}
+
+impl HostTable {
+    /// A table holding `hosts`.
+    pub fn new(hosts: BTreeMap<String, Arc<HostAuth>>) -> HostTable {
+        HostTable {
+            hosts: RwLock::new(Arc::new(hosts)),
+        }
+    }
+
+    /// The current settings of `hostnqn`, if it has an entry.
+    pub fn get(&self, hostnqn: &str) -> Option<Arc<HostAuth>> {
+        self.hosts
+            .read()
+            .expect("host table poisoned")
+            .get(hostnqn)
+            .cloned()
+    }
+
+    /// Replaces the entry of `hostnqn` with `change` applied to its current
+    /// settings, and returns the new settings. Refuses a hostnqn with no
+    /// entry; a failed `change` leaves the table as it was.
+    pub fn update(
+        &self,
+        hostnqn: &str,
+        change: impl FnOnce(&HostAuth) -> Result<HostAuth, String>,
+    ) -> Result<Arc<HostAuth>, String> {
+        let mut guard = self.hosts.write().expect("host table poisoned");
+        let current = guard
+            .get(hostnqn)
+            .ok_or_else(|| "no host entry for this hostnqn".to_owned())?;
+        let new = Arc::new(change(current)?);
+        let mut map = BTreeMap::clone(&guard);
+        map.insert(hostnqn.to_owned(), Arc::clone(&new));
+        *guard = Arc::new(map);
+        Ok(new)
+    }
+}
+
 /// Everything a queue thread needs to serve one port: the subsystems
 /// reachable through it. Shared read-only across threads.
 pub struct PortConfig<B> {
@@ -249,6 +295,8 @@ pub struct PortConfig<B> {
     pub poll: bool,
     /// NQN → subsystem.
     pub subsystems: BTreeMap<String, Arc<Subsystem<B>>>,
+    /// DH-HMAC-CHAP settings of every configured host.
+    pub hosts: Arc<HostTable>,
 }
 
 impl<B: Backend> PortConfig<B> {
@@ -260,7 +308,55 @@ impl<B: Backend> PortConfig<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_uuid, namespace_uuid, parse_uuid};
+    use super::{HostTable, format_uuid, namespace_uuid, parse_uuid};
+    use crate::dhchap::{HashId, HostAuth};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn replaced_entry_has_no_other_owner() {
+        let table = HostTable::new(BTreeMap::from([(
+            "nqn.h".to_owned(),
+            Arc::new(HostAuth::default()),
+        )]));
+        let weak = Arc::downgrade(&table.get("nqn.h").unwrap());
+        assert!(weak.upgrade().is_some());
+        table
+            .update("nqn.h", |h| {
+                Ok(HostAuth {
+                    hash: HashId::Sha384,
+                    ..h.clone()
+                })
+            })
+            .unwrap();
+        assert!(weak.upgrade().is_none(), "the old entry must be freed");
+    }
+
+    #[test]
+    fn host_table_update_is_copy_on_write() {
+        let table = HostTable::new(BTreeMap::from([(
+            "nqn.h".to_owned(),
+            Arc::new(HostAuth::default()),
+        )]));
+        let before = table.get("nqn.h").unwrap();
+        let new = table
+            .update("nqn.h", |h| {
+                Ok(HostAuth {
+                    hash: HashId::Sha512,
+                    ..h.clone()
+                })
+            })
+            .unwrap();
+        assert_eq!(new.hash, HashId::Sha512);
+        assert_eq!(table.get("nqn.h").unwrap().hash, HashId::Sha512);
+        assert_eq!(before.hash, HashId::Sha256, "readers keep their snapshot");
+        // A failed change and a missing entry leave the table alone.
+        assert!(table.update("nqn.h", |_| Err("no".into())).is_err());
+        assert_eq!(table.get("nqn.h").unwrap().hash, HashId::Sha512);
+        let err = table.update("nqn.x", |h| Ok(h.clone())).unwrap_err();
+        assert_eq!(err, "no host entry for this hostnqn");
+        assert!(table.get("nqn.x").is_none());
+    }
 
     #[test]
     fn parse_uuid_accepts_hyphenated_and_rejects_malformed() {

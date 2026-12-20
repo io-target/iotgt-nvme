@@ -3,15 +3,13 @@
 //! target-model structures an nvmetcli-format config file
 //! ([`crate::nvmet`]) loads into.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dhchap::HostAuth;
 use crate::registry::CNTLID_MAX;
-use crate::subsystem::TransportType;
+use crate::subsystem::{HostTable, TransportType};
 use iotgt::control::config::BackendConfig;
 
 /// The NVMe-owned part of the target configuration, carried in
@@ -39,6 +37,11 @@ pub struct NvmeConfig {
     pub recv_buf_bytes: usize,
     /// Subsystems served on this port.
     pub subsystems: Vec<SubsystemConfig>,
+    /// DH-HMAC-CHAP settings of every host entry, keyed or not, by
+    /// hostnqn. Hosts are global in nvmet, not per subsystem.
+    /// The table is shared with the port; it holds the only reference to each
+    /// entry, so a replaced entry's secrets drop with it.
+    pub hosts: Arc<HostTable>,
     /// Allocatable cntlid slice, inclusive. Multi-port configs give
     /// each port process a disjoint slice (see [`apply_file`]);
     /// single-port targets own the full spec range.
@@ -70,13 +73,13 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
             poll: false,
             io_queue_size: 128,
             recv_buf_bytes: 0,
+            hosts: Arc::default(),
             subsystems: vec![SubsystemConfig {
                 nqn: nqn.into(),
                 serial: default_serial(),
                 model: default_model(),
                 allow_any_host: true,
                 allowed_hosts: vec![],
-                host_auth: BTreeMap::new(),
                 namespaces: vec![NamespaceConfig {
                     nsid: 1,
                     backend: BackendConfig::Memory { size_mb },
@@ -110,6 +113,7 @@ pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) ->
     let (index, mine) = iotgt::harness::fork_per_port(targets)?;
     cfg.listen = mine.listen;
     cfg.proto.subsystems = mine.subsystems;
+    cfg.proto.hosts = Arc::new(HostTable::new(mine.hosts));
     // Disjoint cntlid slice per port process: cntlids are unique
     // per subsystem on the wire, and a subsystem exported on
     // several ports is served by several processes — overlapping
@@ -142,9 +146,6 @@ pub struct SubsystemConfig {
     pub allow_any_host: bool,
     /// Hostnqns admitted when `allow_any_host` is off (nvmet-style ACL).
     pub allowed_hosts: Vec<String>,
-    /// DH-HMAC-CHAP settings by hostnqn: a subset of `allowed_hosts`,
-    /// and empty when `allow_any_host` is on (nvmet's `nvmet_setup_auth`).
-    pub host_auth: BTreeMap<String, Arc<HostAuth>>,
     pub namespaces: Vec<NamespaceConfig>,
 }
 
@@ -180,22 +181,6 @@ pub fn validate_subsystems(subsystems: &[SubsystemConfig]) -> Result<(), String>
                 subsys.nqn
             ));
         }
-        if !subsys.host_auth.is_empty() && subsys.allow_any_host {
-            return Err(format!(
-                "subsystem '{}': DH-HMAC-CHAP settings need allow_any_host off",
-                subsys.nqn
-            ));
-        }
-        if let Some(h) = subsys
-            .host_auth
-            .keys()
-            .find(|h| !subsys.allowed_hosts.contains(h))
-        {
-            return Err(format!(
-                "subsystem '{}': host '{h}' has DH-HMAC-CHAP settings but is not in allowed_hosts",
-                subsys.nqn
-            ));
-        }
         let mut seen = std::collections::BTreeSet::new();
         for ns in &subsys.namespaces {
             if ns.nsid == 0 || ns.nsid == u32::MAX {
@@ -228,7 +213,6 @@ mod tests {
             model: default_model(),
             allow_any_host: true,
             allowed_hosts: vec![],
-            host_auth: BTreeMap::new(),
             namespaces,
         }
     }
@@ -239,36 +223,6 @@ mod tests {
             backend: BackendConfig::Memory { size_mb },
             uuid: None,
         }
-    }
-
-    #[test]
-    fn host_auth_needs_a_listed_host() {
-        let auth = || {
-            Arc::new(
-                crate::dhchap::HostAuth::new(
-                    "DHHC-1:00:ia6zGodOr4SEG0Zzaw398rpY0wqipUWj4jWjUh4HWUz6aQ2n:",
-                    crate::dhchap::HashId::Sha256,
-                )
-                .unwrap(),
-            )
-        };
-        let mut s = subsystem(vec![mem(1, 1)]);
-        s.allow_any_host = false;
-        s.allowed_hosts = vec!["nqn.h".into()];
-        s.host_auth.insert("nqn.h".into(), auth());
-        validate_subsystems(&[s.clone()]).unwrap();
-
-        s.host_auth.insert("nqn.other".into(), auth());
-        let err = validate_subsystems(&[s.clone()]).unwrap_err();
-        assert!(
-            err.contains("host 'nqn.other'") && err.contains("allowed_hosts"),
-            "{err}"
-        );
-
-        s.host_auth.remove("nqn.other");
-        s.allow_any_host = true;
-        let err = validate_subsystems(&[s]).unwrap_err();
-        assert!(err.contains("allow_any_host off"), "{err}");
     }
 
     #[test]

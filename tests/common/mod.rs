@@ -521,30 +521,46 @@ pub const KEY_XX02: &str =
     "DHHC-1:02:P4byn1Df/qngQFGBY1gDgid8wVA1Q3BvLNWgTckorBExl2duhKxVzvORGK5XMVCnDNr60w==:";
 pub const KEY_XX03: &str = "DHHC-1:03:13bSioicOGVROYDC/AXiFBL9Q1ByfILWzdISP+5e6khDNzAF7Kn+/HbxDxokMODgO2by3CnnvQFrkEvTjWvhpgZAQRY=:";
 
-/// A single-memory target admitting only [`HOSTNQN`], with `host_auth`
-/// as given.
-fn restricted_target(
-    host_auth: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+/// A single-memory target whose host table is `hosts`. With `restricted`,
+/// the subsystem admits only [`HOSTNQN`]; otherwise it admits any host.
+fn table_target(
+    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+    restricted: bool,
 ) -> std::net::SocketAddr {
     let mut config = iotgt_nvme::config::single_memory(NQN, 8);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     let subsys = &mut config.proto.subsystems[0];
-    subsys.allow_any_host = false;
-    subsys.allowed_hosts = vec![HOSTNQN.into()];
-    subsys.host_auth = host_auth;
+    subsys.allow_any_host = !restricted;
+    if restricted {
+        subsys.allowed_hosts = vec![HOSTNQN.into()];
+    }
+    config.proto.hosts = std::sync::Arc::new(iotgt_nvme::subsystem::HostTable::new(hosts));
     iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 
 /// A target where [`HOSTNQN`] must authenticate with `key` and `hash`.
 pub fn auth_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::SocketAddr {
     let auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
-    restricted_target([(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into())
+    table_target(
+        [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
+        true,
+    )
+}
+
+/// A target whose subsystem admits any host, with a key for [`HOSTNQN`] in
+/// the host table: nvmet asks no host to authenticate there.
+pub fn open_keyed_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::net::SocketAddr {
+    let auth = iotgt_nvme::dhchap::HostAuth::new(key, hash).expect("test key");
+    table_target(
+        [(HOSTNQN.to_owned(), std::sync::Arc::new(auth))].into(),
+        false,
+    )
 }
 
 /// The same target with no host keys: [`HOSTNQN`] is admitted unauthenticated.
 pub fn acl_target() -> std::net::SocketAddr {
-    restricted_target(Default::default())
+    table_target(Default::default(), true)
 }
 
 impl Client {
