@@ -1,0 +1,328 @@
+//! DH-HMAC-CHAP secrets and per-host settings.
+//!
+//! Pure data, no IO: [`Secret`] parses the `DHHC-1` text form (the rules of
+//! kernel nvmet's `nvme_auth_extract_key`), [`HostAuth`] is one host's
+//! settings from the nvmetcli `hosts[].dhchap` attributes. Key bytes are
+//! zeroized on drop and never reach `Debug` or error text.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use base64::Engine as _;
+use zeroize::Zeroizing;
+
+/// An HMAC hash of DH-HMAC-CHAP, numbered as on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashId {
+    /// `hmac(sha256)`, id 1.
+    Sha256,
+    /// `hmac(sha384)`, id 2.
+    Sha384,
+    /// `hmac(sha512)`, id 3.
+    Sha512,
+}
+
+impl HashId {
+    /// The hash for a wire id (1 to 3).
+    pub fn from_id(id: u8) -> Option<HashId> {
+        match id {
+            1 => Some(HashId::Sha256),
+            2 => Some(HashId::Sha384),
+            3 => Some(HashId::Sha512),
+            _ => None,
+        }
+    }
+
+    /// The wire id.
+    pub fn id(self) -> u8 {
+        match self {
+            HashId::Sha256 => 1,
+            HashId::Sha384 => 2,
+            HashId::Sha512 => 3,
+        }
+    }
+
+    /// The digest length in bytes.
+    pub fn digest_len(self) -> usize {
+        match self {
+            HashId::Sha256 => 32,
+            HashId::Sha384 => 48,
+            HashId::Sha512 => 64,
+        }
+    }
+
+    /// The hash for a configfs name such as `hmac(sha256)`.
+    pub fn from_name(name: &str) -> Option<HashId> {
+        match name {
+            "hmac(sha256)" => Some(HashId::Sha256),
+            "hmac(sha384)" => Some(HashId::Sha384),
+            "hmac(sha512)" => Some(HashId::Sha512),
+            _ => None,
+        }
+    }
+
+    /// The configfs name.
+    pub fn name(self) -> &'static str {
+        match self {
+            HashId::Sha256 => "hmac(sha256)",
+            HashId::Sha384 => "hmac(sha384)",
+            HashId::Sha512 => "hmac(sha512)",
+        }
+    }
+}
+
+/// Why a `DHHC-1` secret was refused. The messages never quote the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretError {
+    /// Not `DHHC-1:<xx>:...` with a decimal `xx`.
+    Format,
+    /// The transform hash id is above 3.
+    TransformHash(u8),
+    /// The body is not canonical base64.
+    Base64,
+    /// The decoded length (key plus CRC) is not 36, 52 or 68.
+    Length(usize),
+    /// The CRC-32 over the key does not match.
+    Crc,
+}
+
+impl fmt::Display for SecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecretError::Format => f.write_str("not a DHHC-1:<xx>:<base64>: secret"),
+            SecretError::TransformHash(id) => write!(f, "invalid transform hash id {id}"),
+            SecretError::Base64 => f.write_str("secret body is not valid base64"),
+            SecretError::Length(n) => {
+                write!(f, "decoded secret is {n} bytes, expected 36, 52 or 68")
+            }
+            SecretError::Crc => f.write_str("secret CRC mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+/// A parsed `DHHC-1` secret: the key bytes and the optional transform hash.
+pub struct Secret {
+    key: Zeroizing<Vec<u8>>,
+    transform: Option<HashId>,
+}
+
+impl Secret {
+    /// Parses `DHHC-1:<xx>:<base64 of key + CRC-32 LE>:` as nvmet does.
+    pub fn parse(text: &str) -> Result<Secret, SecretError> {
+        let rest = text
+            .trim()
+            .strip_prefix("DHHC-1:")
+            .ok_or(SecretError::Format)?;
+        let (xx, rest) = rest.split_once(':').ok_or(SecretError::Format)?;
+        let xx: u8 = xx.parse().map_err(|_| SecretError::Format)?;
+        if xx > 3 {
+            return Err(SecretError::TransformHash(xx));
+        }
+        // nvmet cuts at the last ':' and keeps everything when there is none.
+        let body = rest.rfind(':').map_or(rest, |i| &rest[..i]);
+        let decoded = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|_| SecretError::Base64)?,
+        );
+        let n = decoded.len();
+        if !matches!(n, 36 | 52 | 68) {
+            return Err(SecretError::Length(n));
+        }
+        let (key, crc) = decoded.split_at(n - 4);
+        if crc32fast::hash(key) != u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]) {
+            return Err(SecretError::Crc);
+        }
+        Ok(Secret {
+            key: Zeroizing::new(key.to_vec()),
+            transform: HashId::from_id(xx),
+        })
+    }
+
+    /// The key length in bytes (32, 48 or 64).
+    pub fn key_len(&self) -> usize {
+        self.key.len()
+    }
+
+    /// The transform hash, if the secret names one.
+    pub fn transform(&self) -> Option<HashId> {
+        self.transform
+    }
+
+    /// The raw key bytes.
+    #[allow(dead_code)] // first caller: the HMAC response, next task
+    pub(crate) fn key(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Secret {{ key_len: {}, transform: {:?} }}",
+            self.key.len(),
+            self.transform
+        )
+    }
+}
+
+/// One host's DH-HMAC-CHAP settings.
+#[derive(Debug)]
+pub struct HostAuth {
+    /// The host's secret.
+    pub key: Secret,
+    /// The HMAC hash the target offers.
+    pub hash: HashId,
+}
+
+impl HostAuth {
+    /// Builds settings from a secret text and a hash.
+    pub fn new(key: &str, hash: HashId) -> Result<HostAuth, String> {
+        let key = Secret::parse(key).map_err(|e| format!("dhchap key: {e}"))?;
+        Ok(HostAuth { key, hash })
+    }
+
+    /// Reads the nvmetcli `dhchap` attributes of a host entry. `Ok(None)`
+    /// means the host does not authenticate.
+    pub fn from_attrs(attrs: &BTreeMap<String, String>) -> Result<Option<HostAuth>, String> {
+        let get = |name: &str| attrs.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+        let key = get("key");
+        if get("ctrl_key").is_some() {
+            if key.is_none() {
+                return Err("dhchap ctrl_key without key".into());
+            }
+            return Err("dhchap ctrl_key is not supported yet (controller authentication comes with issue #4)".into());
+        }
+        let hash = match get("hash") {
+            None => HashId::Sha256,
+            Some(h) => HashId::from_name(h).ok_or_else(|| {
+                format!("dhchap hash '{h}' is not one of hmac(sha256), hmac(sha384), hmac(sha512)")
+            })?,
+        };
+        match get("dhgroup") {
+            None | Some("null") => {}
+            Some(g @ ("ffdhe2048" | "ffdhe3072" | "ffdhe4096" | "ffdhe6144" | "ffdhe8192")) => {
+                return Err(format!(
+                    "dhchap dhgroup '{g}' is not supported yet (FFDHE groups come with issue #4)"
+                ));
+            }
+            Some(g) => {
+                return Err(format!(
+                    "dhchap dhgroup '{g}' is not one of null, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192"
+                ));
+            }
+        }
+        key.map(|k| HostAuth::new(k, hash)).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XX00: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
+    const XX01: &str = "DHHC-1:01:S05+q3gyOxfn44Dz8WS6C6zjMqqlG49a6qHOB3tz8pA+IePm:";
+    const XX02: &str =
+        "DHHC-1:02:P4byn1Df/qngQFGBY1gDgid8wVA1Q3BvLNWgTckorBExl2duhKxVzvORGK5XMVCnDNr60w==:";
+    const XX03: &str = "DHHC-1:03:13bSioicOGVROYDC/AXiFBL9Q1ByfILWzdISP+5e6khDNzAF7Kn+/HbxDxokMODgO2by3CnnvQFrkEvTjWvhpgZAQRY=:";
+
+    #[test]
+    fn nvme_cli_secrets_parse() {
+        for (text, len, transform) in [
+            (XX00, 32, None),
+            (XX01, 32, Some(HashId::Sha256)),
+            (XX02, 48, Some(HashId::Sha384)),
+            (XX03, 64, Some(HashId::Sha512)),
+        ] {
+            let s = Secret::parse(text).unwrap();
+            assert_eq!((s.key_len(), s.transform()), (len, transform), "{text}");
+        }
+    }
+
+    #[test]
+    fn bad_secrets_refused() {
+        use SecretError::*;
+        let crc = "DHHC-1:00:2WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:"; // nvme-cli: CRC mismatch
+        let xx4 = "DHHC-1:04:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:"; // nvme-cli: invalid HMAC id 4
+        assert!(matches!(Secret::parse(crc), Err(Crc)));
+        assert!(matches!(Secret::parse(xx4), Err(TransformHash(4))));
+        assert!(matches!(Secret::parse("DHHC-1:00:AAAA:"), Err(Length(3))));
+        assert!(matches!(Secret::parse("DHHC-1:00:@@@@:"), Err(Base64)));
+        assert!(matches!(Secret::parse("DHHC-2:00:AAAA:"), Err(Format)));
+        assert!(matches!(Secret::parse("DHHC-1:xx:AAAA:"), Err(Format)));
+    }
+
+    #[test]
+    fn missing_trailing_colon_accepted_like_nvmet() {
+        // nvmet's nvme_auth_extract_key cuts at strrchr(':'), or keeps the whole body when there
+        // is none; nvme-cli 2.16 rejects this form, the kernel target does not.
+        let bare = XX00.trim_end_matches(':');
+        assert_eq!(
+            Secret::parse(bare).unwrap().key(),
+            Secret::parse(XX00).unwrap().key()
+        );
+    }
+
+    #[test]
+    fn secret_whitespace_is_trimmed() {
+        // Review Focus 3
+        let padded = format!("  {XX00}\n");
+        assert_eq!(
+            Secret::parse(&padded).unwrap().key(),
+            Secret::parse(XX00).unwrap().key()
+        );
+    }
+
+    #[test]
+    fn debug_shows_no_key_bytes() {
+        let s = Secret::parse(XX00).unwrap();
+        let shown = format!("{s:?} {:?}", HostAuth::new(XX00, HashId::Sha256).unwrap());
+        assert!(shown.contains("key_len: 32"), "{shown}");
+        let leaked = format!("{:?}", &s.key()[..4]); // what a derived Debug of the bytes would print
+        assert!(!shown.contains(leaked.trim_end_matches(']')), "{shown}");
+        assert!(!shown.contains("1WuZ"), "{shown}");
+    }
+
+    #[test]
+    fn host_attrs_follow_nvmet() {
+        let attrs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        // Defaults; an empty key means "no authentication".
+        let a = HostAuth::from_attrs(&attrs(&[("key", XX01)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.hash, HashId::Sha256);
+        assert!(
+            HostAuth::from_attrs(&attrs(&[
+                ("key", ""),
+                ("hash", "hmac(sha256)"),
+                ("dhgroup", "null")
+            ]))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            HostAuth::from_attrs(&attrs(&[("key", XX00), ("hash", "hmac(sha512)")]))
+                .unwrap()
+                .unwrap()
+                .hash,
+            HashId::Sha512
+        );
+        // Refusals, with the exact reasons.
+        let err = |p: &[(&str, &str)]| HostAuth::from_attrs(&attrs(p)).unwrap_err();
+        assert!(err(&[("ctrl_key", XX00)]).contains("ctrl_key without key"));
+        assert!(err(&[("key", XX00), ("ctrl_key", XX01)]).contains("issue #4"));
+        assert!(err(&[("key", XX00), ("dhgroup", "ffdhe2048")]).contains("issue #4"));
+        assert!(err(&[("key", XX00), ("dhgroup", "ffdhe1024")]).contains("not one of"));
+        assert!(err(&[("key", XX00), ("hash", "hmac(md5)")]).contains("not one of"));
+        let bad = err(&[("key", "DHHC-1:00:AAAA:")]);
+        assert!(bad.contains("key") && !bad.contains("AAAA"), "{bad}");
+    }
+}

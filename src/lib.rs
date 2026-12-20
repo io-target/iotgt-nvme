@@ -32,6 +32,7 @@ pub mod client;
 pub mod config;
 pub mod controller;
 mod ctl;
+pub mod dhchap;
 pub mod digest;
 pub mod dispatch;
 pub mod event;
