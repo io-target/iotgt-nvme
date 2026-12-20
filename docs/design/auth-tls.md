@@ -179,7 +179,7 @@ difference, and do the more correct thing where it cannot.
 |---|---|
 | Secrets (6.1) | config `hosts[].dhchap` at startup; `SET_HOST_DHCHAP` on the control socket while running, effective at the next admin-queue Negotiate, as nvmet |
 | How exact the TLS failure results must be | the host's outcome must match nvmet: the connect fails or succeeds, and the host retries or gives up, the same way. The exact errno and dmesg text on a failed handshake may differ. Each difference found becomes a row in 5.3, not a reason to change library (6.10, issue #5) |
-| Queues that authenticate (6.9) | admin queue only, as nvmet; IO queues are blocked until then because CC.EN cannot be set |
+| Queues that authenticate (6.9) | admin queue only, as nvmet. An IO-queue Connect to a controller that has not authenticated yet is refused (5.3) |
 | Non-data TLS records (6.15) | end the connection (plain RECV gets -EIO, tls-15) |
 | Send flags and records (6.16) | keep iotgt's current batched SENDMSG; each send closes a record |
 | close_notify on teardown (6.17) | none, as nvmet |
@@ -201,6 +201,7 @@ difference, the row says so.
 | Plaintext detection on a "not required" port (6.13) | blocking 8-byte MSG_PEEK; a short peek or an error falls back to plaintext (tls-05) | wait for 8 bytes with a deadline; an error or timeout closes | a short first segment must not downgrade the port |
 | PSK identity NQN (6.14) | not checked (tls-35) | the hostnqn in the identity must equal the Connect's; otherwise the Connect fails with CONNECT_INVALID_HOST\|DNR. The subsysnqn is not compared | access lists are by host NQN, so without this a host holding any valid PSK can claim another host's NQN. One PSK reused for several subsystems or for discovery still works. A host that uses a PSK made for a different host NQN (`--tls-key`) is refused, where nvmet accepts it |
 | `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup (already so since issue #2's PR) | a key that silently does nothing looks like protection |
+| IO-queue Connect before authentication | accepted; IO commands then fail, because CC.EN cannot be set before authentication (auth-28) | refused with AUTH_REQUIRED\|DNR | iotgt's IO commands do not check CC.EN (`src/io.rs`), so the Connect is the only gate. The Linux host connects IO queues only after authenticating |
 
 ## 6. Design
 
@@ -366,7 +367,10 @@ Flow:
 - **IO queues:** AUTH_SEND and AUTH_RECEIVE are refused
   (INVALID_FIELD|DNR). The Linux host never sends them there, because
   ATR is never set on an IO queue, and this keeps all of it off the
-  queue threads.
+  queue threads. An IO-queue Connect to a controller whose admin queue
+  has not authenticated gets AUTH_REQUIRED|DNR (5.3). The controller
+  registry holds that flag, because iotgt's IO commands do not check
+  CC.EN the way nvmet's do.
 - **Exchange:** as research §1.5, with the selection rules of 5.3. A
   final failure tears the controller down (§1.8).
 - **Timer:** armed at Negotiate with nvmet's duration (KATO, or 120 s
