@@ -15,7 +15,9 @@
 //! dependency added to the package later is rejected without editing this
 //! test. `use` trees are flattened first: a grouped path hides nothing.
 
-const CODEC: &[&str] = &["spec", "pdu", "identify", "fabrics", "status", "digest"];
+const CODEC: &[&str] = &[
+    "spec", "pdu", "identify", "fabrics", "status", "digest", "auth",
+];
 
 /// The crates a codec module may name.
 const EXTERNAL: &[&str] = &["std", "core", "zerocopy", "crc32c"];
