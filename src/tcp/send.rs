@@ -176,12 +176,20 @@ pub(in crate::tcp) async fn send_loop(
         )
         .await;
     if std::env::var_os("IOTGT_TLS_SPIKE").is_some() {
+        // Issue #20: the zero-copy counters of the sender. `zc_copied`
+        // counts notification CQEs with IORING_NOTIF_USAGE_ZC_COPIED, which
+        // the kernel also sets for a zero-copy send that sent nothing.
+        let zc = sender.stats();
         tracing::info!(
             qid = queue.qid,
             pdus_staged = items,
             gathers,
             max_pdus_in_one_gather = max_items,
             send_zc,
+            ktls = crate::tcp::spike_fd_is_ktls(fd),
+            zc_batches = zc.zc_batches,
+            zc_copied = zc.zc_copied,
+            zc_fallbacks = zc.zc_fallbacks,
             "tls-spike: send path ended: {}",
             match &result {
                 Ok(()) => "ok".to_owned(),

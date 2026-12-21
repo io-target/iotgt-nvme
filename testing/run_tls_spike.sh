@@ -35,6 +35,21 @@
 #   TLS_SPIKE_TARGETS=nvmet,iotgt_fin,iotgt_hold testing/run_tls_spike.sh wrong-key plaintext
 #   TLS_SPIKE_STOP_TLSHD=1 TLS_SPIKE_REPEAT=2 TLS_SPIKE_TARGETS=nvmet,iotgt \
 #       testing/run_tls_spike.sh wrong-key
+#
+# Issue #20 (zero-copy on kTLS; a non-root keyring), no performance numbers:
+#   iotgt_zc          --send-zc on the TLS-only port
+#   iotgt_zc_opt      --send-zc on a TLS-or-plaintext port
+#   iotgt_zc_tlsoff   the same, with zero-copy send off for TLS connections
+#   iotgt_ring_opt    the receive ring on a TLS-or-plaintext port
+#   iotgt_ring_nopad, iotgt_nopad   TLS_RX_EXPECT_NO_PAD, ring and classic
+#   iotgt_user        the target as an ordinary user (TLS_SPIKE_UID, default
+#                     1000), PSKs in a keyring of that user's own
+#   iotgt_user_nolink the same without the link that gives possession
+#   iotgt_user_ml     iotgt_user with RLIMIT_MEMLOCK lifted (fixed buffers)
+#
+#   TLS_SPIKE_TARGETS=nvmet,iotgt,iotgt_zc,iotgt_zc_opt,iotgt_zc_tlsoff testing/run_tls_spike.sh
+#   TLS_SPIKE_TARGETS=nvmet,iotgt_ring,iotgt_ring_opt,iotgt_ring_nopad,iotgt_nopad testing/run_tls_spike.sh
+#   TLS_SPIKE_TARGETS=nvmet,iotgt,iotgt_user,iotgt_user_ml,iotgt_user_nolink testing/run_tls_spike.sh
 set -euo pipefail
 
 . "$(dirname "$0")/common/root.sh"
@@ -46,6 +61,7 @@ export VMTEST_GUEST_ENV="${VMTEST_GUEST_ENV:+$VMTEST_GUEST_ENV }TLS_SPIKE_TARGET
 [ -z "${TLS_SPIKE_KEEP_PCAP:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_KEEP_PCAP=1"
 [ -z "${TLS_SPIKE_REPEAT:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_REPEAT=$TLS_SPIKE_REPEAT"
 [ -z "${TLS_SPIKE_PEEK:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_PEEK=1"
+[ -z "${TLS_SPIKE_UID:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_UID=$TLS_SPIKE_UID"
 [ -z "${TLS_SPIKE_STOP_TLSHD:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_STOP_TLSHD=1"
 # The load of this machine decides how long a handshake takes; the record
 # says what it was.

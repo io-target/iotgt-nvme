@@ -47,6 +47,24 @@ pub use recv::H2C_DIRECT_MIN;
 /// Connect CATTR bit 2: host requests SQ flow control disabled.
 pub(in crate::tcp) const CONNECT_DISABLE_SQFLOW: u8 = 1 << 2;
 
+/// TLS spike (issue #20): whether `fd` is a kTLS socket (`TCP_ULP` reads
+/// back `tls`), so a queue thread's log line can say which kind it served.
+pub(in crate::tcp) fn spike_fd_is_ktls(fd: i32) -> bool {
+    let mut name = [0u8; 16];
+    let mut len: libc::socklen_t = 16;
+    // SAFETY: a 16-byte buffer and its length.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_ULP,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && name.starts_with(b"tls")
+}
+
 /// Start an NVMe/TCP target's control thread; returns the bound address (for
 /// ephemeral-port tests). Runs until the process exits.
 pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {

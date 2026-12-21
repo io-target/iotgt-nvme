@@ -49,6 +49,21 @@
 #   - TLS_SPIKE_STOP_TLSHD=1: the host's tlshd is stopped during each TLS
 #     connect, so the host's own handshake timeout decides.
 #
+# Issue #20 adds two probes:
+#   - zero-copy on kTLS. iotgt_zc (--send-zc), iotgt_zc_opt (the same on a
+#     TLS-or-plaintext port, so the plaintext host shows SENDMSG_ZC working on
+#     plain TCP) and iotgt_zc_tlsoff (--send-zc, turned off for the TLS
+#     connections only); iotgt_ring_opt (the receive ring on a
+#     TLS-or-plaintext port: retention of write payloads on kTLS next to
+#     plain TCP), iotgt_ring_nopad and iotgt_nopad (TLS_RX_EXPECT_NO_PAD).
+#     Where --send-zc meets a kTLS socket the success cases run a small read
+#     probe (zc_probe) and not fio, because the large reads never complete;
+#   - a non-root keyring. iotgt_user runs the target as an ordinary user
+#     (TLS_SPIKE_UID, default 1000) with its PSKs in a keyring of that
+#     user's own, filled by that user with nvme-cli; iotgt_user_nolink is
+#     the same without the link that gives the target possession, and
+#     iotgt_user_ml the same as iotgt_user with RLIMIT_MEMLOCK lifted.
+#
 # For each case the record holds nvme connect's exit status and message,
 # whether the controller and the namespace appeared, the host's and the
 # target's kernel log lines, both tlshd logs, and the handshake as seen on
@@ -64,24 +79,71 @@ set -euo pipefail
 . "$(dirname "$0")/../common/root.sh"
 BIN="$(iotgt_top)/target/release/iotgt-nvme"
 vt_require_root
-vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip openssl python3 xxd
+vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip openssl python3 xxd setpriv
+
+OUTDIR="${VMTEST_DATA_DIR:-/tmp}"
+NQN="nqn.2026-12.io.iotgt:tls-spike"
+hostid()  { printf '0a0a0a0a-1111-2222-3333-55555555555%d' "$1"; }
+hostnqn() { printf 'nqn.2014-08.org.nvmexpress:uuid:%s' "$(hostid "$1")"; }
+
+# ---- the ordinary user of issue #20 ----------------------------------------
+# No capability, no supplementary group. Its keyring is linked into its user
+# keyring (@u), which outlives the processes that fill it.
+USER_UID="${TLS_SPIKE_UID:-1000}"
+USER_RING=tls-spike-user
+as_user() { setpriv --reuid "$USER_UID" --regid "$USER_UID" --clear-groups --inh-caps=-all --bounding-set=-all "$@"; }
+# ukeys CMD...: CMD as that user in a new session keyring that has @u linked,
+# which is what makes the keyrings under @u "possessed" (and so writable and
+# readable) for CMD. A login session is set up like this by pam_keyinit.
+ukeys() { as_user keyctl session - sh -c 'keyctl link @u @s && exec "$@"' sh "$@" 2>&1 | sed '/^Joined session keyring/d'; }
+user_targets() { case ",${TLS_SPIKE_TARGETS:-}," in *iotgt_user*) return 0 ;; esac; return 1; }
+ULP_PY='import os, socket
+ls = socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(1)
+c = socket.create_connection(ls.getsockname()); a, _ = ls.accept()
+try:
+    a.setsockopt(socket.IPPROTO_TCP, 31, b"tls")
+    print("ok")
+except OSError as e:
+    print(e)'
+# What that user can do before anything is set up for it, in the state the
+# guest's --exec shell is in: no session keyring, no nvme or tls module
+# loaded. Runs before the script re-executes itself in a session keyring.
+nosession_probe() {
+	local ring="$USER_RING-nosession" o
+	echo "modules loaded at boot: nvme_keyring $(lsmod | grep -c '^nvme_keyring ' || true), tls $(lsmod | grep -c '^tls ' || true) (0 = not loaded)"
+	o=$(head -c 32 /dev/urandom | as_user keyctl padd psk tls-spike-probe @u 2>&1 >/dev/null) || true
+	echo "uid $USER_UID, add a 'psk' key before nvme-keyring is loaded: ${o:-ok}"
+	echo "uid $USER_UID, setsockopt(TCP_ULP, \"tls\") before the tls module is loaded: $(as_user python3 -c "$ULP_PY" 2>&1)"
+	modprobe nvme-keyring
+	echo "uid 0, the same setsockopt: $(python3 -c "$ULP_PY" 2>&1); tls module loaded now: $(lsmod | grep -c '^tls ' || true)"
+	echo "uid $USER_UID, the same setsockopt with the module loaded: $(as_user python3 -c "$ULP_PY" 2>&1)"
+	o=$(head -c 32 /dev/urandom | as_user keyctl padd psk tls-spike-probe @u 2>&1 >/dev/null) || true
+	echo "uid $USER_UID, add a 'psk' key with nvme-keyring loaded: ${o:-ok}"
+	as_user keyctl purge psk tls-spike-probe >/dev/null 2>&1 || true
+	echo "uid $USER_UID, .nvme: $(as_user keyctl describe %:.nvme 2>&1 || true) (root sees: $(grep ' \.nvme' /proc/keys | awk '{ print "perm " $5 " uid " $6 }'))"
+	echo "uid $USER_UID, no session keyring of its own; keyctl show @s gives: $(as_user keyctl show @s 2>&1 | awk 'NR == 2 { print $NF }')"
+	o=$(as_user keyctl newring "$ring" @u 2>&1) && o="ok" || true
+	echo "uid $USER_UID, keyctl newring $ring @u: $o"
+	o=$(as_user nvme gen-tls-key --keyring="$ring" --hostnqn="$(hostnqn 0)" --subsysnqn="$NQN" --hmac=1 --identity=1 --insert 2>&1 | grep -v 'NVMeTLSkey-1:' | tr '\n' ' ') || true
+	echo "uid $USER_UID, nvme gen-tls-key --keyring=$ring --insert: $o"
+	as_user keyctl unlink "%:$ring" @u >/dev/null 2>&1 || true
+}
 
 # The guest's --exec shell has no session keyring of its own (it falls back
 # to root's user-session keyring), and in that state a new keyring can be
 # created but not written to: nvme-cli's key insert fails with EACCES. So
 # the whole script runs in a fresh session keyring.
 if [ -z "${TLS_SPIKE_SESSION:-}" ]; then
+	! user_targets || nosession_probe > "$OUTDIR/tls_spike_nosession.txt" 2>&1
 	export TLS_SPIKE_SESSION=1
 	exec keyctl session tls-spike "$0" "$@"
 fi
 
-OUTDIR="${VMTEST_DATA_DIR:-/tmp}"
 RESULT="$OUTDIR/tls_spike_result.txt"
 : > "$RESULT"
 log()  { printf '%s\n' "$*" | tee -a "$RESULT"; }
 fail() { log "[tls-spike] RESULT: FAIL ($*)"; exit 1; }
 
-NQN="nqn.2026-12.io.iotgt:tls-spike"
 CFG=/sys/kernel/config/nvmet
 NS=tls-spike-tgt
 HOST_IP=10.99.0.1
@@ -92,8 +154,6 @@ WORK=$(mktemp -d /tmp/tls-spike.XXXX)
 IFS=', ' read -r -a TARGETS <<<"${TLS_SPIKE_TARGETS:-nvmet}"
 ONLY=("$@")
 
-hostid()  { printf '0a0a0a0a-1111-2222-3333-55555555555%d' "$1"; }
-hostnqn() { printf 'nqn.2014-08.org.nvmexpress:uuid:%s' "$(hostid "$1")"; }
 tgt()     { nsenter --net="/run/netns/$NS" "$@"; }
 
 # name | host index | mode | what must happen
@@ -108,6 +168,8 @@ CASES=(
 )
 
 TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID="" IOTGT_PID="" IOTGT_NAME=""
+AS=()		# prefix for the key commands: empty (root) or (ukeys)
+ZC_PENDING=()	# reads of zc_probe that had no answer; they end at disconnect
 SECRETS=()	# key material, only ever used by leak_check
 HOSTKEY=()	# HOSTKEY[i]: serial of host i's key in $HOST_RING
 
@@ -136,6 +198,7 @@ cleanup() {
 	ip link del tls-h 2>/dev/null
 	ip netns del "$NS" 2>/dev/null
 	keyctl clear %:.nvme 2>/dev/null
+	as_user keyctl unlink "%:$USER_RING" @u >/dev/null 2>&1 || true
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -193,8 +256,9 @@ tlshd_start() {
 # inserted into RING. Leaves the interchange key in GENKEY.
 gen_key() {
 	local ring="$1" hi="$2" hmac="$3" ver="$4" out
+	[ ${#AS[@]} = 0 ] || log "[tls-spike] as uid $USER_UID:"
 	log "[tls-spike] + nvme gen-tls-key --keyring=$ring --hostnqn=<host$hi> --subsysnqn=$NQN --hmac=$hmac --identity=$ver --insert"
-	out=$(nvme gen-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
+	out=$("${AS[@]}" nvme gen-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
 		--hmac="$hmac" --identity="$ver" --insert 2>&1) ||
 		fail "gen-tls-key failed for host$hi in $ring: $(grep -v 'NVMeTLSkey-1:' <<<"$out" | tr '\n' ' ')"
 	GENKEY=$(grep -o 'NVMeTLSkey-1:[^[:space:]]*' <<<"$out" | head -1)
@@ -206,20 +270,23 @@ gen_key() {
 # put_key RING HOSTIDX IDVER KEY: insert an existing interchange key.
 put_key() {
 	local ring="$1" hi="$2" ver="$3" key="$4" out
+	[ ${#AS[@]} = 0 ] || log "[tls-spike] as uid $USER_UID:"
 	log "[tls-spike] + nvme check-tls-key --keyring=$ring --hostnqn=<host$hi> --subsysnqn=$NQN --identity=$ver --keydata=<the key above> --insert"
-	out=$(nvme check-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
-		--identity="$ver" --keydata="$key" --insert 2>&1) || fail "check-tls-key failed for host$hi in $ring"
+	out=$("${AS[@]}" nvme check-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
+		--identity="$ver" --keydata="$key" --insert 2>&1) ||
+		fail "check-tls-key failed for host$hi in $ring: $(grep -v 'NVMeTLSkey-1:' <<<"$out" | tr '\n' ' ')"
 	log "[tls-spike]   $(grep -i 'inserted' <<<"$out" || echo 'no "Inserted" line')"
+	PUTSERIAL=$((16#$(sed -n 's/^Inserted TLS key //p' <<<"$out")))
 }
 # ring_list RING-SPEC LABEL: the identities in a keyring, and remember each
 # key's bytes (hex and base64) for leak_check.
 ring_list() {
 	local id desc
 	log "[tls-spike] keyring $2 holds:"
-	for id in $(keyctl rlist "$1"); do
-		desc=$(keyctl rdescribe "$id")
-		log "    $(printf '%08x' "$id")  ${desc%%;*}  ${desc##*;}"
-		SECRETS+=("$(keyctl pipe "$id" | xxd -p -c 256)" "$(keyctl pipe "$id" | base64 -w0)")
+	for id in $("${AS[@]}" keyctl rlist "$1"); do
+		desc=$("${AS[@]}" keyctl rdescribe "$id")
+		log "    $(printf '%08x' "$id")  ${desc%%;*}  perm $(cut -d';' -f4 <<<"$desc") uid $(cut -d';' -f2 <<<"$desc")  ${desc##*;}"
+		SECRETS+=("$("${AS[@]}" keyctl pipe "$id" | xxd -p -c 256)" "$("${AS[@]}" keyctl pipe "$id" | base64 -w0)")
 	done
 }
 leak_check() {
@@ -327,12 +394,40 @@ fio_verify() {
 		>"$WORK/fio.out" 2>&1
 }
 
+# Issue #20. Where --send-zc meets a kTLS socket fio cannot be used: a read
+# whose response is sent with SENDMSG_ZC never completes (the target's send
+# fails, the connection drops, the host reconnects and retries, for ever),
+# and a direct read that is waiting cannot be killed. So: eight 128k direct
+# reads, well above the sender's zero-copy threshold (12288 bytes of payload
+# per PDU on average), given 8 s. A read with no answer is left running; it
+# ends when the controller is disconnected. (Reads below the threshold
+# cannot be probed apart: the host's own reads of a new namespace, the
+# partition scan and udev, already include large ones, and after the first
+# of those the host waits 10 s before it reconnects.)
+zc_tls() { case "$1" in iotgt_zc|iotgt_zc_opt) [ "$2" != plain ] ;; *) return 1 ;; esac; }
+zc_read() {	# DEV BS COUNT HALF-SECONDS -> ZC_RES
+	local pid i
+	dd if="$1" of=/dev/null bs="$2" count="$3" iflag=direct >/dev/null 2>"$WORK/dd.err" &
+	pid=$!
+	for i in $(seq 1 "$4"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+	if kill -0 "$pid" 2>/dev/null; then
+		ZC_PENDING+=("$pid")
+		ZC_RES="no answer in $(($4 / 2)) s"
+	elif wait "$pid"; then ZC_RES=ok
+	else ZC_RES="error ($(tail -1 "$WORK/dd.err"))"
+	fi
+}
+zc_probe() {	# DEV -> ZC_RES
+	zc_read "$1" 128k 8 16
+	ZC_RES="zc-probe: 8 x 128k direct reads: $ZC_RES"
+}
+
 # run_case TARGET NAME HOSTIDX MODE: one connect. Writes the full record to
 # $WORK/<target>.<name>.txt and the comparable part to .cmp.
 run_case() {
 	local t="$1" name="$2" hi="$3" mode="$4"
 	local out="$WORK/$t.$name.txt" tag="tls-spike-$t-$name" rc ctrl=no ns=no fio=- cname="" dev="" sysfs="-"
-	local args=() hoff toff t0 t1
+	local args=() hoff toff t0 t1 pending=0 p
 	[ "$mode" = tls ] && args+=(--tls --tls-key="${HOSTKEY[$hi]}")
 	[ "$mode" = auto ] && args+=(--tls)
 	hoff=$(stat -c %s "$WORK/tlshd-host.log")
@@ -368,12 +463,21 @@ run_case() {
 		dev=$(sed -E 's/c[0-9]+n/n/' <<<"$dev")
 		if [ -n "$dev" ] && [ -b "/dev/$dev" ]; then
 			ns=yes
-			if fio_verify "/dev/$dev"; then fio=pass; else fio=FAIL; fi
+			if zc_tls "$t" "$mode"; then zc_probe "/dev/$dev"; fio=$ZC_RES
+			elif fio_verify "/dev/$dev"; then fio=pass; else fio=FAIL; fi
 		fi
 	fi
 	nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
 	for _ in $(seq 1 40); do nvme_ctrl >/dev/null || break; sleep 0.25; done
 	nvme_ctrl >/dev/null && fail "$t $name: controller did not go away"
+	for _ in $(seq 1 40); do
+		pending=0
+		for p in "${ZC_PENDING[@]}"; do ! kill -0 "$p" 2>/dev/null || pending=1; done
+		[ "$pending" = 1 ] || break
+		sleep 0.25
+	done
+	[ "$pending" = 0 ] || fail "$t $name: a read of zc_probe did not end at disconnect"
+	ZC_PENDING=()
 	echo "$tag end" > /dev/kmsg
 	capture_stop "$t-$name"
 	kmsg_section "$tag" begin > "$WORK/$t.$name.kmsg"
@@ -470,7 +574,7 @@ nvmet_start() {
 #   iotgt_nolink  pskcb without linking .nvme into the process keyring: the
 #                 key is found but cannot be read, so every case is refused
 iotgt_start() {
-	local name="$1" mech="$2" policy="${3:-}" env extra=()
+	local name="$1" mech="$2" policy="${3:-}" env extra=() pre=()
 	env=(IOTGT_TLS_SPIKE="$mech" NO_COLOR=1)
 	case "$name" in
 	# the receive ring (multishot RECV from a provided-buffer ring) on
@@ -486,6 +590,32 @@ iotgt_start() {
 	# keep the socket open 12 s after a failed handshake: longer than the
 	# host's tls_handshake_timeout
 	iotgt_hold) env+=(IOTGT_TLS_SPIKE_FAIL_HOLD_MS=12000) ;;
+	# issue #20, zero-copy send (SENDMSG_ZC): on a TLS-only port; on a
+	# TLS-or-plaintext port; and there with zero-copy off for TLS only
+	iotgt_zc)        extra=(--send-zc) ;;
+	iotgt_zc_opt)    extra=(--send-zc); env+=(IOTGT_TLS_SPIKE_MODE=optional) ;;
+	iotgt_zc_tlsoff) extra=(--send-zc); env+=(IOTGT_TLS_SPIKE_MODE=optional IOTGT_TLS_SPIKE_ZC=tls-off) ;;
+	# issue #20, the receive ring: kTLS and plain TCP on one port; and
+	# with TLS_RX_EXPECT_NO_PAD (ring and classic)
+	iotgt_ring_opt)   extra=(--recv-buf-mb 4); env+=(IOTGT_TLS_SPIKE_ADMIN_RING=1 IOTGT_TLS_SPIKE_MODE=optional) ;;
+	iotgt_ring_nopad) extra=(--recv-buf-mb 4); env+=(IOTGT_TLS_SPIKE_ADMIN_RING=1 IOTGT_TLS_SPIKE_RX_NO_PAD=1) ;;
+	iotgt_nopad)      env+=(IOTGT_TLS_SPIKE_RX_NO_PAD=1) ;;
+	# issue #20, the non-root keyring: the target as the ordinary user,
+	# its PSKs in that user's keyring. The loop device is given to the
+	# user; the port (4420) is not a privileged one.
+	iotgt_user*)
+		env+=(IOTGT_TLS_SPIKE_KEYRING="$USER_RING")
+		[ "$name" != iotgt_user_nolink ] || env+=(IOTGT_TLS_SPIKE_NO_LINK=1)
+		chown "$USER_UID" "$LOOP"
+		# The control socket defaults to $XDG_RUNTIME_DIR, which is root's
+		# here; the user needs a path of its own.
+		extra=(--control-socket "/tmp/tls-spike-$name.sock")
+		pre=(setpriv --reuid "$USER_UID" --regid "$USER_UID" --clear-groups --inh-caps=-all --bounding-set=-all)
+		# iotgt_user_ml: the same with no RLIMIT_MEMLOCK. io_uring charges
+		# registered buffers to it for a user without CAP_IPC_LOCK.
+		[ "$name" != iotgt_user_ml ] || pre=(prlimit --memlock=unlimited:unlimited "${pre[@]}")
+		log "[tls-spike] $name: runs as uid $(as_user id -u) gid $(as_user id -g) groups $(as_user id -G), capabilities: $(as_user grep -E '^Cap(Eff|Bnd)' /proc/self/status | tr -s '\t\n' ' '), memlock limit $([ "$name" = iotgt_user_ml ] && echo unlimited || as_user sh -c 'ulimit -l') (KiB), $LOOP now owned by uid $(stat -c %u "$LOOP")"
+		;;
 	esac
 	[ "$name" != iotgt_nolink ] || env+=(IOTGT_TLS_SPIKE_NO_LINK=1)
 	[ -x "$BIN" ] || fail "$BIN missing (build on host: cargo build --release)"
@@ -495,7 +625,7 @@ iotgt_start() {
 	# `keyctl session`: a session keyring of its own, as for nvmet's tlshd,
 	# so the target cannot reach the host's keys (or `.nvme`) through this
 	# script's session keyring.
-	nsenter --net="/run/netns/$NS" keyctl session "tgt-$name" env "${env[@]}" "$BIN" --transport tcp --listen "$TGT_IP:$PORT" --subsys-nqn "$NQN" \
+	nsenter --net="/run/netns/$NS" "${pre[@]}" keyctl session "tgt-$name" env "${env[@]}" "$BIN" --transport tcp --listen "$TGT_IP:$PORT" --subsys-nqn "$NQN" \
 		--backend "$LOOP" --io-threads 4 "${extra[@]}" >"$WORK/$name.log" 2>&1 &
 	IOTGT_PID=$!
 	for _ in $(seq 1 60); do grep -q "listening on" "$WORK/$name.log" 2>/dev/null && break; sleep 0.25; done
@@ -515,6 +645,24 @@ iotgt_fin_up()    { iotgt_start iotgt_fin pskcb; }
 iotgt_fin_down()  { iotgt_down; }
 iotgt_hold_up()   { iotgt_start iotgt_hold pskcb; }
 iotgt_hold_down() { iotgt_down; }
+iotgt_zc_up()            { iotgt_start iotgt_zc pskcb; }
+iotgt_zc_down()          { iotgt_down; }
+iotgt_zc_opt_up()        { iotgt_start iotgt_zc_opt pskcb; }
+iotgt_zc_opt_down()      { iotgt_down; }
+iotgt_zc_tlsoff_up()     { iotgt_start iotgt_zc_tlsoff pskcb; }
+iotgt_zc_tlsoff_down()   { iotgt_down; }
+iotgt_ring_opt_up()      { iotgt_start iotgt_ring_opt pskcb; }
+iotgt_ring_opt_down()    { iotgt_down; }
+iotgt_ring_nopad_up()    { iotgt_start iotgt_ring_nopad pskcb; }
+iotgt_ring_nopad_down()  { iotgt_down; }
+iotgt_nopad_up()         { iotgt_start iotgt_nopad pskcb; }
+iotgt_nopad_down()       { iotgt_down; }
+iotgt_user_up()          { iotgt_start iotgt_user pskcb; }
+iotgt_user_down()        { iotgt_down; chown 0 "$LOOP"; }
+iotgt_user_ml_up()       { iotgt_start iotgt_user_ml pskcb; }
+iotgt_user_ml_down()     { iotgt_down; chown 0 "$LOOP"; }
+iotgt_user_nolink_up()   { iotgt_start iotgt_user_nolink pskcb; }
+iotgt_user_nolink_down() { iotgt_down; chown 0 "$LOOP"; }
 
 # Which io_uring ops were submitted while the target ran: a tracefs
 # histogram of io_uring_submit_req by opcode. fio in the guest uses io_uring
@@ -527,6 +675,24 @@ uring_hist_start() {
 	[ -w "$trig" ] || return 0
 	echo "!$HIST" > "$trig" 2>/dev/null || true
 	echo "$HIST" > "$trig" 2>/dev/null || true
+	# Issue #20: who allocates clear-text skbs. kTLS receive without
+	# zero-copy decrypt gets one per record from alloc_skb_with_frags()
+	# (tls_alloc_clrtxt_skb, inlined) in the context of the receiver.
+	[ -e "$TRACE/events/kprobes/tls_spike_clr" ] ||
+		echo 'p:tls_spike_clr alloc_skb_with_frags' >> "$TRACE/kprobe_events" 2>/dev/null || true
+	trig="$TRACE/events/kprobes/tls_spike_clr/trigger"
+	[ -w "$trig" ] || return 0
+	echo "!$CLR_HIST" > "$trig" 2>/dev/null || true
+	echo "$CLR_HIST" > "$trig" 2>/dev/null || true
+}
+CLR_HIST='hist:keys=common_pid.execname'
+clr_hist_show() {
+	local h="$TRACE/events/kprobes/tls_spike_clr/hist"
+	[ -r "$h" ] || { log "    (no kprobe histogram)"; return 0; }
+	sed -n 's/^{ common_pid: *\(.*[^ ]\) *\[ *[0-9]*\] } hitcount: *\([0-9]*\).*/\2 \1/p' "$h" |
+		sed -E 's/ kworker.*/ kworker/' |
+		awk '{ n = $1; $1 = ""; s[$0] += n } END { for (c in s) printf "%d%s\n", s[c], c }' | sort -rn | head -8 |
+		while read -r n comm; do log "    $(printf '%-24s %s' "$comm" "$n")"; done
 }
 uring_hist_show() {
 	local h="$TRACE/events/io_uring/io_uring_submit_req/hist"
@@ -557,21 +723,41 @@ iotgt_report() {
 	tgt cat /proc/net/tls_stat > "$WORK/tls_stat.after" 2>/dev/null || true
 	paste "$WORK/tls_stat.before" "$WORK/tls_stat.after" 2>/dev/null |
 		awk '$2 != $4 { printf "    %-28s %s -> %s\n", $1, $2, $4 }' | tee -a "$RESULT"
+	log "  clear-text skb allocations (alloc_skb_with_frags), by the task that made them:"
+	clr_hist_show
+	log "  target log, WARN and ERROR lines other than failed handshakes:"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep -E ' (WARN|ERROR) ' | grep -vE 'tls-spike: (handshake FAILED|pskcb: keyring lookup failed)' |
+		sed -E 's/^[0-9TZ:.-]+ +//; s/(qid|cntlid|tag|cid)=[0-9]+/\1=N/g' | cut -c1-220 | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT" || true
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'tls-spike: PSK keyring' | sed -E 's/^[0-9TZ:.-]+ +[A-Z]+ +//; s/^/  /' | tee -a "$RESULT" || true
+	# One line per kind of socket (ktls=true: a kTLS socket; false: plain
+	# TCP, on a TLS-or-plaintext port). payloads_retained: write payloads
+	# kept in place in the receive ring; payloads_copied: those copied or
+	# received into a leased slot buffer.
 	log "  receive paths, summed over the connections that have ended ($(grep -c 'receive path ended' "$f" || true) connections):"
 	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'receive path ended' | awk '
-		{ for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2 && kv[2] ~ /^[0-9]+$/ && kv[1] != "qid") s[kv[1]] += kv[2] }
-		END { printf "    classic_recvs=%d ring_chunks=%d window_bytes=%d direct_tails=%d direct_bytes=%d\n",
-			s["classic_recvs"], s["ring_chunks"], s["window_bytes"], s["direct_tails"], s["direct_bytes"] }' | tee -a "$RESULT"
+		{ k = "?"; for (i = 1; i <= NF; i++) if ($i ~ /^ktls=/) k = substr($i, 6); seen[k] = 1; c[k]++
+		  for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2 && kv[2] ~ /^[0-9]+$/ && kv[1] != "qid") s[k, kv[1]] += kv[2] }
+		END { for (k in seen) printf "    ktls=%s (%d connections): classic_recvs=%d ring_chunks=%d window_bytes=%d direct_tails=%d direct_bytes=%d payloads_retained=%d retained_bytes=%d payloads_copied=%d copied_bytes=%d\n", k, c[k],
+			s[k, "classic_recvs"], s[k, "ring_chunks"], s[k, "window_bytes"], s[k, "direct_tails"], s[k, "direct_bytes"],
+			s[k, "payloads_retained"], s[k, "retained_bytes"], s[k, "payloads_copied"], s[k, "copied_bytes"] }' | sort | tee -a "$RESULT"
 	log "  how the receive paths ended:"
 	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | sed -n 's/^.*receive path ended: \([^ ]*.*\)$/\1/p' | sed -E 's/ qid=.*//' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+	# zc_batches: batches sent with SENDMSG_ZC; zc_copied: notification
+	# CQEs that carried IORING_NOTIF_USAGE_ZC_COPIED.
 	log "  send paths, summed:"
 	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'send path ended' | awk '
-		{ for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2) { if (kv[1] == "pdus_staged") p += kv[2]; if (kv[1] == "gathers") g += kv[2]
-			if (kv[1] == "max_pdus_in_one_gather" && kv[2] + 0 > m) m = kv[2] + 0 } }
-		END { printf "    pdus_staged=%d gathers=%d (one SENDMSG each) max_pdus_in_one_gather=%d\n", p, g, m }' | tee -a "$RESULT"
-	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | sed -n 's/^.*send path ended: \([^ ]*.*\)$/\1/p' | sed -E 's/ qid=.*//' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+		{ k = "?"; z = "?"; for (i = 1; i <= NF; i++) { if ($i ~ /^ktls=/) k = substr($i, 6); if ($i ~ /^send_zc=/) z = substr($i, 9) }
+		  k = "ktls=" k " send_zc=" z; seen[k] = 1; c[k]++
+		  for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2) {
+			if (kv[1] == "max_pdus_in_one_gather") { if (kv[2] + 0 > m[k]) m[k] = kv[2] + 0 }
+			else if (kv[2] ~ /^[0-9]+$/ && kv[1] != "qid") s[k, kv[1]] += kv[2] } }
+		END { for (k in seen) printf "    %s (%d connections): pdus_staged=%d gathers=%d max_pdus_in_one_gather=%d zc_batches=%d zc_copied=%d zc_fallbacks=%d\n", k, c[k],
+			s[k, "pdus_staged"], s[k, "gathers"], m[k], s[k, "zc_batches"], s[k, "zc_copied"], s[k, "zc_fallbacks"] }' | sort | tee -a "$RESULT"
+	log "  how the send paths ended:"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'send path ended' |
+		sed -E 's/^.*send path ended: (.*) qid=.* (ktls=[a-z]+).*$/\2: \1/' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
 	log "  kTLS switch (one line per connection; distinct values):"
-	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'kTLS on for send and receive' | sed -E 's/^.*(s2n_buffered_plaintext=)/\1/' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'kTLS on for send and receive' | sed -E 's/^.*(s2n_buffered_plaintext=)/\1/' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT" || true
 }
 
 # ---- record cases: a non-data TLS record -----------------------------------
@@ -824,9 +1010,12 @@ iotgt_hrr_down()    { iotgt_down; }
 # after the handshake ("handshake").
 want_for() {
 	case "$1:$3" in
-	iotgt_nolink:*)      echo refused ;;
+	iotgt_nolink:*|iotgt_user_nolink:*) echo refused ;;
 	# a TLS-or-plaintext port serves the plaintext host
-	*_opt:refused)       case "$2" in plaintext) echo connected ;; *) echo refused ;; esac ;;
+	*_opt:refused|iotgt_zc_tlsoff:refused) case "$2" in plaintext) echo connected ;; *) echo refused ;; esac ;;
+	# issue #20: --send-zc on a kTLS socket; the connect works, small reads
+	# a read whose response is sent with SENDMSG_ZC gets no answer
+	iotgt_zc:connected|iotgt_zc_opt:connected) echo zcfail ;;
 	iotgt_hrr*:connected) case "$2" in sha384) echo connected ;; *) echo refused ;; esac ;;
 	# the safe crate has no connection pointer for the kTLS calls
 	iotgt_safe:connected) echo handshake ;;
@@ -836,6 +1025,7 @@ want_for() {
 
 # ---- setup ---------------------------------------------------------------
 modprobe nvme-tcp; modprobe nvmet; modprobe nvmet-tcp
+modprobe tls	# so /proc/net/tls_stat exists before the first handshake
 modprobe loop 2>/dev/null || fail "no loop device support (CONFIG_BLK_DEV_LOOP)"
 [ -e /sys/kernel/config/nvmet ] || mount -t configfs none /sys/kernel/config
 keyctl describe %:.nvme >/dev/null 2>&1 || fail "no .nvme keyring (CONFIG_NVME_KEYRING)"
@@ -874,20 +1064,55 @@ grep -i 'priority string' "$WORK/tlshd-host.log" | sed -E 's/^tlshd\[[0-9]+\]: /
 # Keys. The host's keyring is created in this script's session keyring and
 # named to nvme-cli by its name (a decimal serial is not accepted by
 # gen-tls-key: "Failed to insert key, error 126").
+#
+# Issue #20, with an iotgt_user target: the ordinary user has a keyring of
+# its own, $USER_RING, linked into its user keyring, and fills it with
+# nvme-cli as the script fills `.nvme`. The SHA-256 key is generated by that
+# user (gen-tls-key --insert) and then given to the host and to `.nvme`; the
+# SHA-384 key is generated for the host and inserted by the user
+# (check-tls-key --insert); the wrong key is one more gen-tls-key --insert.
 keyctl clear %:.nvme
 keyctl newring "$HOST_RING" @s >/dev/null
-gen_key "$HOST_RING" 0 1 1; HOSTKEY[0]=$GENSERIAL		# sha256: both sides
+if user_targets; then
+	log "[tls-spike] ---- non-root keyring (issue #20): uid $USER_UID, before any setup (no session keyring, no module loaded)"
+	sed 's/^/[tls-spike]   /' "$OUTDIR/tls_spike_nosession.txt" | tee -a "$RESULT"
+	log "[tls-spike] ---- non-root keyring: uid $USER_UID creates $USER_RING in its user keyring and fills it"
+	log "[tls-spike] + keyctl newring $USER_RING @u   (as uid $USER_UID): $(as_user keyctl newring "$USER_RING" @u 2>&1 >/dev/null && echo ok)"
+	# in a session keyring that does not hold @u the insert is refused
+	log "[tls-spike] as uid $USER_UID, in a session keyring without @u (keyctl session -): nvme gen-tls-key --keyring=$USER_RING --insert: $(as_user keyctl session - \
+		nvme gen-tls-key --keyring="$USER_RING" --hostnqn="$(hostnqn 2)" --subsysnqn="$NQN" --hmac=1 --identity=1 --insert 2>&1 |
+		grep -vE 'NVMeTLSkey-1:|^Joined session' | tr '\n' ' ')"
+	log "[tls-spike] from here on as uid $USER_UID means: keyctl session - sh -c 'keyctl link @u @s && exec nvme ...'"
+	AS=(ukeys); gen_key "$USER_RING" 0 1 1; AS=()		# sha256: the user's own key
+	put_key "$HOST_RING" 0 1 "$GENKEY"; HOSTKEY[0]=$PUTSERIAL
+else
+	gen_key "$HOST_RING" 0 1 1; HOSTKEY[0]=$GENSERIAL	# sha256: both sides
+fi
 put_key .nvme 0 1 "$GENKEY"
 gen_key "$HOST_RING" 1 2 1; HOSTKEY[1]=$GENSERIAL		# sha384: both sides
 put_key .nvme 1 1 "$GENKEY"
+! user_targets || { AS=(ukeys); put_key "$USER_RING" 1 1 "$GENKEY"; AS=(); }
 gen_key "$HOST_RING" 2 1 1; HOSTKEY[2]=$GENSERIAL		# unknown-id: host only
 # wrong-key: identity version 0 carries no digest of the key, so two
 # different keys get the same identity.
 gen_key "$HOST_RING" 3 1 0; HOSTKEY[3]=$GENSERIAL
 gen_key .nvme 3 1 0
+! user_targets || { AS=(ukeys); gen_key "$USER_RING" 3 1 0; AS=(); }
 unset GENKEY
 ring_list "%:$HOST_RING" "$HOST_RING (host)"
 ring_list %:.nvme ".nvme (target)"
+if user_targets; then
+	AS=(ukeys); ring_list "%:$USER_RING" "$USER_RING (uid $USER_UID; read as that user)"; AS=()
+	# Who can see and read it. A key nvme-cli inserts has permissions
+	# 3b010000: its possessor may view, read, search, link and setattr; its
+	# owner, by uid alone, may only view.
+	UR=$(as_user keyctl search @u keyring "$USER_RING")
+	UK=$(ukeys keyctl rlist "$UR" | awk '{ print $1 }')
+	log "[tls-spike] $USER_RING is $(printf '%08x' "$UR"): $(as_user keyctl rdescribe "$UR" | cut -d';' -f1-4)"
+	log "[tls-spike]   uid 0: listed in /proc/keys: $(grep -c " $USER_RING: " /proc/keys || true) (0 = not visible); read of a key: $(keyctl pipe "$UK" 2>&1 >/dev/null | head -1)"
+	log "[tls-spike]   uid $USER_UID, session keyring of its own without @u: list the keyring: $(as_user keyctl session - keyctl rlist "$UR" 2>&1 | grep -v '^Joined' | sed -E 's/^[0-9 ]+$/ok/' | head -1); read a key: $({ as_user keyctl session - keyctl pipe "$UK" 2>&1 >/dev/null || true; } | grep -v '^Joined' | head -1); link the keyring into the session: $({ as_user keyctl session - keyctl link "$UR" @s 2>&1 || true; } | grep -v '^Joined' | head -1)"
+	log "[tls-spike]   uid $USER_UID, the same after 'keyctl link @u @s': a key reads as $(ukeys keyctl pipe "$UK" | wc -c) bytes"
+fi
 
 # tally_add TARGET CASE FILE: one line per refused connect, for the tally:
 # what the host saw (exit status, controller, message, kernel log, RST/FIN
@@ -926,6 +1151,9 @@ for t in "${TARGETS[@]}"; do
 		if [ "$want" = connected ]; then
 			grep -q '^connect exit status: 0$' "$f" && grep -q '^namespace appeared: yes$' "$f" &&
 				grep -q '^fio --verify: pass$' "$f" || status=UNEXPECTED
+		elif [ "$want" = zcfail ]; then
+			grep -q '^connect exit status: 0$' "$f" && grep -q '^namespace appeared: yes$' "$f" &&
+				grep -qE '^fio --verify: zc-probe: 8 x 128k direct reads: (no answer|error)' "$f" || status=UNEXPECTED
 		elif [ "$want" = handshake ]; then
 			# Both ends must say so: the host's kernel without an error
 			# for queue 0, and s2n in the target.
@@ -958,6 +1186,8 @@ for t in "${TARGETS[@]}"; do
 	esac
 	case "$t" in
 	iotgt_safe|iotgt_nolink|iotgt_hrr*|iotgt_opt|iotgt_fin|iotgt_hold) ;;
+	# issue #20: no record cases, only what the queue threads did
+	iotgt_zc*|iotgt_ring_opt|iotgt_ring_nopad|iotgt_nopad|iotgt_user*) iotgt_report ;;
 	iotgt*)
 		if [ ${#ONLY[@]} = 0 ]; then
 			for k in alert keyupdate alert-early; do record_case "$t" "$k"; done
@@ -984,7 +1214,7 @@ done
 # What the host saw, side by side: each iotgt target against its nvmet
 # reference (nvmet_opt for a TLS-or-plaintext target), when that ran too. A
 # difference is a finding to write down, not a failure of the run.
-ref_of() { case "$1" in iotgt_opt) echo nvmet_opt ;; iotgt*) echo nvmet ;; esac; }
+ref_of() { case "$1" in iotgt_opt|iotgt_*_opt|iotgt_zc_tlsoff) echo nvmet_opt ;; iotgt*) echo nvmet ;; esac; }
 took() { sed -n 's/^connect took: //p' "$WORK/$1.$2.txt"; }
 for t in "${TARGETS[@]}"; do
 	r=$(ref_of "$t")

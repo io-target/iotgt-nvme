@@ -76,6 +76,10 @@ impl Transport for TcpTransport {
         // Issue #19: the first 8 bytes decide, before s2n sees the socket.
         // An ICReq is refused at once on a TLS-only port and goes on in
         // plaintext on a TLS-or-plaintext port (IOTGT_TLS_SPIKE_MODE).
+        // Issue #20: IOTGT_TLS_SPIKE_ZC=tls-off keeps `--send-zc` for the
+        // plaintext connections of the port and turns it off for a TLS one.
+        #[allow(unused_mut)]
+        let mut send_zc = cfg.proto.send_zc;
         #[cfg(feature = "tls")]
         if let Some(mech) = crate::tcp::tls_spike::mechanism() {
             use crate::tcp::tls_spike::{self, First};
@@ -85,6 +89,9 @@ impl Transport for TcpTransport {
                 First::ClientHello | First::Other => {
                     let session = tls_spike::accept(&stream, mech).await?;
                     tls_spike::ktls_switch(&stream, session).await?;
+                    if tls_spike::zc_off_for_tls() {
+                        send_zc = false;
+                    }
                 }
             }
         }
@@ -119,7 +126,7 @@ impl Transport for TcpTransport {
             #[allow(clippy::cast_possible_truncation)]
             sqsize: entries as u16,
             sqhd_disabled,
-            send_zc: cfg.proto.send_zc,
+            send_zc,
             connect_sqe: first.sqe,
             connect_data: first.data,
             port: Arc::clone(&port.port),

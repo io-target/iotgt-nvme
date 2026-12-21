@@ -376,6 +376,11 @@ pub(in crate::tcp) async fn recv_loop(
             window_bytes = spike.fill_bytes,
             direct_tails = spike.direct_tails,
             direct_bytes = spike.direct_bytes,
+            ktls = crate::tcp::spike_fd_is_ktls(fd),
+            payloads_retained = spike.retained,
+            retained_bytes = spike.retained_bytes,
+            payloads_copied = spike.copied,
+            copied_bytes = spike.copied_bytes,
             "tls-spike: receive path ended: {how}",
         );
     }
@@ -411,6 +416,13 @@ struct SpikeStats {
     fill_bytes: u64,
     direct_tails: u64,
     direct_bytes: u64,
+    /// Issue #20: write payloads kept in place in the receive ring
+    /// (`try_retain_payload`), and those that were copied into (or received
+    /// straight into) a leased slot buffer.
+    retained: u64,
+    retained_bytes: u64,
+    copied: u64,
+    copied_bytes: u64,
     last_op: &'static str,
 }
 
@@ -567,6 +579,7 @@ async fn drive_recv(
         };
 
         while !slice.is_empty() {
+            let at_header = matches!(phase, RecvPhase::Header);
             let next = match &mut phase {
                 RecvPhase::Header => {
                     feed_header(
@@ -582,6 +595,17 @@ async fn drive_recv(
                 RecvPhase::Ddgst(ddgst) => ddgst.advance(queue, &mut slice)?,
             };
             if let Some(next) = next {
+                // TLS spike (issue #20): a payload starts; was it retained
+                // in place in the ring?
+                if at_header && let RecvPhase::Data(d) = &next {
+                    if d.retained {
+                        spike.retained += 1;
+                        spike.retained_bytes += u64::from(d.remaining);
+                    } else {
+                        spike.copied += 1;
+                        spike.copied_bytes += u64::from(d.remaining);
+                    }
+                }
                 phase = next;
             }
         }

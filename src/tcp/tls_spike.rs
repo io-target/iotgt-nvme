@@ -31,8 +31,19 @@
 //! - `IOTGT_TLS_SPIKE_FAIL_HOLD_MS=<n>` keeps the socket open for n ms after
 //!   a failed handshake (to show what the host logs when the close is late).
 //!
-//! PSKs are read from the kernel `.nvme` keyring (needs fsuid 0). No key
-//! material is logged; keys are named by their identity only.
+//! - Issue #20:
+//!   - `IOTGT_TLS_SPIKE_KEYRING=<name>` names the keyring the PSKs are read
+//!     from (default `.nvme`, which needs fsuid 0). A keyring found in the
+//!     caller's user keyring (`@u`) works for an ordinary user, see
+//!     [`keyring_serial`]. `IOTGT_TLS_SPIKE_NO_LINK=1` skips every link.
+//!   - `IOTGT_TLS_SPIKE_ZC=tls-off` turns `--send-zc` off for the TLS
+//!     connections of the port and leaves it on for the plaintext ones.
+//!   - `IOTGT_TLS_SPIKE_RX_NO_PAD=1` sets `TLS_RX_EXPECT_NO_PAD` after the
+//!     kTLS switch, which lets the kernel decrypt a TLS 1.3 record straight
+//!     into the receive buffer.
+//!
+//! PSKs are read from a kernel keyring. No key material is logged; keys are
+//! named by their identity only.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::io;
@@ -49,7 +60,12 @@ use zeroize::Zeroizing;
 /// X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, then secp256r1,
 /// secp384r1, secp521r1.
 pub const POLICY: &str = "ELBSecurityPolicy-TLS13-1-3-FIPS-PQ-2025-09";
-const KEYRING: &str = ".nvme";
+/// The keyring the PSKs are read from: `IOTGT_TLS_SPIKE_KEYRING`, default
+/// `.nvme`.
+fn keyring_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| std::env::var("IOTGT_TLS_SPIKE_KEYRING").unwrap_or_else(|_| ".nvme".into()))
+}
 /// The host's own limit (`nvme_tcp.tls_handshake_timeout`) is 10 s.
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -103,7 +119,9 @@ pub struct TlsSession {
 
 const KEYCTL_DESCRIBE: c_int = 6;
 const KEYCTL_LINK: c_int = 8;
+const KEYCTL_UNLINK: c_int = 9;
 const KEY_SPEC_PROCESS_KEYRING: c_long = -2;
+const KEY_SPEC_USER_KEYRING: c_long = -4;
 const KEYCTL_SEARCH: c_int = 10;
 const KEYCTL_READ: c_int = 11;
 
@@ -118,23 +136,101 @@ fn keyctl(op: c_int, a: c_long, b: c_long, c: c_long, d: c_long) -> io::Result<c
     }
 }
 
-/// Serial of the keyring called `name`, linked into this process's keyring
-/// on first use.
+/// Serial of the keyring called `name`, made reachable from this process's
+/// keyring on first use.
 ///
-/// The keys nvme-cli inserts carry no user-read permission (possessor: all;
-/// user: view, search, link, setattr), so even root reads one only when it
-/// possesses it, that is, when the key is reachable from one of the
-/// process's own keyrings. `.nvme` grants uid 0 the link permission, which
-/// is the reason the keyring needs root. `IOTGT_TLS_SPIKE_NO_LINK=1` skips
-/// the link, to show the read then fails.
+/// The keys nvme-cli inserts carry no user-read permission (possessor:
+/// view, read, search, link, setattr; user: view), so even their owner
+/// reads one only when it possesses it, that is, when the key is reachable
+/// from one of the process's own keyrings.
+///
+/// - A keyring of the caller's own, linked into its user keyring (`@u`):
+///   found with a search of `@u`. The user keyring grants its owner the
+///   link permission by uid, so it is linked into the process keyring; the
+///   named keyring is then possessed and linked there itself, and `@u` is
+///   unlinked again. This needs no privilege and does not depend on the
+///   session keyring the process was started in.
+/// - Otherwise the keyring is looked up by name in `/proc/keys` (`.nvme`)
+///   and linked into the process keyring. `.nvme` grants uid 0 the link
+///   permission, which is the reason that keyring needs root.
+///
+/// `IOTGT_TLS_SPIKE_NO_LINK=1` skips the links, to show what then fails.
 fn keyring_serial(name: &str) -> io::Result<i32> {
     static RING: OnceLock<Result<i32, String>> = OnceLock::new();
     RING.get_or_init(|| {
-        let ring = find_keyring(name).map_err(|e| e.to_string())?;
-        if std::env::var_os("IOTGT_TLS_SPIKE_NO_LINK").is_none() {
-            keyctl(KEYCTL_LINK, ring as c_long, KEY_SPEC_PROCESS_KEYRING, 0, 0)
-                .map_err(|e| format!("link {name} into the process keyring: {e}"))?;
-        }
+        let link = std::env::var_os("IOTGT_TLS_SPIKE_NO_LINK").is_none();
+        let desc = CString::new(name).map_err(|e| e.to_string())?;
+        let in_user = keyctl(
+            KEYCTL_SEARCH,
+            KEY_SPEC_USER_KEYRING,
+            c"keyring".as_ptr() as c_long,
+            desc.as_ptr() as c_long,
+            0,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let (ring, how) = match in_user {
+            Ok(ring) => {
+                let ring = ring as i32;
+                if link {
+                    keyctl(
+                        KEYCTL_LINK,
+                        KEY_SPEC_USER_KEYRING,
+                        KEY_SPEC_PROCESS_KEYRING,
+                        0,
+                        0,
+                    )
+                    .map_err(|e| format!("link @u into the process keyring: {e}"))?;
+                    let linked =
+                        keyctl(KEYCTL_LINK, ring as c_long, KEY_SPEC_PROCESS_KEYRING, 0, 0)
+                            .map_err(|e| format!("link {name} into the process keyring: {e}"));
+                    let _ = keyctl(
+                        KEYCTL_UNLINK,
+                        KEY_SPEC_USER_KEYRING,
+                        KEY_SPEC_PROCESS_KEYRING,
+                        0,
+                        0,
+                    );
+                    linked?;
+                }
+                (ring, "found in the user keyring (@u)")
+            }
+            Err(_) => {
+                let ring = find_keyring(name).map_err(|e| e.to_string())?;
+                if link {
+                    keyctl(KEYCTL_LINK, ring as c_long, KEY_SPEC_PROCESS_KEYRING, 0, 0)
+                        .map_err(|e| format!("link {name} into the process keyring: {e}"))?;
+                }
+                (ring, "found by name in /proc/keys")
+            }
+        };
+        // "keyring;uid;gid;perm;name": owner and permissions, no payload.
+        let mut d = [0u8; 256];
+        let about = match keyctl(
+            KEYCTL_DESCRIBE,
+            ring as c_long,
+            d.as_mut_ptr() as c_long,
+            d.len() as c_long,
+            0,
+        ) {
+            Ok(n) => String::from_utf8_lossy(
+                &d[..usize::try_from(n)
+                    .unwrap_or(0)
+                    .min(d.len())
+                    .saturating_sub(1)],
+            )
+            .into_owned(),
+            Err(e) => format!("describe: {e}"),
+        };
+        // SAFETY: plain getters.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        tracing::info!(
+            keyring = name,
+            serial = format_args!("{ring:08x}"),
+            uid,
+            euid,
+            linked = link,
+            "tls-spike: PSK keyring {how}: {about}",
+        );
         Ok(ring)
     })
     .clone()
@@ -176,7 +272,7 @@ fn key_read(serial: i32) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// The payload of the `psk` key described `identity` in the keyring.
 fn psk_by_identity(identity: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    let ring = keyring_serial(KEYRING)?;
+    let ring = keyring_serial(keyring_name())?;
     let desc = CString::new(identity).map_err(|_| io::Error::other("NUL in the identity"))?;
     let serial = keyctl(
         KEYCTL_SEARCH,
@@ -191,7 +287,7 @@ fn psk_by_identity(identity: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// Every `psk` key of the keyring: (identity, payload).
 fn all_psks() -> io::Result<Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>> {
-    let ring = keyring_serial(KEYRING)?;
+    let ring = keyring_serial(keyring_name())?;
     let mut ids = [0i32; 256];
     let n = keyctl(
         KEYCTL_READ,
@@ -213,7 +309,10 @@ fn all_psks() -> io::Result<Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>> {
         ) {
             Ok(len) => len,
             Err(e) => {
-                tracing::warn!("tls-spike: append: key {id:08x} of {KEYRING}: describe: {e}");
+                tracing::warn!(
+                    "tls-spike: append: key {id:08x} of {}: describe: {e}",
+                    keyring_name()
+                );
                 continue;
             }
         };
@@ -230,7 +329,7 @@ fn all_psks() -> io::Result<Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>> {
         match key_read(id) {
             Ok(secret) => out.push((identity.to_vec(), secret)),
             Err(e) => {
-                tracing::warn!(identity = %show(identity), "tls-spike: append: key {id:08x} of {KEYRING}: read: {e}");
+                tracing::warn!(identity = %show(identity), "tls-spike: append: key {id:08x} of {}: read: {e}", keyring_name());
             }
         }
     }
@@ -589,8 +688,9 @@ async fn accept_raw(stream: &TcpStream, mech: Mechanism) -> io::Result<TlsSessio
             unsafe { append_raw(conn.0, identity, secret)? };
         }
         tracing::info!(
-            "tls-spike: append: {} PSKs of {KEYRING} appended",
-            psks.len()
+            "tls-spike: append: {} PSKs of {} appended",
+            psks.len(),
+            keyring_name()
         );
     }
 
@@ -1093,6 +1193,55 @@ fn ulp(stream: &TcpStream) -> String {
         .to_owned()
 }
 
+/// Issue #20: `TLS_RX_EXPECT_NO_PAD`. For TLS 1.3 the kernel decrypts a
+/// record into pages of its own and copies it to the receiver, because the
+/// content type is the record's last byte and padding may precede it; with
+/// this option it decrypts straight into the receive buffer and only
+/// repeats the work for a record that does have padding. Set when
+/// `IOTGT_TLS_SPIKE_RX_NO_PAD=1`; returns what the socket reads back.
+fn rx_no_pad(stream: &TcpStream) -> String {
+    const TLS_RX_EXPECT_NO_PAD: c_int = 4;
+    let fd = stream.as_raw_fd();
+    let mut val: c_int = 1;
+    let mut set = String::new();
+    if std::env::var_os("IOTGT_TLS_SPIKE_RX_NO_PAD").is_some() {
+        // SAFETY: a 4-byte option value.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_TLS,
+                TLS_RX_EXPECT_NO_PAD,
+                (&raw const val).cast(),
+                4,
+            )
+        };
+        if rc != 0 {
+            set = format!("setsockopt: {}; ", io::Error::last_os_error());
+        }
+    }
+    let mut len: libc::socklen_t = 4;
+    // SAFETY: a 4-byte buffer and its length.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_TLS,
+            TLS_RX_EXPECT_NO_PAD,
+            (&raw mut val).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return format!("{set}getsockopt: {}", io::Error::last_os_error());
+    }
+    format!("{set}{val}")
+}
+
+/// Issue #20: `IOTGT_TLS_SPIKE_ZC=tls-off` turns zero-copy send off for
+/// the TLS connections of a `--send-zc` port.
+pub fn zc_off_for_tls() -> bool {
+    std::env::var("IOTGT_TLS_SPIKE_ZC").as_deref() == Ok("tls-off")
+}
+
 /// Switch the socket to kTLS for send and receive with the two
 /// `s2n-tls-sys` calls, then free the s2n connection. After this the fd is
 /// an ordinary socket to its user: plain reads and writes carry the
@@ -1127,6 +1276,7 @@ pub async fn ktls_switch(stream: &TcpStream, session: TlsSession) -> io::Result<
     };
     let unread_after = fionread(stream);
     drop(conn);
+    let no_pad = rx_no_pad(stream);
     tracing::info!(
         s2n_buffered_plaintext = plain,
         s2n_buffered_wire = wire,
@@ -1135,6 +1285,7 @@ pub async fn ktls_switch(stream: &TcpStream, session: TlsSession) -> io::Result<
         ulp = %ulp(stream),
         tx = %ktls_info(stream, 1),
         rx = %ktls_info(stream, 2),
+        rx_expect_no_pad = %no_pad,
         "tls-spike: kTLS on for send and receive, s2n connection freed",
     );
     Ok(())
