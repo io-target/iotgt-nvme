@@ -2629,6 +2629,8 @@ issues follow in brackets.
     For rustls, crates-14, crates-15, crates-16, crates-21 and crates-25
     answer most of this; the spike must still test it with the chosen
     library.
+    **Answered by the issue #5 spike**: s2n-tls holds no bytes after
+    the handshake ([auth-tls-spike.md](auth-tls-spike.md) 3.2).
 13. How should an io_uring provided-buffer receive (with
     IOU_PBUF_RING_INC) on a kTLS socket handle a non-application record
     such as a KeyUpdate or an alert? tls-15 and tls-16 answer part of
@@ -2636,6 +2638,8 @@ issues follow in brackets.
     reports the type. What remains is whether the queue thread can then
     call `KernelConnection::update_rx_secret`, or must treat every
     control record as fatal.
+    **Answered by the issue #5 spike**: -EIO on every receive path,
+    treated as fatal ([auth-tls-spike.md](auth-tls-spike.md) 3.4).
 14. With TLS device offload (TLS_HW TX), `tls_device_sendmsg` does not
     reject MSG_ZEROCOPY. Is the SEND_ZC notification then meaningful,
     or is the data copied and the notification sent at once? This only
@@ -2646,10 +2650,14 @@ issues follow in brackets.
     connect [#6]? Connecting too early fails with -3 (host-10), and
     tlshd(8) documents no readiness signal, so a retry loop or a short
     wait is needed.
+    **Answered by the issue #5 spike**: wait for tlshd's `Kernel
+    capabilities:` log line ([auth-tls-spike.md](auth-tls-spike.md) 3.6).
 16. Does the virtme-ng guest started by `runner.sh` run without systemd
     as PID 1? `runner.sh` uses `--exec` but still adds `systemd.mask=...`
     to the kernel command line. If systemd is absent, the test must
     start `/usr/sbin/tlshd` directly (host-39).
+    **Answered by the issue #5 spike**: no systemd in the guest
+    ([auth-tls-spike.md](auth-tls-spike.md) 3.6).
 
 ### Issue #6
 
@@ -2661,6 +2669,9 @@ issues follow in brackets.
     TLS_CHACHA20_POLY1305_SHA256 is a SHA-256 suite. The kernel never
     names a suite (tls-32); iotgt must offer what tlshd and the host
     offer and tie hash 01/02 to the SHA-256/SHA-384 suites.
+    **Answered by the issue #5 spike** for what tlshd offers
+    ([auth-tls-spike.md](auth-tls-spike.md) 3.6). The spec text was
+    not read.
 18. For a retained PSK (`NVMe1R0x ...`), does the `.nvme` keyring hold
     the derived TLS PSK (HKDF with the digest, as for generated keys,
     tls-31) or the configured PSK from `NVMeTLSkey-1:0x:<base64>:`? Who
@@ -2689,10 +2700,14 @@ issues follow in brackets.
     is unknown or the key material differs (EACCES, EIO, other)? The
     host logs only "queue 0: TLS handshake complete, error %d"
     (host-11). A test that checks the errno needs the value.
+    **Answered by the issue #5 spike**: the host sees -110 for both
+    ([auth-tls-spike.md](auth-tls-spike.md) 4.2).
 24. What exactly does a plaintext host see on a `treq = required`
     nvmet port: -104 (ECONNRESET, perhaps after an alert) or -11 (the
     10 s ICResp timeout) [#2]? iotgt's fail-closed behavior should match;
     answering needs a VM run (host-12).
+    **Answered by the issue #5 spike**: -104, at once
+    ([auth-tls-spike.md](auth-tls-spike.md) 4.2).
 25. Will rustls PR #3469 accept raw external PSK identities with a
     server callback that selects the key by identity, or only RFC 9258
     imported identities [#5]? What will the public names be, and which
@@ -2704,6 +2719,9 @@ issues follow in brackets.
     secp256r1? rustls's default providers have no FFDHE key exchange. A
     mismatch would cost every handshake with the kernel host an extra
     round trip, or fail it.
+    **Answered by the issue #5 spike**: X25519MLKEM768 and secp256r1;
+    tlshd accepts a HelloRetryRequest
+    ([auth-tls-spike.md](auth-tls-spike.md) 3.6).
 
 ### Issue #7
 

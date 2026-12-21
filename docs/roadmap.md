@@ -79,11 +79,14 @@ Open:
   per-port discovery log pages, and port identity in `GET_STATS`. Queue
   threads and the registry need no change: controllers are keyed by
   (subsystem, host), not by port.
-- Auth/TLS (design: [`design/auth-tls.md`](design/auth-tls.md)).
+- Auth/TLS (design: [`design/auth-tls.md`](design/auth-tls.md); TLS
+  spike decision record:
+  [`design/auth-tls-spike.md`](design/auth-tls-spike.md)).
   Done: DH-HMAC-CHAP, complete apart from secure concatenation: host
   and controller authentication, the NULL and FFDHE groups,
-  re-authentication and `SET_HOST_DHCHAP` (issues #3 and #4). Open: TLS
-  for NVMe/TCP (issues #5, #6), secure concatenation (issue #7).
+  re-authentication and `SET_HOST_DHCHAP` (issues #3 and #4), and the
+  TLS spike (issue #5: s2n-tls stays). Open: TLS for NVMe/TCP
+  (issue #6), secure concatenation (issue #7).
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.
