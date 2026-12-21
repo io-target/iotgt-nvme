@@ -18,6 +18,18 @@
 //!
 //!   The first three run on `s2n-tls-sys` alone ([`RawConn`]).
 //! - `IOTGT_TLS_SPIKE_POLICY=<s2n security policy>` overrides [`POLICY`].
+//! - Issue #19, plaintext detection: before s2n sees the socket,
+//!   [`first_bytes`] waits for the first 8 bytes and tells an NVMe/TCP ICReq
+//!   from a TLS ClientHello.
+//!   - `IOTGT_TLS_SPIKE_MODE=required` (default): TLS-only; an ICReq is
+//!     refused at once. `IOTGT_TLS_SPIKE_REFUSE=rst` (default) closes with
+//!     the ICReq unread, so the kernel sends an RST as nvmet's does; `fin`
+//!     reads it first, so the close is a FIN.
+//!   - `IOTGT_TLS_SPIKE_MODE=optional`: TLS or plaintext; an ICReq goes on
+//!     in plaintext, anything else goes to s2n.
+//!   - Fewer than 8 bytes within the deadline: the connection is closed.
+//! - `IOTGT_TLS_SPIKE_FAIL_HOLD_MS=<n>` keeps the socket open for n ms after
+//!   a failed handshake (to show what the host logs when the close is late).
 //!
 //! PSKs are read from the kernel `.nvme` keyring (needs fsuid 0). No key
 //! material is logged; keys are named by their identity only.
@@ -819,10 +831,182 @@ mod safe {
 
 /// Server side of the TLS 1.3 PSK handshake on a freshly accepted socket.
 pub async fn accept(stream: &TcpStream, mech: Mechanism) -> io::Result<TlsSession> {
-    match mech {
+    let r = match mech {
         Mechanism::Safe => safe::accept(stream).await,
         _ => accept_raw(stream, mech).await,
+    };
+    if r.is_err()
+        && let Some(ms) = std::env::var("IOTGT_TLS_SPIKE_FAIL_HOLD_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    {
+        tracing::info!("tls-spike: holding the socket open for {ms} ms after the failure");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    r
+}
+
+// ---- issue #19: plaintext detection by the first 8 bytes ---------------------
+
+/// What the first 8 bytes of a connection are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum First {
+    /// An NVMe/TCP ICReq header: type 0, hlen 128, plen 128 (the three
+    /// fields nvmet's `nvmet_tcp_try_peek_pdu` checks).
+    Icreq,
+    /// A TLS handshake record that starts a ClientHello: content type 22,
+    /// record version 3.x, handshake type 1.
+    ClientHello,
+    /// Neither.
+    Other,
+}
+
+/// Classify the 8-byte common header.
+pub fn classify(b: &[u8; 8]) -> First {
+    if b[0] == 0 && b[2] == 128 && u32::from_le_bytes([b[4], b[5], b[6], b[7]]) == 128 {
+        First::Icreq
+    } else if b[0] == 22 && b[1] == 3 && b[5] == 1 {
+        First::ClientHello
+    } else {
+        First::Other
+    }
+}
+
+/// True for a TLS-or-plaintext port (`IOTGT_TLS_SPIKE_MODE=optional`).
+pub fn optional() -> bool {
+    match std::env::var("IOTGT_TLS_SPIKE_MODE").as_deref() {
+        Ok("optional") => true,
+        Ok("required") | Err(_) => false,
+        Ok(other) => panic!("IOTGT_TLS_SPIKE_MODE={other}: expected required or optional"),
+    }
+}
+
+fn set_rcvlowat(stream: &TcpStream, n: c_int) -> io::Result<()> {
+    // SAFETY: SO_RCVLOWAT takes one int.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVLOWAT,
+            (&raw const n).cast(),
+            size_of::<c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// True when the peer has closed or reset (nothing more will arrive).
+fn peer_closed(stream: &TcpStream) -> bool {
+    let mut p = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, zero timeout.
+    let rc = unsafe { libc::poll(&mut p, 1, 0) };
+    rc > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// Wait for the first 8 bytes of the connection (the size of the NVMe/TCP
+/// common header) without consuming them, and say what they are. With
+/// `SO_RCVLOWAT` at 8 the socket only turns readable once 8 bytes are
+/// there (or the peer closed), so a short first segment costs no wakeups.
+/// Fewer than 8 bytes by the deadline, or a close before them, is an error:
+/// the caller closes.
+pub async fn first_bytes(stream: &TcpStream) -> io::Result<First> {
+    let t0 = Instant::now();
+    let fd = stream.as_raw_fd();
+    let mut buf = [0u8; 8];
+    set_rcvlowat(stream, 8)?;
+    let peek = async {
+        loop {
+            stream.readable().await?;
+            let r = stream.try_io(Interest::READABLE, || {
+                // SAFETY: an 8-byte buffer and its length.
+                let n = unsafe {
+                    libc::recv(
+                        fd,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                if n < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if n == 8 || n == 0 || peer_closed(stream) {
+                    return Ok(n as usize);
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            });
+            match r {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+        }
+    };
+    let result = tokio::time::timeout(DEADLINE, peek).await;
+    let waited_us = t0.elapsed().as_micros();
+    set_rcvlowat(stream, 1)?;
+    let n = match result {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            tracing::warn!(waited_us, "tls-spike: first bytes: peek failed: {e}");
+            return Err(e);
+        }
+        Err(_) => {
+            tracing::warn!(
+                waited_us,
+                socket_unread = fionread(stream),
+                "tls-spike: first bytes: fewer than 8 by the deadline, closing"
+            );
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    };
+    if n < 8 {
+        tracing::warn!(
+            waited_us,
+            got = n,
+            "tls-spike: first bytes: the peer closed before 8 bytes, closing"
+        );
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let first = classify(&buf);
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    tracing::info!(waited_us, first8 = %hex, optional = optional(), "tls-spike: first bytes: {first:?}");
+    Ok(first)
+}
+
+/// Refuse a plaintext host on a TLS-only port, at once. Dropping the socket
+/// with the ICReq still unread makes the kernel send an RST (what nvmet's
+/// close does); with `IOTGT_TLS_SPIKE_REFUSE=fin` the pending bytes are read
+/// first, so the close sends a FIN.
+pub fn refuse_plaintext(stream: &TcpStream) -> io::Error {
+    let fin = std::env::var("IOTGT_TLS_SPIKE_REFUSE").as_deref() == Ok("fin");
+    let mut drained = 0;
+    if fin {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stream.try_read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            drained += n;
+        }
+    }
+    tracing::warn!(
+        close = if fin { "fin" } else { "rst" },
+        drained,
+        socket_unread = fionread(stream),
+        "tls-spike: ICReq on a TLS-only port, refused"
+    );
+    io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "tls-spike: plaintext ICReq on a TLS-only port",
+    )
 }
 
 /// For the notes of issue #17: what the host sent after its Finished that

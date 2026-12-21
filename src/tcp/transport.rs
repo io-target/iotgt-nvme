@@ -73,10 +73,20 @@ impl Transport for TcpTransport {
         // TLS-only. After the handshake the socket is switched to kTLS and
         // the s2n connection freed; the ICReq exchange, the Connect and
         // the queue thread then run on the kTLS socket as on plain TCP.
+        // Issue #19: the first 8 bytes decide, before s2n sees the socket.
+        // An ICReq is refused at once on a TLS-only port and goes on in
+        // plaintext on a TLS-or-plaintext port (IOTGT_TLS_SPIKE_MODE).
         #[cfg(feature = "tls")]
         if let Some(mech) = crate::tcp::tls_spike::mechanism() {
-            let session = crate::tcp::tls_spike::accept(&stream, mech).await?;
-            crate::tcp::tls_spike::ktls_switch(&stream, session).await?;
+            use crate::tcp::tls_spike::{self, First};
+            match tls_spike::first_bytes(&stream).await? {
+                First::Icreq if tls_spike::optional() => {}
+                First::Icreq => return Err(tls_spike::refuse_plaintext(&stream)),
+                First::ClientHello | First::Other => {
+                    let session = tls_spike::accept(&stream, mech).await?;
+                    tls_spike::ktls_switch(&stream, session).await?;
+                }
+            }
         }
         let negotiated = accept_handshake(
             &mut stream,

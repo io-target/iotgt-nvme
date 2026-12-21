@@ -35,6 +35,20 @@
 #   wrong-key    same identity, different key  -> refused
 #   plaintext    no --tls, port is TLS-only    -> refused
 #
+# Issue #19 adds, for the failure cases and the 8-byte plaintext check:
+#   - targets nvmet_opt and iotgt_opt: a TLS-or-plaintext port (nvmet with
+#     treq "not required", the spike with IOTGT_TLS_SPIKE_MODE=optional),
+#     where the plaintext case must connect;
+#   - the "peek" cases, run after the host cases against nvmet, nvmet_opt,
+#     iotgt and iotgt_opt: a crafted client sends nothing, a short first
+#     segment, a slow ICReq, a whole and a slow ClientHello, or garbage;
+#   - TLS_SPIKE_REPEAT=N: every refused case N more times per target, with a
+#     tally of what the host saw and how long the connect took;
+#   - iotgt_fin (refuses a plaintext host with FIN, not RST) and iotgt_hold
+#     (keeps the socket 12 s after a failed handshake), two experiments;
+#   - TLS_SPIKE_STOP_TLSHD=1: the host's tlshd is stopped during each TLS
+#     connect, so the host's own handshake timeout decides.
+#
 # For each case the record holds nvme connect's exit status and message,
 # whether the controller and the namespace appeared, the host's and the
 # target's kernel log lines, both tlshd logs, and the handshake as seen on
@@ -326,6 +340,10 @@ run_case() {
 	local ioff=0; [ -f "$WORK/$t.log" ] && ioff=$(stat -c %s "$WORK/$t.log")
 	capture_start
 	echo "$tag begin" > /dev/kmsg
+	# TLS_SPIKE_STOP_TLSHD=1: the host's tlshd is stopped during the connect,
+	# so nothing answers the kernel's upcall and the host's own
+	# tls_handshake_timeout ends the handshake, whatever the target does.
+	[ -z "${TLS_SPIKE_STOP_TLSHD:-}" ] || [ "$mode" = plain ] || kill -STOP "$TLSHD_HOST_PID"
 	t0=$(date +%s.%N)
 	set +e
 	timeout 90 nvme connect -vvv -t tcp -a "$TGT_IP" -s "$PORT" -n "$NQN" -i 4 \
@@ -334,6 +352,7 @@ run_case() {
 	rc=$?
 	set -e
 	t1=$(date +%s.%N)
+	[ -z "${TLS_SPIKE_STOP_TLSHD:-}" ] || kill -CONT "$TLSHD_HOST_PID"
 	sleep 1
 	if cname=$(nvme_ctrl); then
 		ctrl=yes
@@ -411,9 +430,14 @@ run_case() {
 # Kernel nvmet: tsas tls1.3 turns treq into "required", so the port is
 # TLS-only. The listener socket is created in the namespace of the process
 # that writes the subsystem symlink.
-nvmet_up() {
-	local sub="$CFG/subsystems/$NQN" id
-	tlshd_start nvmet "$WORK/tlshd-nvmet.log" tgt
+nvmet_up() { nvmet_start nvmet; }
+# nvmet_opt: treq "not required" with tsas tls1.3, a TLS-or-plaintext port:
+# nvmet peeks at the first 8 bytes and serves an ICReq in plaintext.
+nvmet_opt_up()   { nvmet_start nvmet_opt "not required"; }
+nvmet_opt_down() { nvmet_down; }
+nvmet_start() {
+	local sub="$CFG/subsystems/$NQN" id name="$1" treq="${2:-}"
+	tlshd_start "$name" "$WORK/tlshd-$name.log" tgt
 	TLSHD_TGT_PID=$TLSHD_PID
 	mkdir "$sub"
 	echo 1 > "$sub/attr_allow_any_host"
@@ -427,8 +451,9 @@ nvmet_up() {
 	echo "$TGT_IP" > "$NVMET_PORTDIR/addr_traddr"
 	echo "$PORT" > "$NVMET_PORTDIR/addr_trsvcid"
 	echo tls1.3 > "$NVMET_PORTDIR/addr_tsas"
+	[ -z "$treq" ] || echo "$treq" > "$NVMET_PORTDIR/addr_treq"
 	tgt ln -s "$sub" "$NVMET_PORTDIR/subsystems/$NQN"
-	log "[tls-spike] nvmet port: tsas=$(cat "$NVMET_PORTDIR/addr_tsas") treq=$(cat "$NVMET_PORTDIR/addr_treq")"
+	log "[tls-spike] $name port: tsas=$(cat "$NVMET_PORTDIR/addr_tsas") treq=$(cat "$NVMET_PORTDIR/addr_treq")"
 }
 
 # The spike build of iotgt (issue #17): TLS-only when IOTGT_TLS_SPIKE names
@@ -454,6 +479,13 @@ iotgt_start() {
 	# wait before the kTLS switch, so the host's ICReq record is already
 	# in the socket when TLS_RX is set
 	iotgt_late) env+=(IOTGT_TLS_SPIKE_PRE_KTLS_MS=200) ;;
+	# issue #19: a TLS-or-plaintext port; an ICReq goes on in plaintext
+	iotgt_opt)  env+=(IOTGT_TLS_SPIKE_MODE=optional) ;;
+	# refuse a plaintext host with a FIN (the ICReq read first), not an RST
+	iotgt_fin)  env+=(IOTGT_TLS_SPIKE_REFUSE=fin) ;;
+	# keep the socket open 12 s after a failed handshake: longer than the
+	# host's tls_handshake_timeout
+	iotgt_hold) env+=(IOTGT_TLS_SPIKE_FAIL_HOLD_MS=12000) ;;
 	esac
 	[ "$name" != iotgt_nolink ] || env+=(IOTGT_TLS_SPIKE_NO_LINK=1)
 	[ -x "$BIN" ] || fail "$BIN missing (build on host: cargo build --release)"
@@ -477,6 +509,12 @@ iotgt_ring_up()   { iotgt_start iotgt_ring pskcb; }
 iotgt_ring_down() { iotgt_down; }
 iotgt_late_up()   { iotgt_start iotgt_late pskcb; }
 iotgt_late_down() { iotgt_down; }
+iotgt_opt_up()    { iotgt_start iotgt_opt pskcb; }
+iotgt_opt_down()  { iotgt_down; }
+iotgt_fin_up()    { iotgt_start iotgt_fin pskcb; }
+iotgt_fin_down()  { iotgt_down; }
+iotgt_hold_up()   { iotgt_start iotgt_hold pskcb; }
+iotgt_hold_down() { iotgt_down; }
 
 # Which io_uring ops were submitted while the target ran: a tracefs
 # histogram of io_uring_submit_req by opcode. fio in the guest uses io_uring
@@ -509,6 +547,8 @@ uring_hist_show() {
 # did on the kTLS sockets.
 iotgt_report() {
 	local t="$IOTGT_NAME" f="$WORK/$IOTGT_NAME.log"
+	# only refused cases were run: no connection reached a queue thread
+	grep -q 'receive path ended' "$f" || return 0
 	log ""
 	log "---- $t: the queue threads on kTLS sockets (whole target run)"
 	log "  io_uring ops submitted (io_uring_submit_req, by opcode):"
@@ -607,6 +647,159 @@ record_case() {
 	sed 's/^/  /' "$out" | tee -a "$RESULT"
 }
 
+# ---- peek cases (issue #19): the first bytes of a connection -----------------
+# A crafted client, to see what each target does before it knows whether the
+# connection is TLS or plaintext:
+#   idle         connects and sends nothing for 13 s; 2 s in, a second client
+#                sends a whole ICReq (is the accept path still serving?)
+#   short        the first 4 bytes of an ICReq, then nothing for 13 s; if the
+#                connection is still open then, the other 124 bytes
+#   slow-icreq   4 bytes of an ICReq, 1 s later the rest
+#   garbage      16 bytes of 0xff
+#   hello-whole  openssl s_client with host0's PSK (as in the record cases):
+#                handshake, ICReq and Connect, 152 bytes back
+#   hello-slow   the same through a relay that sends the first 4 bytes of the
+#                ClientHello, waits 1 s, then sends the rest
+make_peek_tools() {
+	cat > "$WORK/peek.py" <<-'PY'
+	import select, socket, struct, sys, threading, time
+	ip, port, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+	icreq = struct.pack('<BBBBIHBBI', 0, 0, 128, 0, 128, 0, 0, 0, 0).ljust(128, b'\0')
+	def conn():
+	    s = socket.create_connection((ip, port), timeout=5)
+	    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+	    return s
+	def wait(s, secs):
+	    t = time.monotonic()
+	    r, _, _ = select.select([s], [], [], secs)
+	    dt = time.monotonic() - t
+	    if not r:
+	        return False, 'still open after %.0f s, nothing received' % secs
+	    try:
+	        d = s.recv(4096)
+	    except ConnectionResetError:
+	        return True, 'reset by the target (RST) after %.2f s' % dt
+	    if not d:
+	        return True, 'closed by the target (FIN) after %.2f s' % dt
+	    return False, '%d bytes received after %.2f s, first byte (PDU type) %d' % (len(d), dt, d[0])
+	def second():
+	    time.sleep(2)
+	    try:
+	        s2 = conn(); s2.sendall(icreq)
+	        print('second client, 2 s into the idle one, whole ICReq: ' + wait(s2, 5)[1], flush=True)
+	    except OSError as e:
+	        print('second client: %s' % e, flush=True)
+	s = conn()
+	if kind == 'idle':
+	    th = threading.Thread(target=second); th.start()
+	    print('nothing sent: ' + wait(s, 13)[1], flush=True)
+	    th.join()
+	elif kind == 'short':
+	    s.sendall(icreq[:4])
+	    closed, what = wait(s, 13)
+	    print('4 bytes of an ICReq sent: ' + what)
+	    if not closed:
+	        try:
+	            s.sendall(icreq[4:])
+	            print('then the other 124 bytes: ' + wait(s, 5)[1])
+	        except OSError as e:
+	            print('then the other 124 bytes: send failed: %s' % e)
+	elif kind == 'slow-icreq':
+	    s.sendall(icreq[:4]); time.sleep(1); s.sendall(icreq[4:])
+	    print('4 bytes of an ICReq, 1 s, the other 124: ' + wait(s, 12)[1])
+	elif kind == 'garbage':
+	    s.sendall(b'\xff' * 16)
+	    print('16 bytes of 0xff sent: ' + wait(s, 13)[1])
+	PY
+	cat > "$WORK/relay.py" <<-'PY'
+	import select, socket, sys, time
+	lport, ip, port, delay = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+	ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+	ls.bind(('127.0.0.1', lport)); ls.listen(1)
+	print('ready', flush=True)
+	c, _ = ls.accept()
+	u = socket.create_connection((ip, port), timeout=5)
+	u.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+	d = c.recv(65536)
+	if delay > 0:
+	    u.sendall(d[:4]); time.sleep(delay); u.sendall(d[4:])
+	else:
+	    u.sendall(d)
+	print('first segment from the client: %d bytes, first 6: %s' % (len(d), d[:6].hex()), flush=True)
+	end = time.monotonic() + 20
+	while time.monotonic() < end:
+	    r, _, _ = select.select([c, u], [], [], 1)
+	    done = False
+	    for a, b in ((c, u), (u, c)):
+	        if a in r:
+	            try:
+	                x = a.recv(65536)
+	            except OSError:
+	                x = b''
+	            if not x:
+	                done = True
+	                break
+	            try:
+	                b.sendall(x)
+	            except OSError:
+	                done = True
+	    if done:
+	        break
+	PY
+}
+PEEK_PORT=14431
+peek_case() {
+	local t="$1" kind="$2" out ident hex ioff=0 delay rc got tag
+	out="$WORK/$t.peek-$kind.txt" tag="tls-spike-$t-peek-$kind"
+	[ -s "$WORK/peek.py" ] || make_peek_tools
+	[ -f "$WORK/$t.log" ] && ioff=$(stat -c %s "$WORK/$t.log")
+	echo "$tag begin" > /dev/kmsg
+	case "$kind" in
+	hello-*)
+		ident=$(keyctl rdescribe "${HOSTKEY[0]}"); ident=${ident##*;}
+		hex=$(keyctl pipe "${HOSTKEY[0]}" | xxd -p -c 256)
+		[ -s "$WORK/pdus.bin" ] || make_pdus
+		delay=0; [ "$kind" = hello-slow ] && delay=1
+		PEEK_PORT=$((PEEK_PORT + 1))
+		python3 "$WORK/relay.py" "$PEEK_PORT" "$TGT_IP" "$PORT" "$delay" > "$WORK/relay.out" 2>&1 &
+		for _ in $(seq 1 50); do grep -q ready "$WORK/relay.out" && break; sleep 0.1; done
+		set +e
+		{ cat "$WORK/pdus.bin"; sleep 3; } | timeout 20 openssl s_client -connect "127.0.0.1:$PEEK_PORT" -tls1_3 -psk_identity "$ident" -psk "$hex" \
+			-ciphersuites TLS_AES_128_GCM_SHA256 -brief 2>"$WORK/sclient.err" | wc -c > "$WORK/sclient.n"
+		rc=${PIPESTATUS[1]}
+		set -e
+		unset hex
+		sleep 0.5
+		got=$(cat "$WORK/sclient.n")
+		{
+			grep -v '^ready' "$WORK/relay.out" || true
+			echo "s_client exit status: $rc; decrypted bytes it received: $got (ICResp 128 + Connect response 24 = 152)"
+			grep -aE '^(CONNECTION ESTABLISHED|Protocol version|Ciphersuite|closed|read:errno|write:errno|[0-9A-F]+:error:)' "$WORK/sclient.err" |
+				sed -E 's/^[0-9A-F]+:error:/error:/; s/^/  /' || true
+		} > "$out"
+		;;
+	*)
+		timeout 40 python3 "$WORK/peek.py" "$TGT_IP" "$PORT" "$kind" > "$out" 2>&1 || echo "client failed or timed out" >> "$out"
+		;;
+	esac
+	sleep 0.5
+	echo "$tag end" > /dev/kmsg
+	{
+		echo "target:"
+		if [ -f "$WORK/$t.log" ]; then
+			tail -c "+$((ioff + 1))" "$WORK/$t.log" | sed -E 's/\x1b\[[0-9;]*m//g' |
+				grep -E 'tls-spike: (first bytes|ICReq on|handshake|kTLS on)|connection setup failed|ERROR|panicked' |
+				sed -E 's/^[0-9TZ:.-]+ +//; s/^/  /' | cut -c1-260 || true
+			echo "  target process: $(kill -0 "$IOTGT_PID" 2>/dev/null && echo alive || echo GONE)"
+		else
+			kmsg_section "$tag" begin | grep -E '^nvmet' | norm | sort | uniq -c | sed 's/^ */  x/' || true
+		fi
+	} >> "$out"
+	log ""
+	log "---- $t / peek: $kind"
+	sed 's/^/  /' "$out" | tee -a "$RESULT"
+}
+
 iotgt_up()        { iotgt_start iotgt pskcb; }
 iotgt_chello_up() { iotgt_start iotgt_chello chello; }
 iotgt_append_up() { iotgt_start iotgt_append append; }
@@ -632,6 +825,8 @@ iotgt_hrr_down()    { iotgt_down; }
 want_for() {
 	case "$1:$3" in
 	iotgt_nolink:*)      echo refused ;;
+	# a TLS-or-plaintext port serves the plaintext host
+	*_opt:refused)       case "$2" in plaintext) echo connected ;; *) echo refused ;; esac ;;
 	iotgt_hrr*:connected) case "$2" in sha384) echo connected ;; *) echo refused ;; esac ;;
 	# the safe crate has no connection pointer for the kTLS calls
 	iotgt_safe:connected) echo handshake ;;
@@ -651,7 +846,7 @@ log "[tls-spike] nvme_tcp.tls_handshake_timeout=$(cat /sys/module/nvme_tcp/param
 # The handshake status values are only at debug level in both drivers.
 DD=/proc/dynamic_debug/control
 if [ -w "$DD" ]; then
-	for f in nvme_tcp_tls_done nvme_tcp_start_tls nvmet_tcp_tls_handshake_done nvmet_tcp_tls_handshake nvmet_tcp_tls_key_lookup; do
+	for f in nvme_tcp_tls_done nvme_tcp_start_tls nvmet_tcp_tls_handshake_done nvmet_tcp_tls_handshake nvmet_tcp_tls_key_lookup nvmet_tcp_try_peek_pdu; do
 		echo "func $f +p" > "$DD" 2>/dev/null || true
 	done
 else
@@ -694,7 +889,22 @@ unset GENKEY
 ring_list "%:$HOST_RING" "$HOST_RING (host)"
 ring_list %:.nvme ".nvme (target)"
 
+# tally_add TARGET CASE FILE: one line per refused connect, for the tally:
+# what the host saw (exit status, controller, message, kernel log, RST/FIN
+# count on the wire) and how long the connect took.
+: > "$WORK/tally.tsv"
+tally_add() {
+	local f="$3"
+	printf '%s\t%s\t%s\texit %s, controller %s; %s| host log: %s | %s\n' "$1" "$2" \
+		"$(sed -n 's/^connect took: \([0-9.]*\) s$/\1/p' "$f")" \
+		"$(sed -n 's/^connect exit status: //p' "$f")" "$(sed -n 's/^controller appeared: //p' "$f")" \
+		"$(sed -n 's/^connect message: //p' "$f" | sed -E 's/could not add new controller: failed to write to nvme-fabrics device//')" \
+		"$(awk '/^host kernel log:/ { on = 1; next } /^connect took:/ { on = 0 } on { sub(/^  /, ""); printf "%s%s", s, $0; s = "; " }' "$f")" \
+		"$(sed -n 's/^  TCP: //p' "$f" | sed 's/ segments in the capture//')" >> "$WORK/tally.tsv"
+}
+
 # ---- run -------------------------------------------------------------------
+[ -z "${TLS_SPIKE_HOST_LOAD:-}" ] || log "[tls-spike] load average of the machine running the VM, before the run: $TLS_SPIKE_HOST_LOAD"
 FAILED=0
 cases=()
 for c in "${CASES[@]}"; do
@@ -712,6 +922,7 @@ for t in "${TARGETS[@]}"; do
 		want=$(want_for "$t" "$name" "$want")
 		run_case "$t" "$name" "$hi" "$mode"
 		f="$WORK/$t.$name.txt" status=ok
+		[ "$want" != refused ] || tally_add "$t" "$name" "$f"
 		if [ "$want" = connected ]; then
 			grep -q '^connect exit status: 0$' "$f" && grep -q '^namespace appeared: yes$' "$f" &&
 				grep -q '^fio --verify: pass$' "$f" || status=UNEXPECTED
@@ -729,8 +940,24 @@ for t in "${TARGETS[@]}"; do
 		sed 's/^/  /' "$f" | tee -a "$RESULT"
 		[ "$status" = ok ] || [ ! -s "$WORK/fio.out" ] || tail -20 "$WORK/fio.out" | tee -a "$RESULT"
 	done
+	# TLS_SPIKE_REPEAT=N: every refused case N more times, for the tally
+	for i in $(seq 1 "${TLS_SPIKE_REPEAT:-0}"); do
+		for c in "${cases[@]}"; do
+			IFS='|' read -r name hi mode want <<<"$c"
+			[ "$(want_for "$t" "$name" "$want")" = refused ] || continue
+			run_case "$t" "$name.r$i" "$hi" "$mode"
+			tally_add "$t" "$name" "$WORK/$t.$name.r$i.txt"
+		done
+	done
 	case "$t" in
-	iotgt_safe|iotgt_nolink|iotgt_hrr*) ;;
+	nvmet|nvmet_opt|iotgt|iotgt_opt)
+		if [ ${#ONLY[@]} = 0 ] || [ -n "${TLS_SPIKE_PEEK:-}" ]; then
+			for k in idle short slow-icreq garbage hello-whole hello-slow; do peek_case "$t" "$k"; done
+		fi
+		;;
+	esac
+	case "$t" in
+	iotgt_safe|iotgt_nolink|iotgt_hrr*|iotgt_opt|iotgt_fin|iotgt_hold) ;;
 	iotgt*)
 		if [ ${#ONLY[@]} = 0 ]; then
 			for k in alert keyupdate alert-early; do record_case "$t" "$k"; done
@@ -754,21 +981,38 @@ for t in "${TARGETS[@]}"; do
 	"${t}_down"
 done
 
-# With a second target: what the host saw, side by side. A difference is a
-# finding to write down, not a failure of the run.
-if [ ${#TARGETS[@]} -gt 1 ]; then
+# What the host saw, side by side: each iotgt target against its nvmet
+# reference (nvmet_opt for a TLS-or-plaintext target), when that ran too. A
+# difference is a finding to write down, not a failure of the run.
+ref_of() { case "$1" in iotgt_opt) echo nvmet_opt ;; iotgt*) echo nvmet ;; esac; }
+took() { sed -n 's/^connect took: //p' "$WORK/$1.$2.txt"; }
+for t in "${TARGETS[@]}"; do
+	r=$(ref_of "$t")
+	[ -n "$r" ] && [[ " ${TARGETS[*]} " == *" $r "* ]] || continue
 	log ""
-	log "======== ${TARGETS[0]} against ${TARGETS[1]} ========"
+	log "======== $r against $t ========"
 	for c in "${cases[@]}"; do
 		name=${c%%|*}
-		a="$WORK/${TARGETS[0]}.$name.txt.cmp" b="$WORK/${TARGETS[1]}.$name.txt.cmp"
+		a="$WORK/$r.$name.txt.cmp" b="$WORK/$t.$name.txt.cmp"
 		if cmp -s "$a" "$b"; then
-			log "[tls-spike] $name: the host saw the same"
+			log "[tls-spike] $name: the host saw the same (connect took $(took "$r" "$name") against $r, $(took "$t" "$name") against $t)"
 		else
-			log "[tls-spike] $name: DIFFERENCE"
-			diff -u --label "${TARGETS[0]}" --label "${TARGETS[1]}" "$a" "$b" | sed 's/^/  /' | tee -a "$RESULT" || true
+			log "[tls-spike] $name: DIFFERENCE (connect took $(took "$r" "$name") against $r, $(took "$t" "$name") against $t)"
+			diff -u --label "$r" --label "$t" "$a" "$b" | sed 's/^/  /' | tee -a "$RESULT" || true
 		fi
 	done
+done
+
+# The refused cases, every run of each (the first plus TLS_SPIKE_REPEAT):
+# how often the host saw what, and the connect time (min / median / max).
+if [ -s "$WORK/tally.tsv" ]; then
+	log ""
+	log "======== refused cases: what the host saw, per target and case (runs, connect time min/median/max) ========"
+	sort -t$'\t' -k1,1 -k2,2 -k4,4 -k3,3n "$WORK/tally.tsv" | awk -F'\t' '
+		function flush() { if (n) printf "%-10s %-11s x%-3d %.2f/%.2f/%.2f s | %s\n", k1, k2, n, v[1], v[int((n + 1) / 2)], v[n], k4; n = 0 }
+		$1 != k1 || $2 != k2 || $4 != k4 { flush(); k1 = $1; k2 = $2; k4 = $4 }
+		{ v[++n] = $3 }
+		END { flush() }' | tee -a "$RESULT"
 fi
 
 log ""
@@ -776,10 +1020,11 @@ log "======== summary ========"
 for t in "${TARGETS[@]}"; do
 	for c in "${cases[@]}"; do
 		name=${c%%|*} f="$WORK/$t.${c%%|*}.txt"
-		log "$(printf '%-16s %-11s status=%-3s ctrl=%-3s ns=%-3s fio=%-4s tls=%-4s | %s' "$t" "$name" \
+		log "$(printf '%-16s %-11s status=%-3s ctrl=%-3s ns=%-3s fio=%-4s tls=%-4s took=%-7s | %s' "$t" "$name" \
 			"$(sed -n 's/^connect exit status: //p' "$f")" "$(sed -n 's/^controller appeared: //p' "$f")" \
 			"$(sed -n 's/^namespace appeared: //p' "$f")" "$(sed -n 's/^fio --verify: //p' "$f")" \
 			"$(grep -qE '^  nvme nvmeX: queue 0: TLS handshake complete$' "$f" && echo done || echo -)" \
+			"$(sed -n 's/^connect took: //p' "$f" | tr -d ' ')" \
 			"$(sed -n 's/^connect message: //p' "$f")")"
 	done
 done
