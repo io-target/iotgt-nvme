@@ -340,7 +340,46 @@ pub(in crate::tcp) async fn recv_loop(
     data_digest: bool,
     recv_buf_bytes: usize,
 ) -> std::io::Result<()> {
-    match drive_recv(queue, fd, hdr_digest, data_digest, recv_buf_bytes).await {
+    let mut spike = SpikeStats::default();
+    let end = drive_recv(
+        queue,
+        fd,
+        hdr_digest,
+        data_digest,
+        recv_buf_bytes,
+        &mut spike,
+    )
+    .await;
+    if spike_trace()
+        && let Err(RecvEnd::Io(err)) = &end
+        && err.raw_os_error() == Some(libc::EIO)
+    {
+        spike_read_record(queue.qid, fd).await;
+    }
+    if spike_trace() {
+        let how = match &end {
+            Ok(()) => "EOF".to_owned(),
+            Err(RecvEnd::Closed) => "EOF mid-payload".to_owned(),
+            Err(RecvEnd::Io(err)) => format!(
+                "{} failed: errno {} ({err})",
+                spike.last_op,
+                err.raw_os_error().unwrap_or(0)
+            ),
+            Err(RecvEnd::Term(err)) => format!("protocol error: {err}"),
+            Err(RecvEnd::HostTerm { .. }) => "H2CTermReq".to_owned(),
+            Err(RecvEnd::Poisoned(_)) => "poisoned".to_owned(),
+        };
+        tracing::info!(
+            qid = queue.qid,
+            classic_recvs = spike.classic_fills,
+            ring_chunks = spike.ring_fills,
+            window_bytes = spike.fill_bytes,
+            direct_tails = spike.direct_tails,
+            direct_bytes = spike.direct_bytes,
+            "tls-spike: receive path ended: {how}",
+        );
+    }
+    match end {
         Ok(()) | Err(RecvEnd::Closed) => Ok(()),
         Err(RecvEnd::Io(err)) => Err(err),
         Err(RecvEnd::Term(err)) => {
@@ -363,6 +402,81 @@ pub(in crate::tcp) async fn recv_loop(
     }
 }
 
+/// TLS spike (issue #18): what the receive path of one connection did, so
+/// the run can say which paths were exercised on a kTLS socket.
+#[derive(Default)]
+struct SpikeStats {
+    classic_fills: u64,
+    ring_fills: u64,
+    fill_bytes: u64,
+    direct_tails: u64,
+    direct_bytes: u64,
+    last_op: &'static str,
+}
+
+/// TLS spike (issue #18): after a receive failed with EIO, read what the
+/// kernel is holding with RECVMSG and a control buffer, through the
+/// library's existing `ops::recvmsg_raw` (the caller owns the msghdr). One
+/// data byte per call: `MSG_WAITALL` is then satisfied at once, and the cmsg
+/// (SOL_TLS, TLS_GET_RECORD_TYPE) names the record type. An alert is two
+/// bytes (level, description); of a handshake record only the message type
+/// is read (24 is KeyUpdate).
+async fn spike_read_record(qid: u16, fd: i32) {
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let mut byte = [0u8; 1];
+        let mut ctl = [0u64; 8];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // SAFETY: all-zero is a valid msghdr.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctl.as_mut_ptr().cast();
+        msg.msg_controllen = size_of_val(&ctl);
+        // SAFETY: msg, iov, byte and ctl live in this frame across the
+        // awaited op.
+        let res = match unsafe { ops::recvmsg_raw(fd, &raw mut msg) } {
+            Ok(op) => op.await,
+            Err(e) => Err(e),
+        };
+        // SAFETY: the kernel wrote msg_controllen and the cmsgs into ctl.
+        let rtype = unsafe {
+            let c = libc::CMSG_FIRSTHDR(&raw const msg);
+            if !c.is_null() && (*c).cmsg_level == libc::SOL_TLS && (*c).cmsg_type == 2 {
+                i32::from(*libc::CMSG_DATA(c))
+            } else {
+                -1
+            }
+        };
+        match res {
+            Ok(n) => seen.push(format!(
+                "res={n} record_type={rtype} byte={} msg_flags={:#x}",
+                byte[0], msg.msg_flags
+            )),
+            Err(e) => {
+                seen.push(format!("errno {} ({e})", e.raw_os_error().unwrap_or(0)));
+                break;
+            }
+        }
+        if rtype != 21 {
+            break;
+        }
+    }
+    tracing::info!(
+        qid,
+        "tls-spike: after EIO, RECVMSG with a control buffer (1 data byte each): {}",
+        seen.join("; ")
+    );
+}
+
+fn spike_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IOTGT_TLS_SPIKE").is_some())
+}
+
 /// Receive loop body: each recv buffer steps the phase machine; large
 /// H2C tails switch to direct-into-slot receives between buffers.
 async fn drive_recv(
@@ -371,6 +485,7 @@ async fn drive_recv(
     hdr_digest: bool,
     data_digest: bool,
     recv_buf_bytes: usize,
+    spike: &mut SpikeStats,
 ) -> Result<(), RecvEnd> {
     let mut decoder = PduDecoder::new(hdr_digest);
     let mut phase = RecvPhase::Header;
@@ -415,7 +530,20 @@ async fn drive_recv(
         // `fill_with_bid` bundles the sub-buffer id with the window so a
         // zero-copy consumer records the in-place borrow against the right
         // buffer without a second `&reader` query racing the window's borrow.
+        spike.last_op = if provider.is_some() {
+            "multishot RECV from the buffer ring"
+        } else {
+            "RECV into the scratch buffer"
+        };
         let (window, window_bid) = reader.fill_with_bid().await?;
+        if !window.is_empty() {
+            if window_bid.is_some() {
+                spike.ring_fills += 1;
+            } else {
+                spike.classic_fills += 1;
+            }
+            spike.fill_bytes += window.len() as u64;
+        }
         // A poison raised while parked on the socket is acted on before the
         // window is claimed or dispatched.
         if let Some(v) = queue.violation() {
@@ -477,6 +605,9 @@ async fn drive_recv(
             && matches!(data.kind, PayloadKind::H2c { .. })
             && data.remaining >= H2C_DIRECT_MIN
         {
+            spike.last_op = "RECVMSG (MSG_WAITALL) into the slot, the direct tail";
+            spike.direct_tails += 1;
+            spike.direct_bytes += u64::from(data.remaining);
             phase = recv_tail_direct(queue, &mut reader, data).await?;
         }
     }

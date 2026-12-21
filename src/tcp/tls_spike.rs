@@ -844,3 +844,121 @@ pub async fn unread_after_handshake(stream: &TcpStream, session: &TlsSession) {
         "tls-spike: 100 ms after the handshake (socket_unread is the host's first record, the ICReq, still in the socket)",
     );
 }
+
+// ---- issue #18: the kTLS switch ------------------------------------------
+
+fn fionread(stream: &TcpStream) -> c_int {
+    let mut n: c_int = 0;
+    // SAFETY: FIONREAD writes one int.
+    if unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONREAD, &mut n) } == 0 {
+        n
+    } else {
+        -1
+    }
+}
+
+/// `(version, cipher_type)` the kernel holds for one direction (`TLS_TX` 1,
+/// `TLS_RX` 2). Asks for the 4-byte `struct tls_crypto_info` header only:
+/// with that length the kernel copies no key, IV or sequence number
+/// (`do_tls_getsockopt_conf`).
+fn ktls_info(stream: &TcpStream, dir: c_int) -> String {
+    let mut info = [0u16; 2];
+    let mut len: libc::socklen_t = 4;
+    // SAFETY: a 4-byte buffer and its length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_TLS,
+            dir,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return format!("getsockopt: {}", io::Error::last_os_error());
+    }
+    let cipher = match info[1] {
+        51 => "AES_GCM_128",
+        52 => "AES_GCM_256",
+        _ => "other",
+    };
+    format!(
+        "version={:#06x} cipher_type={} ({cipher})",
+        info[0], info[1]
+    )
+}
+
+fn ulp(stream: &TcpStream) -> String {
+    let mut name = [0u8; 16];
+    let mut len: libc::socklen_t = 16;
+    // SAFETY: a 16-byte buffer and its length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_ULP,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return format!("none ({})", io::Error::last_os_error());
+    }
+    String::from_utf8_lossy(&name[..len as usize])
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+/// Switch the socket to kTLS for send and receive with the two
+/// `s2n-tls-sys` calls, then free the s2n connection. After this the fd is
+/// an ordinary socket to its user: plain reads and writes carry the
+/// application data, the kernel does the records.
+///
+/// `IOTGT_TLS_SPIKE_PRE_KTLS_MS=<n>` sleeps before the switch, so the host's
+/// first record (the ICReq) is already in the socket when `TLS_RX` is set.
+pub async fn ktls_switch(stream: &TcpStream, session: TlsSession) -> io::Result<()> {
+    let conn = session.conn.ok_or_else(|| {
+        io::Error::other("tls-spike: the safe crate gives no connection pointer for kTLS")
+    })?;
+    if let Some(ms) = std::env::var("IOTGT_TLS_SPIKE_PRE_KTLS_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    let unread_before = fionread(stream);
+    // SAFETY: plain getters and the two kTLS calls on the live connection,
+    // whose handshake is complete and not freed.
+    let (plain, wire) = unsafe {
+        let buffered = (sys::s2n_peek(conn.0), sys::s2n_peek_buffered(conn.0));
+        check(
+            "ktls_enable_send",
+            sys::s2n_connection_ktls_enable_send(conn.0),
+        )?;
+        check(
+            "ktls_enable_recv",
+            sys::s2n_connection_ktls_enable_recv(conn.0),
+        )?;
+        buffered
+    };
+    let unread_after = fionread(stream);
+    drop(conn);
+    tracing::info!(
+        s2n_buffered_plaintext = plain,
+        s2n_buffered_wire = wire,
+        socket_unread_before = unread_before,
+        socket_unread_after = unread_after,
+        ulp = %ulp(stream),
+        tx = %ktls_info(stream, 1),
+        rx = %ktls_info(stream, 2),
+        "tls-spike: kTLS on for send and receive, s2n connection freed",
+    );
+    Ok(())
+}
+
+/// True when the spike is on: the queue thread then logs what its receive
+/// and send paths did on each connection.
+pub fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("IOTGT_TLS_SPIKE").is_some())
+}

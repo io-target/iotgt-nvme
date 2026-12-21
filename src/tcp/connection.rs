@@ -168,11 +168,15 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // write payload, so the zero-copy ring buys it nothing — skip it and keep
     // the classic recv path, sparing a ring's pinned memory + 2 fixed-buffer
     // slots + a bgid per controller on the (shared) admin thread.
-    let recv_buf_bytes = if conn.qid == 0 {
-        0
-    } else {
-        conn.port.recv_buf_bytes
-    };
+    // TLS spike (issue #18): IOTGT_TLS_SPIKE_ADMIN_RING puts the admin queue
+    // on the ring too, so a crafted client that only opens an admin queue
+    // reaches the multishot receive.
+    let recv_buf_bytes =
+        if conn.qid == 0 && std::env::var_os("IOTGT_TLS_SPIKE_ADMIN_RING").is_none() {
+            0
+        } else {
+            conn.port.recv_buf_bytes
+        };
     if let Err(err) = recv_loop(
         &queue,
         fd,

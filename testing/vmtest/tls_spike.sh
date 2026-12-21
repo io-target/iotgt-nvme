@@ -5,10 +5,12 @@
 #
 # The reference run of the TLS spike: what the stock host sees from kernel
 # nvmet, and then from the spike build of iotgt (TLS_SPIKE_TARGETS, see
-# "Targets" below). The iotgt spike of issue #17 stops after the TLS
-# handshake, so against it a success case is "handshake": the host's kernel
-# reports the handshake complete and s2n reports it too; the connect itself
-# then fails for want of an ICResp.
+# "Targets" below). Since issue #18 the iotgt spike switches the socket to
+# kTLS after the handshake and serves the connection, so a success case
+# means the same for it as for nvmet: connected, namespace visible,
+# fio --verify passes. After the cases an iotgt target also gets the
+# "record" cases: a crafted TLS client (openssl s_client) sends a non-data
+# record, and the target's log says what its receive returned.
 #
 # Layout. Host and target must not share TLS state, or the failure cases
 # cannot be built on one machine:
@@ -48,7 +50,7 @@ set -euo pipefail
 . "$(dirname "$0")/../common/root.sh"
 BIN="$(iotgt_top)/target/release/iotgt-nvme"
 vt_require_root
-vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip
+vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip openssl python3 xxd
 
 # The guest's --exec shell has no session keyring of its own (it falls back
 # to root's user-session keyring), and in that state a new keyring can be
@@ -91,7 +93,7 @@ CASES=(
 	"plaintext|0|plain|refused"
 )
 
-TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID="" IOTGT_PID=""
+TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID="" IOTGT_PID="" IOTGT_NAME=""
 SECRETS=()	# key material, only ever used by leak_check
 HOSTKEY=()	# HOSTKEY[i]: serial of host i's key in $HOST_RING
 
@@ -208,7 +210,7 @@ ring_list() {
 }
 leak_check() {
 	local s f n=0
-	for f in "$RESULT" "$WORK"/*.log "$WORK"/*.out "$WORK"/*.txt "$WORK"/*.kmsg; do
+	for f in "$RESULT" "$WORK"/*.log "$WORK"/*.out "$WORK"/*.txt "$WORK"/*.kmsg "$WORK"/*.err; do
 		[ -f "$f" ] || continue
 		n=$((n + 1))
 		for s in "${SECRETS[@]}"; do
@@ -242,7 +244,7 @@ kmsg_section() {
 }
 # Normalized so two targets can be compared: controller number and key
 # serials differ from run to run.
-norm() { sed -E 's/nvme[0-9]+(n[0-9]+)?/nvmeX\1/g; s/key(id)? [0-9a-f]{6,8}/key <serial>/g; s/PSK [0-9a-f]{6,8}/PSK <serial>/g'; }
+norm() { sed -E 's/cntlid=[0-9]+/cntlid=N/; s/nvme[0-9]+(n[0-9]+)?/nvmeX\1/g; s/key(id)? [0-9a-f]{6,8}/key <serial>/g; s/PSK [0-9a-f]{6,8}/PSK <serial>/g'; }
 
 capture_start() {
 	rm -f "$WORK/case.pcap"
@@ -443,8 +445,16 @@ nvmet_up() {
 #   iotgt_nolink  pskcb without linking .nvme into the process keyring: the
 #                 key is found but cannot be read, so every case is refused
 iotgt_start() {
-	local name="$1" mech="$2" policy="${3:-}" env
+	local name="$1" mech="$2" policy="${3:-}" env extra=()
 	env=(IOTGT_TLS_SPIKE="$mech" NO_COLOR=1)
+	case "$name" in
+	# the receive ring (multishot RECV from a provided-buffer ring) on
+	# every queue, the admin queue included
+	iotgt_ring) extra=(--recv-buf-mb 4); env+=(IOTGT_TLS_SPIKE_ADMIN_RING=1) ;;
+	# wait before the kTLS switch, so the host's ICReq record is already
+	# in the socket when TLS_RX is set
+	iotgt_late) env+=(IOTGT_TLS_SPIKE_PRE_KTLS_MS=200) ;;
+	esac
 	[ "$name" != iotgt_nolink ] || env+=(IOTGT_TLS_SPIKE_NO_LINK=1)
 	[ -x "$BIN" ] || fail "$BIN missing (build on host: cargo build --release)"
 	[ -z "$policy" ] || env+=(IOTGT_TLS_SPIKE_POLICY="$policy")
@@ -454,12 +464,149 @@ iotgt_start() {
 	# so the target cannot reach the host's keys (or `.nvme`) through this
 	# script's session keyring.
 	nsenter --net="/run/netns/$NS" keyctl session "tgt-$name" env "${env[@]}" "$BIN" --transport tcp --listen "$TGT_IP:$PORT" --subsys-nqn "$NQN" \
-		--backend "$LOOP" --io-threads 2 >"$WORK/$name.log" 2>&1 &
+		--backend "$LOOP" --io-threads 4 "${extra[@]}" >"$WORK/$name.log" 2>&1 &
 	IOTGT_PID=$!
 	for _ in $(seq 1 60); do grep -q "listening on" "$WORK/$name.log" 2>/dev/null && break; sleep 0.25; done
 	grep -q "listening on" "$WORK/$name.log" || { cat "$WORK/$name.log"; fail "$name never listened"; }
-	log "[tls-spike] $name: iotgt-nvme pid $IOTGT_PID, IOTGT_TLS_SPIKE=$mech${policy:+, policy $policy}"
+	log "[tls-spike] $name: iotgt-nvme pid $IOTGT_PID, IOTGT_TLS_SPIKE=$mech${policy:+, policy $policy}${extra:+, ${extra[*]}}"
+	IOTGT_NAME=$name
+	uring_hist_start
+	tgt cat /proc/net/tls_stat > "$WORK/tls_stat.before" 2>/dev/null || true
 }
+iotgt_ring_up()   { iotgt_start iotgt_ring pskcb; }
+iotgt_ring_down() { iotgt_down; }
+iotgt_late_up()   { iotgt_start iotgt_late pskcb; }
+iotgt_late_down() { iotgt_down; }
+
+# Which io_uring ops were submitted while the target ran: a tracefs
+# histogram of io_uring_submit_req by opcode. fio in the guest uses io_uring
+# too, but only READ/WRITE ops; the socket ops are the target's.
+TRACE=/sys/kernel/tracing
+HIST='hist:keys=opcode'
+uring_hist_start() {
+	[ -e "$TRACE/events" ] || mount -t tracefs none "$TRACE" 2>/dev/null || true
+	local trig="$TRACE/events/io_uring/io_uring_submit_req/trigger"
+	[ -w "$trig" ] || return 0
+	echo "!$HIST" > "$trig" 2>/dev/null || true
+	echo "$HIST" > "$trig" 2>/dev/null || true
+}
+uring_hist_show() {
+	local h="$TRACE/events/io_uring/io_uring_submit_req/hist"
+	[ -r "$h" ] || { log "    (no io_uring tracepoint histogram)"; return 0; }
+	sed -n 's/^{ opcode: *\([0-9]*\) } hitcount: *\([0-9]*\).*/\1 \2/p' "$h" | sort -n | while read -r op n; do
+		case "$op" in
+		9) op="SENDMSG" ;; 10) op="RECVMSG" ;; 26) op="SEND" ;; 27) op="RECV" ;;
+		47) op="SEND_ZC" ;; 48) op="SENDMSG_ZC" ;; 22) op="READ (fio or backend)" ;;
+		23) op="WRITE (fio or backend)" ;; 1) op="READV" ;; 2) op="WRITEV" ;;
+		4) op="READ_FIXED" ;; 5) op="WRITE_FIXED" ;; 11) op="TIMEOUT" ;; 6) op="POLL_ADD" ;;
+		14) op="ASYNC_CANCEL" ;; 3) op="FSYNC" ;; 60) op="READV_FIXED (backend)" ;; 61) op="WRITEV_FIXED (backend)" ;;
+		*) op="opcode $op" ;;
+		esac
+		log "    $(printf '%-24s %s' "$op" "$n")"
+	done
+}
+# iotgt_report: after the cases of an iotgt target, what the queue threads
+# did on the kTLS sockets.
+iotgt_report() {
+	local t="$IOTGT_NAME" f="$WORK/$IOTGT_NAME.log"
+	log ""
+	log "---- $t: the queue threads on kTLS sockets (whole target run)"
+	log "  io_uring ops submitted (io_uring_submit_req, by opcode):"
+	uring_hist_show
+	log "  kernel TLS counters in the target's namespace (/proc/net/tls_stat, change over the run):"
+	tgt cat /proc/net/tls_stat > "$WORK/tls_stat.after" 2>/dev/null || true
+	paste "$WORK/tls_stat.before" "$WORK/tls_stat.after" 2>/dev/null |
+		awk '$2 != $4 { printf "    %-28s %s -> %s\n", $1, $2, $4 }' | tee -a "$RESULT"
+	log "  receive paths, summed over the connections that have ended ($(grep -c 'receive path ended' "$f" || true) connections):"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'receive path ended' | awk '
+		{ for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2 && kv[2] ~ /^[0-9]+$/ && kv[1] != "qid") s[kv[1]] += kv[2] }
+		END { printf "    classic_recvs=%d ring_chunks=%d window_bytes=%d direct_tails=%d direct_bytes=%d\n",
+			s["classic_recvs"], s["ring_chunks"], s["window_bytes"], s["direct_tails"], s["direct_bytes"] }' | tee -a "$RESULT"
+	log "  how the receive paths ended:"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | sed -n 's/^.*receive path ended: \([^ ]*.*\)$/\1/p' | sed -E 's/ qid=.*//' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+	log "  send paths, summed:"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'send path ended' | awk '
+		{ for (i = 1; i <= NF; i++) if (split($i, kv, "=") == 2) { if (kv[1] == "pdus_staged") p += kv[2]; if (kv[1] == "gathers") g += kv[2]
+			if (kv[1] == "max_pdus_in_one_gather" && kv[2] + 0 > m) m = kv[2] + 0 } }
+		END { printf "    pdus_staged=%d gathers=%d (one SENDMSG each) max_pdus_in_one_gather=%d\n", p, g, m }' | tee -a "$RESULT"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | sed -n 's/^.*send path ended: \([^ ]*.*\)$/\1/p' | sed -E 's/ qid=.*//' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+	log "  kTLS switch (one line per connection; distinct values):"
+	sed -E 's/\x1b\[[0-9;]*m//g' "$f" | grep 'kTLS on for send and receive' | sed -E 's/^.*(s2n_buffered_plaintext=)/\1/' | sort | uniq -c | sed 's/^ */    x/' | tee -a "$RESULT"
+}
+
+# ---- record cases: a non-data TLS record -----------------------------------
+# The stock host never sends one (its kernel sends no close_notify on
+# disconnect), so a crafted client does: openssl s_client with host0's
+# SHA-256 PSK. It sends an ICReq and a Connect for the admin queue, reads the
+# ICResp and the Connect response (152 bytes), and then:
+#   alert         closes its end: s_client sends a close_notify alert
+#   keyupdate     sends a KeyUpdate handshake record (s_client command "k")
+#   alert-early   close_notify right after the handshake, before the ICReq:
+#                 the control thread's plain read gets the record
+# The PSK goes to s_client on its command line and nowhere else; of its
+# output only the byte count of the decrypted data and a few fixed status
+# lines are recorded.
+make_pdus() {
+	python3 - "$NQN" "$(hostnqn 0)" > "$WORK/pdus.bin" <<-'PY'
+	import struct, sys
+	subnqn, hostnqn = sys.argv[1].encode(), sys.argv[2].encode()
+	icreq = struct.pack('<BBBBIHBBI', 0, 0, 128, 0, 128, 0, 0, 0, 0).ljust(128, b'\0')
+	sqe = bytearray(64)
+	sqe[0], sqe[1], sqe[4] = 0x7f, 0x40, 0x01          # fabrics, SGL, Connect
+	struct.pack_into('<H', sqe, 2, 1)                   # cid
+	struct.pack_into('<QI', sqe, 24, 0, 1024); sqe[39] = 0x01   # in-capsule data
+	struct.pack_into('<HHH', sqe, 40, 0, 0, 31)         # recfmt, qid 0, sqsize
+	data = bytearray(1024)
+	data[0:16] = bytes(range(16))
+	struct.pack_into('<H', data, 16, 0xffff)
+	data[256:256 + len(subnqn)] = subnqn
+	data[512:512 + len(hostnqn)] = hostnqn
+	hdr = struct.pack('<BBBBI', 4, 0, 72, 72, 72 + 1024)
+	sys.stdout.buffer.write(icreq + hdr + bytes(sqe) + bytes(data))
+	PY
+}
+record_case() {
+	local t="$1" kind="$2" out ident hex ioff rc got
+	out="$WORK/$t.record-$kind.txt"
+	ident=$(keyctl rdescribe "${HOSTKEY[0]}"); ident=${ident##*;}
+	hex=$(keyctl pipe "${HOSTKEY[0]}" | xxd -p -c 256)
+	ioff=$(stat -c %s "$WORK/$t.log")
+	[ -s "$WORK/pdus.bin" ] || make_pdus
+	capture_start
+	set +e
+	case "$kind" in
+	alert)       { cat "$WORK/pdus.bin"; sleep 2; } ;;
+	keyupdate)   { cat "$WORK/pdus.bin"; sleep 2; printf 'k\n'; sleep 3; } ;;
+	alert-early) sleep 1 ;;
+	esac | timeout 20 openssl s_client -connect "$TGT_IP:$PORT" -tls1_3 -psk_identity "$ident" -psk "$hex" \
+		-ciphersuites TLS_AES_128_GCM_SHA256 -brief 2>"$WORK/sclient.err" | wc -c > "$WORK/sclient.n"
+	rc=${PIPESTATUS[1]}
+	set -e
+	unset hex
+	got=$(cat "$WORK/sclient.n")
+	sleep 0.5
+	capture_stop "$t-record-$kind"
+	{
+		echo "s_client exit status: $rc; decrypted bytes it received: $got (ICResp 128 + Connect response 24 = 152)"
+		echo "s_client status lines:"
+		grep -aE '^(CONNECTION ESTABLISHED|Protocol version|Ciphersuite|KEYUPDATE|DONE|closed|read:errno|write:errno|[0-9A-F]+:error:)' "$WORK/sclient.err" |
+			sed -E 's/^[0-9A-F]+:error:/error:/; s/^/  /' || true
+		echo "target log:"
+		tail -c "+$((ioff + 1))" "$WORK/$t.log" | sed -E 's/\x1b\[[0-9;]*m//g' |
+			grep -E 'tls-spike: (kTLS|receive path|send path|after EIO)|connection setup failed|WARN|ERROR|panicked' |
+			sed -E 's/^[0-9TZ:.-]+ +//; s/^/  /' || true
+		echo "target process: $(kill -0 "$IOTGT_PID" 2>/dev/null && echo alive || echo GONE)"
+		echo "on the wire, from the target after the host's last record:"
+		tshark -r "$WORK/case.pcap" -Y "ip.src == $TGT_IP && (tcp.flags.fin == 1 || tcp.flags.reset == 1)" \
+			-T fields -e tcp.flags.str -e tcp.len 2>/dev/null | sort | uniq -c | sed 's/^ */  x/' || true
+		echo "  records from the host (TLS record lengths, in order): $(tshark -r "$WORK/case.pcap" -d "tcp.port==$PORT,tls" \
+			-Y "ip.src == $HOST_IP && tls.record.length" -T fields -E aggregator=' ' -e tls.record.length 2>/dev/null | tr '\n' ' ')"
+	} > "$out"
+	log ""
+	log "---- $t / record: $kind"
+	sed 's/^/  /' "$out" | tee -a "$RESULT"
+}
+
 iotgt_up()        { iotgt_start iotgt pskcb; }
 iotgt_chello_up() { iotgt_start iotgt_chello chello; }
 iotgt_append_up() { iotgt_start iotgt_append append; }
@@ -478,15 +625,16 @@ iotgt_append_down() { iotgt_down; }
 iotgt_safe_down()   { iotgt_down; }
 iotgt_hrr_down()    { iotgt_down; }
 
-# want_for TARGET CASE WANT: what must happen for this target. The iotgt
-# spike stops after the handshake, so "connected" becomes "handshake"; the
+# want_for TARGET CASE WANT: what must happen for this target. The
 # HelloRetryRequest target has no AES-128-GCM suite, so a SHA-256 PSK is
-# refused there.
+# refused there; the safe-crate target cannot switch to kTLS and stops
+# after the handshake ("handshake").
 want_for() {
 	case "$1:$3" in
 	iotgt_nolink:*)      echo refused ;;
-	iotgt_hrr*:connected) case "$2" in sha384) echo handshake ;; *) echo refused ;; esac ;;
-	iotgt*:connected)    echo handshake ;;
+	iotgt_hrr*:connected) case "$2" in sha384) echo connected ;; *) echo refused ;; esac ;;
+	# the safe crate has no connection pointer for the kTLS calls
+	iotgt_safe:connected) echo handshake ;;
 	*)                   echo "$3" ;;
 	esac
 }
@@ -581,6 +729,28 @@ for t in "${TARGETS[@]}"; do
 		sed 's/^/  /' "$f" | tee -a "$RESULT"
 		[ "$status" = ok ] || [ ! -s "$WORK/fio.out" ] || tail -20 "$WORK/fio.out" | tee -a "$RESULT"
 	done
+	case "$t" in
+	iotgt_safe|iotgt_nolink|iotgt_hrr*) ;;
+	iotgt*)
+		if [ ${#ONLY[@]} = 0 ]; then
+			for k in alert keyupdate alert-early; do record_case "$t" "$k"; done
+			# the target must still serve after the three
+			# the first case again; its first record is kept
+			IFS='|' read -r name hi mode want <<<"${CASES[0]}"
+			f="$WORK/$t.$name.txt"
+			mv "$f" "$f.first"; mv "$f.cmp" "$f.cmp.first"
+			run_case "$t" "$name" "$hi" "$mode"
+			if grep -q '^fio --verify: pass$' "$f"; then
+				log ""; log "---- $t / $name again, after the record cases -> ok (connected, fio --verify pass)"
+			else
+				FAILED=1; log ""; log "---- $t / $name again, after the record cases -> UNEXPECTED"
+				sed 's/^/  /' "$f" | tee -a "$RESULT"
+			fi
+			mv "$f.first" "$f"; mv "$f.cmp.first" "$f.cmp"
+		fi
+		iotgt_report
+		;;
+	esac
 	"${t}_down"
 done
 

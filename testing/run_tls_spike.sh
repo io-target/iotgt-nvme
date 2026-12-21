@@ -10,12 +10,17 @@
 #   TLS_SPIKE_KEEP_PCAP=1 testing/run_tls_spike.sh   # keep the captures too
 #
 # With an iotgt target in TLS_SPIKE_TARGETS the release binary is built
-# first (the `tls` feature, s2n-tls, is on by default). The iotgt targets,
-# one per PSK-selection mechanism: iotgt, iotgt_chello, iotgt_append,
-# iotgt_safe, iotgt_hrr; see the guest script.
+# first (the `tls` feature, s2n-tls, is on by default). Since issue #18 an
+# iotgt target switches to kTLS after the handshake and serves the
+# connection. The iotgt targets (see the guest script):
+#   iotgt        PSK selection callback; classic receive and the direct tail
+#   iotgt_ring   the same with --recv-buf-mb 4: multishot receive from the
+#                buffer ring, on the admin queue too
+#   iotgt_late   waits 200 ms before the kTLS switch
+#   iotgt_chello, iotgt_append, iotgt_safe, iotgt_hrr, iotgt_hrr_chello,
+#   iotgt_nolink: the PSK-selection experiments of issue #17
 #
-#   TLS_SPIKE_TARGETS=nvmet,iotgt,iotgt_chello,iotgt_append,iotgt_safe,iotgt_hrr \
-#       testing/run_tls_spike.sh
+#   TLS_SPIKE_TARGETS=nvmet,iotgt,iotgt_ring,iotgt_late testing/run_tls_spike.sh
 set -euo pipefail
 
 . "$(dirname "$0")/common/root.sh"

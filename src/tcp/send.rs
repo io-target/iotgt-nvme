@@ -153,6 +153,9 @@ pub(in crate::tcp) async fn send_loop(
             zc_min_avg,
         )
     };
+    // TLS spike (issue #18): items staged and gathers started (a gather is
+    // one SENDMSG unless a short send resumes it), to show batching ran.
+    let (mut items, mut gathers, mut in_gather, mut max_items) = (0u64, 0u64, 0u64, 0u64);
     let result = sender
         .run(
             fd,
@@ -160,11 +163,32 @@ pub(in crate::tcp) async fn send_loop(
             &queue.slots,
             &queue.send,
             |gather, work: &SendWork| {
+                if gather.iovs().is_empty() {
+                    gathers += 1;
+                    in_gather = 0;
+                }
+                items += 1;
+                in_gather += 1;
+                max_items = max_items.max(in_gather);
                 stage_send_work(gather, queue, work, hdr_digest, data_digest);
                 release_class(work)
             },
         )
         .await;
+    if std::env::var_os("IOTGT_TLS_SPIKE").is_some() {
+        tracing::info!(
+            qid = queue.qid,
+            pdus_staged = items,
+            gathers,
+            max_pdus_in_one_gather = max_items,
+            send_zc,
+            "tls-spike: send path ended: {}",
+            match &result {
+                Ok(()) => "ok".to_owned(),
+                Err(e) => format!("errno {} ({e})", e.raw_os_error().unwrap_or(0)),
+            },
+        );
+    }
     if send_zc {
         let s = sender.stats();
         debug!(
