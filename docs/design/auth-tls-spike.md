@@ -220,8 +220,11 @@ connections):
 - If s2n did hold bytes, the calls would refuse
   (`S2N_ERR_RECORD_STUFFER_NEEDS_DRAINING` or
   `S2N_ERR_KTLS_UNSUPPORTED_CONN`; from the source, not provoked).
-- Freeing the s2n connection after the switch sends nothing and does
-  not close the fd (run: no record from the target in the capture).
+- Freeing the s2n connection after the switch does not close the fd
+  (run: the connection goes on to serve I/O). That the free sends
+  nothing was seen in the capture of the handshake-only run, before
+  the kTLS switch existed; after the switch it was not checked
+  separately.
 - When the handshake completed, s2n had read 1759 bytes (SHA-256) or
   1813 (SHA-384) and written 1313 or 1329.
 
@@ -580,7 +583,8 @@ Run, 17 handshakes in two runs:
   connect) took 0.15 to 0.28 s against nvmet. The slow first handshake
   is there against both targets and was not looked into.
 - 10 s is the host's `nvme_tcp.tls_handshake_timeout` and, from the
-  source, nvmet's `tls_handshake_timeout` default. Run: a client that
+  source (`drivers/nvme/target/tcp.c`), the default of nvmet's
+  `tls_handshake_timeout`. Run: a client that
   connects to a TLS-only port and sends nothing is closed with a FIN
   after 10.04 s by nvmet and after 10.00 s by the spike.
 
@@ -961,7 +965,7 @@ A target that closes at once cannot cause the `failed` wording. One
 earlier run showed it against the spike under a load average of about
 100 on the machine running the VM, where the host's side did not
 finish in 10 s. The runs in this table had a 1-minute load average
-between 0.35 and 1.43.
+between 0.67 and 1.43.
 
 ## 5. Failed experiments
 
@@ -1020,7 +1024,7 @@ section named.
 | One deadline | the spike has two separate 10 s timers, one for the 8 bytes and one for the handshake (3.9) | one deadline of 10 s from the accept is the simpler rule |
 | "Other" first bytes | they go to s2n, which waits out the deadline on garbage, where nvmet resets at once (3.9) | consider closing at once anything that is neither an ICReq nor a ClientHello. Not run |
 | Design 5.3, "Plaintext detection" | the row's claims about nvmet are confirmed by a run, and two concrete cases were added: a slow ClientHello fails against nvmet, and an idle client blocks nvmet's other accepts (3.9) | add both to the row and to `docs/nvmet-comparison.md` |
-| Startup checks (design 6.2) | check 2's probe (a loopback socket pair switched to the `tls` ULP) also catches a missing `tls` module for a non-root target, as ENOENT; run as root, the probe itself loads the module. Without `nvme-keyring` nobody can insert a `psk` key (3.11) | check 2's message says to load `tls`; check 3's message names `nvme-keyring` too |
+| Startup checks (design 6.2) | the startup check itself was not built; the script ran the same `setsockopt` on a loopback socket pair. Check 2's probe (a loopback socket pair switched to the `tls` ULP) also catches a missing `tls` module for a non-root target, as ENOENT; run as root, the probe itself loads the module. Without `nvme-keyring` nobody can insert a `psk` key (3.11) | check 2's message says to load `tls`; check 3's message names `nvme-keyring` too |
 | Known limits (design 2) | besides `tls`, a TLS port needs the `nvme-keyring` module, and a non-root target needs root to have loaded both (3.11) | document it |
 | A non-root target | the control socket path, `RLIMIT_MEMLOCK` and the block device's owner (3.11) | `docs/usage.md` gets the recipe and the table of 3.11 |
 | MSRV and the resolver | while `rust-version` is 1.88 cargo picks s2n-tls 0.3.38 (3.8) | raise `rust-version` to 1.91 and pin `0.3.50` or later |

@@ -386,9 +386,10 @@ alert or KeyUpdate. Teardown sends no close_notify.
 Spike: confirmed, with three additions. The connection's zero-copy
 send flag must be off ([record 3.5](auth-tls-spike.md#35-zero-copy)).
 -EPIPE at the host's disconnect is normal on kTLS and is not an error
-([record 3.3](auth-tls-spike.md#33-receive-on-the-queue-thread)). The
-`TLS_RX_EXPECT_NO_PAD` socket option saves a copy per record in the
-kernel ([record 3.5](auth-tls-spike.md#35-zero-copy)). For the -EIO,
+([record 3.3](auth-tls-spike.md#33-receive-on-the-queue-thread)). Optional:
+the `TLS_RX_EXPECT_NO_PAD` socket option avoids most of the kernel's
+per-record copy when the host sends no padding; what it is worth was
+not measured ([record 3.5](auth-tls-spike.md#35-zero-copy)). For the -EIO,
 see [record 3.4](auth-tls-spike.md#34-non-data-records).
 
 ### 6.5 Discovery log
@@ -571,8 +572,8 @@ issue #6) can proceed in parallel. Issue #7 needs both.
   ([record 3.2](auth-tls-spike.md#32-the-ktls-switch),
   [3.7](auth-tls-spike.md#37-handshake-time-and-deadline)).
 - How to probe kTLS at startup.
-  Spike: not built, but the loopback probe of 6.2 also catches a
-  missing `tls` module
+  Spike: the check was not built; the same `setsockopt` run on a
+  loopback socket pair also catches a missing `tls` module
   ([record 6.2](auth-tls-spike.md#62-left-out)).
 - Module and type names, error texts, log levels.
 - Where the authentication timer lives, and whether FFDHE work leaves
