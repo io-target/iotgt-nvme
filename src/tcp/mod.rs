@@ -29,6 +29,14 @@ pub mod handshake;
 pub mod queue;
 pub mod recv;
 pub mod send;
+/// TLS spike (issue #5): the s2n-tls PSK handshake. Throwaway.
+#[cfg(feature = "tls")]
+#[allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub mod tls_spike;
 pub mod transport;
 
 use crate::TargetConfig;

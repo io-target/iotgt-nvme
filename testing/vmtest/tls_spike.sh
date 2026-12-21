@@ -4,8 +4,11 @@
 # vmtest-requires: root nvme-cli ktls-utils keyutils fio tcpdump tshark
 #
 # The reference run of the TLS spike: what the stock host sees from kernel
-# nvmet. Later tickets add the spike build of iotgt as a second target and
-# compare (see "Targets" below).
+# nvmet, and then from the spike build of iotgt (TLS_SPIKE_TARGETS, see
+# "Targets" below). The iotgt spike of issue #17 stops after the TLS
+# handshake, so against it a success case is "handshake": the host's kernel
+# reports the handshake complete and s2n reports it too; the connect itself
+# then fails for want of an ICResp.
 #
 # Layout. Host and target must not share TLS state, or the failure cases
 # cannot be built on one machine:
@@ -42,6 +45,8 @@
 set -euo pipefail
 
 . "$(dirname "$0")/../common/vt.sh"
+. "$(dirname "$0")/../common/root.sh"
+BIN="$(iotgt_top)/target/release/iotgt-nvme"
 vt_require_root
 vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip
 
@@ -86,7 +91,7 @@ CASES=(
 	"plaintext|0|plain|refused"
 )
 
-TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID=""
+TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID="" IOTGT_PID=""
 SECRETS=()	# key material, only ever used by leak_check
 HOSTKEY=()	# HOSTKEY[i]: serial of host i's key in $HOST_RING
 
@@ -109,6 +114,7 @@ cleanup() {
 	nvme disconnect -n "$NQN" >/dev/null 2>&1
 	[ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null
 	nvmet_down
+	iotgt_down
 	[ -n "$TLSHD_HOST_PID" ] && kill "$TLSHD_HOST_PID" 2>/dev/null
 	[ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
 	ip link del tls-h 2>/dev/null
@@ -315,6 +321,7 @@ run_case() {
 	[ "$mode" = auto ] && args+=(--tls)
 	hoff=$(stat -c %s "$WORK/tlshd-host.log")
 	toff=0; [ -f "$WORK/tlshd-$t.log" ] && toff=$(stat -c %s "$WORK/tlshd-$t.log")
+	local ioff=0; [ -f "$WORK/$t.log" ] && ioff=$(stat -c %s "$WORK/$t.log")
 	capture_start
 	echo "$tag begin" > /dev/kmsg
 	t0=$(date +%s.%N)
@@ -380,6 +387,13 @@ run_case() {
 			echo "target tlshd log:"
 			tail -c "+$((toff + 1))" "$WORK/tlshd-$t.log" | sed -E 's/^tlshd\[[0-9]+\]: //' | sort | uniq -c | sed 's/^ */  x/'
 		fi
+		if [ -f "$WORK/$t.log" ]; then
+			# The spike's own lines: mechanism, identity, cipher suite,
+			# group, HelloRetryRequest, time from accept to done.
+			echo "target s2n log:"
+			tail -c "+$((ioff + 1))" "$WORK/$t.log" | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'tls-spike|connection setup failed|ERROR|panicked' |
+				sed -E 's/^[0-9TZ:.-]+ +//; s/^/  /' || true
+		fi
 		echo "on the wire:"
 		wire_summary
 	} > "$out"
@@ -415,9 +429,67 @@ nvmet_up() {
 	log "[tls-spike] nvmet port: tsas=$(cat "$NVMET_PORTDIR/addr_tsas") treq=$(cat "$NVMET_PORTDIR/addr_treq")"
 }
 
-# The spike build of iotgt: added by the ticket that builds it.
-iotgt_up()   { fail "target iotgt is not wired up yet (TLS spike follow-up ticket)"; }
-iotgt_down() { :; }
+# The spike build of iotgt (issue #17): TLS-only when IOTGT_TLS_SPIKE names
+# how the PSK is selected by the offered identity. It needs no tlshd: s2n
+# does the handshake in the target, with the PSK read from `.nvme`. One
+# target name per mechanism, so they can be run side by side:
+#   iotgt         pskcb: s2n's PSK selection callback
+#   iotgt_chello  s2n's client-hello callback appends the offered identity's PSK
+#   iotgt_append  every PSK of .nvme appended before the handshake
+#   iotgt_safe    as chello, through the safe s2n-tls crate only
+#   iotgt_hrr     pskcb with a policy that has only secp384r1 and only
+#                 AES-256-GCM: forces a HelloRetryRequest (SHA-384 PSK only)
+#   iotgt_hrr_chello  the same policy with the client-hello callback
+#   iotgt_nolink  pskcb without linking .nvme into the process keyring: the
+#                 key is found but cannot be read, so every case is refused
+iotgt_start() {
+	local name="$1" mech="$2" policy="${3:-}" env
+	env=(IOTGT_TLS_SPIKE="$mech" NO_COLOR=1)
+	[ "$name" != iotgt_nolink ] || env+=(IOTGT_TLS_SPIKE_NO_LINK=1)
+	[ -x "$BIN" ] || fail "$BIN missing (build on host: cargo build --release)"
+	[ -z "$policy" ] || env+=(IOTGT_TLS_SPIKE_POLICY="$policy")
+	# nsenter is run directly, not through tgt(): a function put in the
+	# background runs in a subshell, and $! would be that subshell.
+	# `keyctl session`: a session keyring of its own, as for nvmet's tlshd,
+	# so the target cannot reach the host's keys (or `.nvme`) through this
+	# script's session keyring.
+	nsenter --net="/run/netns/$NS" keyctl session "tgt-$name" env "${env[@]}" "$BIN" --transport tcp --listen "$TGT_IP:$PORT" --subsys-nqn "$NQN" \
+		--backend "$LOOP" --io-threads 2 >"$WORK/$name.log" 2>&1 &
+	IOTGT_PID=$!
+	for _ in $(seq 1 60); do grep -q "listening on" "$WORK/$name.log" 2>/dev/null && break; sleep 0.25; done
+	grep -q "listening on" "$WORK/$name.log" || { cat "$WORK/$name.log"; fail "$name never listened"; }
+	log "[tls-spike] $name: iotgt-nvme pid $IOTGT_PID, IOTGT_TLS_SPIKE=$mech${policy:+, policy $policy}"
+}
+iotgt_up()        { iotgt_start iotgt pskcb; }
+iotgt_chello_up() { iotgt_start iotgt_chello chello; }
+iotgt_append_up() { iotgt_start iotgt_append append; }
+iotgt_safe_up()   { iotgt_start iotgt_safe safe; }
+iotgt_hrr_up()    { iotgt_start iotgt_hrr pskcb 20250211; }
+iotgt_nolink_up()       { iotgt_start iotgt_nolink pskcb; }
+iotgt_nolink_down()     { iotgt_down; }
+iotgt_hrr_chello_up()   { iotgt_start iotgt_hrr_chello chello 20250211; }
+iotgt_hrr_chello_down() { iotgt_down; }
+iotgt_down() {
+	[ -z "$IOTGT_PID" ] || { kill "$IOTGT_PID" 2>/dev/null; wait "$IOTGT_PID" 2>/dev/null; } || true
+	IOTGT_PID=""
+}
+iotgt_chello_down() { iotgt_down; }
+iotgt_append_down() { iotgt_down; }
+iotgt_safe_down()   { iotgt_down; }
+iotgt_hrr_down()    { iotgt_down; }
+
+# want_for TARGET CASE WANT: what must happen for this target. The iotgt
+# spike stops after the handshake, so "connected" becomes "handshake"; the
+# HelloRetryRequest target has no AES-128-GCM suite, so a SHA-256 PSK is
+# refused there.
+want_for() {
+	case "$1:$3" in
+	iotgt_nolink:*)      echo refused ;;
+	iotgt_hrr*:connected) case "$2" in sha384) echo handshake ;; *) echo refused ;; esac ;;
+	iotgt*:connected)    echo handshake ;;
+	*)                   echo "$3" ;;
+	esac
+}
 
 # ---- setup ---------------------------------------------------------------
 modprobe nvme-tcp; modprobe nvmet; modprobe nvmet-tcp
@@ -489,11 +561,17 @@ for t in "${TARGETS[@]}"; do
 	"${t}_up"
 	for c in "${cases[@]}"; do
 		IFS='|' read -r name hi mode want <<<"$c"
+		want=$(want_for "$t" "$name" "$want")
 		run_case "$t" "$name" "$hi" "$mode"
 		f="$WORK/$t.$name.txt" status=ok
 		if [ "$want" = connected ]; then
 			grep -q '^connect exit status: 0$' "$f" && grep -q '^namespace appeared: yes$' "$f" &&
 				grep -q '^fio --verify: pass$' "$f" || status=UNEXPECTED
+		elif [ "$want" = handshake ]; then
+			# Both ends must say so: the host's kernel without an error
+			# for queue 0, and s2n in the target.
+			grep -qE '^  nvme nvmeX: queue 0: TLS handshake complete$' "$f" &&
+				grep -q 'tls-spike: handshake complete' "$f" || status=UNEXPECTED
 		else
 			! grep -q '^connect exit status: 0$' "$f" && grep -q '^controller appeared: no$' "$f" || status=UNEXPECTED
 		fi
@@ -528,9 +606,10 @@ log "======== summary ========"
 for t in "${TARGETS[@]}"; do
 	for c in "${cases[@]}"; do
 		name=${c%%|*} f="$WORK/$t.${c%%|*}.txt"
-		log "$(printf '%-6s %-11s status=%-3s ctrl=%-3s ns=%-3s fio=%-4s | %s' "$t" "$name" \
+		log "$(printf '%-16s %-11s status=%-3s ctrl=%-3s ns=%-3s fio=%-4s tls=%-4s | %s' "$t" "$name" \
 			"$(sed -n 's/^connect exit status: //p' "$f")" "$(sed -n 's/^controller appeared: //p' "$f")" \
 			"$(sed -n 's/^namespace appeared: //p' "$f")" "$(sed -n 's/^fio --verify: //p' "$f")" \
+			"$(grep -qE '^  nvme nvmeX: queue 0: TLS handshake complete$' "$f" && echo done || echo -)" \
 			"$(sed -n 's/^connect message: //p' "$f")")"
 	done
 done

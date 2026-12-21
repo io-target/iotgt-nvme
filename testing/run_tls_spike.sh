@@ -9,8 +9,13 @@
 #   TLS_SPIKE_TARGETS=nvmet,iotgt testing/run_tls_spike.sh
 #   TLS_SPIKE_KEEP_PCAP=1 testing/run_tls_spike.sh   # keep the captures too
 #
-# Only kernel nvmet (the reference) is wired up so far, so nothing is built
-# here. A second target goes into TLS_SPIKE_TARGETS; see the guest script.
+# With an iotgt target in TLS_SPIKE_TARGETS the release binary is built
+# first (the `tls` feature, s2n-tls, is on by default). The iotgt targets,
+# one per PSK-selection mechanism: iotgt, iotgt_chello, iotgt_append,
+# iotgt_safe, iotgt_hrr; see the guest script.
+#
+#   TLS_SPIKE_TARGETS=nvmet,iotgt,iotgt_chello,iotgt_append,iotgt_safe,iotgt_hrr \
+#       testing/run_tls_spike.sh
 set -euo pipefail
 
 . "$(dirname "$0")/common/root.sh"
@@ -20,5 +25,12 @@ cd "$(iotgt_top)"
 
 export VMTEST_GUEST_ENV="${VMTEST_GUEST_ENV:+$VMTEST_GUEST_ENV }TLS_SPIKE_TARGETS=${TLS_SPIKE_TARGETS:-nvmet}"
 [ -z "${TLS_SPIKE_KEEP_PCAP:-}" ] || VMTEST_GUEST_ENV="$VMTEST_GUEST_ENV TLS_SPIKE_KEEP_PCAP=1"
+
+case ",${TLS_SPIKE_TARGETS:-nvmet}," in
+*iotgt*)
+	cargo build --release
+	[ -x "$(iotgt_top)/target/release/iotgt-nvme" ] || { echo "FAIL: iotgt-nvme release binary not built"; exit 1; }
+	;;
+esac
 
 exec "$RUN_VM" "$TESTING/vmtest/tls_spike.sh" "$@"

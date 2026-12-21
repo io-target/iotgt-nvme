@@ -69,6 +69,19 @@ impl Transport for TcpTransport {
     ) -> io::Result<(Route, Self::Conn)> {
         let (mut stream, _peer) = raw;
         stream.set_nodelay(true)?;
+        // TLS spike (issue #17): with IOTGT_TLS_SPIKE set the port is
+        // TLS-only. The handshake is the whole deliverable, so the
+        // connection is closed after it; issue #18 switches to kTLS here
+        // and falls through to the ICReq exchange.
+        #[cfg(feature = "tls")]
+        if let Some(mech) = crate::tcp::tls_spike::mechanism() {
+            let session = crate::tcp::tls_spike::accept(&stream, mech).await?;
+            crate::tcp::tls_spike::unread_after_handshake(&stream, &session).await;
+            drop(session);
+            return Err(io::Error::other(
+                "tls-spike: closing after the handshake (kTLS is issue #18)",
+            ));
+        }
         let negotiated = accept_handshake(
             &mut stream,
             cfg.proto.allow_hdgst,

@@ -12,7 +12,10 @@ keywords = ["nvme", "nvme-tcp", "io-uring", "storage", "target"]
 categories = ["network-programming", "asynchronous", "os::linux-apis"]
 
 [features]
-default = ["rdma"]
+default = ["rdma", "tls"]
+# TLS spike (issue #5): the TLS 1.3 PSK handshake through s2n-tls (builds C:
+# s2n and AWS-LC). Needs Rust 1.91.
+tls = ["dep:s2n-tls", "dep:s2n-tls-sys"]
 # NVMe/RDMA transport (RoCE / InfiniBand via ibverbs) on `iotgt::rdma`; needs
 # the system rdma-core and libclang.
 rdma = ["iotgt/rdma", "dep:sideway", "dep:rdma-mummy-sys"]
@@ -63,6 +66,10 @@ zeroize = { version = "1", features = ["serde"] }
 # libclang >= 22, which 0.2.4's (0.66) did not.
 sideway = { version = "=0.4.3", optional = true }
 rdma-mummy-sys = { version = "0.2.6", optional = true }
+# TLS spike: `unstable-ktls` is for the kTLS switch of issue #18; the -sys
+# crate is named for the calls the safe API does not wrap.
+s2n-tls = { version = "0.3.50", optional = true, features = ["unstable-ktls"] }
+s2n-tls-sys = { version = "0.3.50", optional = true, features = ["unstable-ktls"] }
 
 [dev-dependencies]
 iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", default-features = false, features = ["test-helpers"] }
