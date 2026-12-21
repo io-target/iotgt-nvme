@@ -1,0 +1,548 @@
+#!/bin/bash
+# vmtest-desc: TLS spike (issue #5) — the stock Linux host over NVMe/TCP
+#              TLS 1.3 PSK against kernel nvmet, with tlshd started here
+# vmtest-requires: root nvme-cli ktls-utils keyutils fio tcpdump tshark
+#
+# The reference run of the TLS spike: what the stock host sees from kernel
+# nvmet. Later tickets add the spike build of iotgt as a second target and
+# compare (see "Targets" below).
+#
+# Layout. Host and target must not share TLS state, or the failure cases
+# cannot be built on one machine:
+#   - the target lives in a network namespace of its own, reached over a veth
+#     pair. The handshake netlink family is per namespace, so each side gets
+#     its own tlshd;
+#   - the target's tlshd runs in a session keyring of its own. The server
+#     side of tlshd finds the PSK by searching its session keyring for the
+#     identity the client offered, and a tlshd that could see the host's keys
+#     would find them there too;
+#   - the target's keys are in the kernel's `.nvme` keyring (nvmet has no
+#     other choice), the host's keys in a keyring of its own. The host names
+#     its key with `nvme connect --tls --tls-key=<serial>`: nvme-cli 2.16
+#     does not pass `--keyring` on to the kernel.
+#
+# Cases (argument list = only those cases):
+#   sha256       SHA-256 PSK, both sides       -> connects, fio --verify passes
+#   sha384       SHA-384 PSK, both sides       -> connects, fio --verify passes
+#   sha256-auto  plain `--tls`: the kernel finds the key in `.nvme` itself,
+#                as blktests nvme/062 does     -> connects, fio --verify passes
+#   unknown-id   PSK only the host has         -> refused
+#   wrong-key    same identity, different key  -> refused
+#   plaintext    no --tls, port is TLS-only    -> refused
+#
+# For each case the record holds nvme connect's exit status and message,
+# whether the controller and the namespace appeared, the host's and the
+# target's kernel log lines, both tlshd logs, and the handshake as seen on
+# the wire (cipher suites, groups, key shares, alerts). Keys are named by
+# their identity only; the last step greps every recorded file for the key
+# material and fails the run if any of it is found.
+#
+# The namespace is a loop device over a tmpfs file: the guest root has no
+# O_DIRECT.
+set -euo pipefail
+
+. "$(dirname "$0")/../common/vt.sh"
+vt_require_root
+vt_require_cmd nvme tlshd keyctl fio tcpdump tshark nsenter ip
+
+# The guest's --exec shell has no session keyring of its own (it falls back
+# to root's user-session keyring), and in that state a new keyring can be
+# created but not written to: nvme-cli's key insert fails with EACCES. So
+# the whole script runs in a fresh session keyring.
+if [ -z "${TLS_SPIKE_SESSION:-}" ]; then
+	export TLS_SPIKE_SESSION=1
+	exec keyctl session tls-spike "$0" "$@"
+fi
+
+OUTDIR="${VMTEST_DATA_DIR:-/tmp}"
+RESULT="$OUTDIR/tls_spike_result.txt"
+: > "$RESULT"
+log()  { printf '%s\n' "$*" | tee -a "$RESULT"; }
+fail() { log "[tls-spike] RESULT: FAIL ($*)"; exit 1; }
+
+NQN="nqn.2026-12.io.iotgt:tls-spike"
+CFG=/sys/kernel/config/nvmet
+NS=tls-spike-tgt
+HOST_IP=10.99.0.1
+TGT_IP=10.99.0.2
+PORT=4420
+HOST_RING=tls-spike-host
+WORK=$(mktemp -d /tmp/tls-spike.XXXX)
+IFS=', ' read -r -a TARGETS <<<"${TLS_SPIKE_TARGETS:-nvmet}"
+ONLY=("$@")
+
+hostid()  { printf '0a0a0a0a-1111-2222-3333-55555555555%d' "$1"; }
+hostnqn() { printf 'nqn.2014-08.org.nvmexpress:uuid:%s' "$(hostid "$1")"; }
+tgt()     { nsenter --net="/run/netns/$NS" "$@"; }
+
+# name | host index | mode | what must happen
+#   tls: --tls --tls-key=<the host's key>; auto: --tls alone; plain: no TLS
+CASES=(
+	"sha256|0|tls|connected"
+	"sha384|1|tls|connected"
+	"sha256-auto|0|auto|connected"
+	"unknown-id|2|tls|refused"
+	"wrong-key|3|tls|refused"
+	"plaintext|0|plain|refused"
+)
+
+TLSHD_HOST_PID="" TLSHD_TGT_PID="" LOOP="" NVMET_PORTDIR="" TCPDUMP_PID=""
+SECRETS=()	# key material, only ever used by leak_check
+HOSTKEY=()	# HOSTKEY[i]: serial of host i's key in $HOST_RING
+
+# ---- cleanup -----------------------------------------------------------
+nvmet_down() {
+	set +e
+	[ -n "$NVMET_PORTDIR" ] && { rm -f "$NVMET_PORTDIR/subsystems/$NQN"; rmdir "$NVMET_PORTDIR" 2>/dev/null; }
+	NVMET_PORTDIR=""
+	if [ -d "$CFG/subsystems/$NQN" ]; then
+		echo 0 > "$CFG/subsystems/$NQN/namespaces/1/enable" 2>/dev/null
+		rmdir "$CFG/subsystems/$NQN/namespaces/1" 2>/dev/null
+		rmdir "$CFG/subsystems/$NQN" 2>/dev/null
+	fi
+	[ -n "$TLSHD_TGT_PID" ] && { kill "$TLSHD_TGT_PID" 2>/dev/null; wait "$TLSHD_TGT_PID" 2>/dev/null; }
+	TLSHD_TGT_PID=""
+	set -e
+}
+cleanup() {
+	set +e
+	nvme disconnect -n "$NQN" >/dev/null 2>&1
+	[ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null
+	nvmet_down
+	[ -n "$TLSHD_HOST_PID" ] && kill "$TLSHD_HOST_PID" 2>/dev/null
+	[ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
+	ip link del tls-h 2>/dev/null
+	ip netns del "$NS" 2>/dev/null
+	keyctl clear %:.nvme 2>/dev/null
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# ---- tlshd -------------------------------------------------------------
+# /proc/net/netlink: Eth 16 is NETLINK_GENERIC, column 4 the Groups mask.
+# The Pid column is the netlink port id, which libnl does not set to the
+# process id, so the sockets are only counted.
+NL_GROUPS='$2 == 16 && $4 != "00000000" { n++ } END { print n + 0 }'
+# tlshd_start NAME LOGFILE [PREFIX...]: start tlshd, then wait until it is
+# ready. With PREFIX (`tgt`) it runs in the target's namespace and in a new
+# session keyring; without, in this script's session keyring, where it can
+# read the host's keys. Sets TLSHD_PID.
+#
+# Ready means: it has joined the "tlshd" multicast group of the handshake
+# netlink family. Before that the kernel's upcall finds no listener and the
+# connect fails with -ESRCH. tlshd has no readiness notification, but with
+# `-s` it writes to stderr, and the first line it logs after joining the
+# group is "Kernel capabilities: ..." (tlshd_genl_dispatch: add_membership,
+# then tlshd_detect_kernel_caps). That line is the signal waited for here;
+# the group membership is then confirmed in /proc/net/netlink, where the
+# count of generic netlink sockets with a non-zero Groups mask goes up by one.
+tlshd_start() {
+	local name="$1" logf="$2" i before after ses=()
+	shift 2
+	[ $# = 0 ] || ses=(keyctl session "tlshd-$name")
+	before=$("$@" awk "$NL_GROUPS" /proc/net/netlink)
+	cat > "$WORK/tlshd.conf" <<-'CONF'
+	[debug]
+	loglevel=1
+	tls=0
+	nl=0
+
+	[authenticate]
+	CONF
+	: > "$logf"
+	"$@" "${ses[@]}" "$(command -v tlshd)" -s -c "$WORK/tlshd.conf" >"$logf" 2>&1 &
+	TLSHD_PID=$!
+	for i in $(seq 1 100); do
+		kill -0 "$TLSHD_PID" 2>/dev/null || { cat "$logf"; fail "tlshd ($name) exited at startup"; }
+		grep -q 'Kernel capabilities:' "$logf" && break
+		sleep 0.1
+	done
+	grep -q 'Kernel capabilities:' "$logf" || { cat "$logf"; fail "tlshd ($name) not ready after 10 s"; }
+	after=$("$@" awk "$NL_GROUPS" /proc/net/netlink)
+	log "[tls-spike] tlshd ($name) ready after ~$((i * 100)) ms: pid $TLSHD_PID; generic netlink sockets with a group membership in its namespace: $before before, $after after"
+	log "[tls-spike] tlshd ($name): $(grep 'Kernel capabilities:' "$logf" | sed 's/^.*Kernel capabilities:/Kernel capabilities:/')"
+}
+
+# ---- keys --------------------------------------------------------------
+# No key is ever printed: nvme-cli's output is captured, and only the
+# "Inserted TLS key" line and the identity (the key's description) are shown.
+#
+# gen_key RING HOSTIDX HMAC IDVER: a new random PSK for (host, subsystem),
+# inserted into RING. Leaves the interchange key in GENKEY.
+gen_key() {
+	local ring="$1" hi="$2" hmac="$3" ver="$4" out
+	log "[tls-spike] + nvme gen-tls-key --keyring=$ring --hostnqn=<host$hi> --subsysnqn=$NQN --hmac=$hmac --identity=$ver --insert"
+	out=$(nvme gen-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
+		--hmac="$hmac" --identity="$ver" --insert 2>&1) ||
+		fail "gen-tls-key failed for host$hi in $ring: $(grep -v 'NVMeTLSkey-1:' <<<"$out" | tr '\n' ' ')"
+	GENKEY=$(grep -o 'NVMeTLSkey-1:[^[:space:]]*' <<<"$out" | head -1)
+	[ -n "$GENKEY" ] || fail "gen-tls-key printed no interchange key"
+	SECRETS+=("$GENKEY")
+	log "[tls-spike]   $(grep -i 'inserted' <<<"$out" || echo 'no "Inserted" line')"
+	GENSERIAL=$((16#$(sed -n 's/^Inserted TLS key //p' <<<"$out")))
+}
+# put_key RING HOSTIDX IDVER KEY: insert an existing interchange key.
+put_key() {
+	local ring="$1" hi="$2" ver="$3" key="$4" out
+	log "[tls-spike] + nvme check-tls-key --keyring=$ring --hostnqn=<host$hi> --subsysnqn=$NQN --identity=$ver --keydata=<the key above> --insert"
+	out=$(nvme check-tls-key --keyring="$ring" --hostnqn="$(hostnqn "$hi")" --subsysnqn="$NQN" \
+		--identity="$ver" --keydata="$key" --insert 2>&1) || fail "check-tls-key failed for host$hi in $ring"
+	log "[tls-spike]   $(grep -i 'inserted' <<<"$out" || echo 'no "Inserted" line')"
+}
+# ring_list RING-SPEC LABEL: the identities in a keyring, and remember each
+# key's bytes (hex and base64) for leak_check.
+ring_list() {
+	local id desc
+	log "[tls-spike] keyring $2 holds:"
+	for id in $(keyctl rlist "$1"); do
+		desc=$(keyctl rdescribe "$id")
+		log "    $(printf '%08x' "$id")  ${desc%%;*}  ${desc##*;}"
+		SECRETS+=("$(keyctl pipe "$id" | xxd -p -c 256)" "$(keyctl pipe "$id" | base64 -w0)")
+	done
+}
+leak_check() {
+	local s f n=0
+	for f in "$RESULT" "$WORK"/*.log "$WORK"/*.out "$WORK"/*.txt "$WORK"/*.kmsg; do
+		[ -f "$f" ] || continue
+		n=$((n + 1))
+		for s in "${SECRETS[@]}"; do
+			[ ${#s} -ge 32 ] || continue
+			! grep -qF -- "$s" "$f" || fail "key material found in $(basename "$f")"
+		done
+	done
+	dmesg > "$WORK/dmesg.all"
+	for s in "${SECRETS[@]}"; do
+		[ ${#s} -ge 32 ] || continue
+		! grep -qF -- "$s" "$WORK/dmesg.all" || fail "key material found in the kernel log"
+	done
+	log "[tls-spike] leak check: ${#SECRETS[@]} key strings (interchange, raw hex, raw base64) searched in $n recorded files and the kernel log: none found"
+}
+
+# ---- host-side observation ----------------------------------------------
+nvme_ctrl() {	# controller name (nvmeN) for $NQN, if any
+	local d
+	for d in /sys/class/nvme/nvme*; do
+		[ -e "$d/subsysnqn" ] && [ "$(cat "$d/subsysnqn")" = "$NQN" ] && { basename "$d"; return 0; }
+	done
+	return 1
+}
+# kmsg_section TAG MARKER: the kernel log after the line "TAG MARKER", up to
+# the next line that starts with "TAG ".
+kmsg_section() {
+	dmesg -t | awk -v start="$1 $2" -v pfx="$1 " '
+		on && index($0, pfx) == 1 { on = 0; seen = 1 }
+		!seen && $0 == start { on = 1; next }
+		on'
+}
+# Normalized so two targets can be compared: controller number and key
+# serials differ from run to run.
+norm() { sed -E 's/nvme[0-9]+(n[0-9]+)?/nvmeX\1/g; s/key(id)? [0-9a-f]{6,8}/key <serial>/g; s/PSK [0-9a-f]{6,8}/PSK <serial>/g'; }
+
+capture_start() {
+	rm -f "$WORK/case.pcap"
+	# -c: the first packets hold every handshake; fio's data is not needed.
+	tcpdump -Z root -i tls-h -U -c 400 -w "$WORK/case.pcap" "tcp port $PORT" >"$WORK/tcpdump.err" 2>&1 &
+	TCPDUMP_PID=$!
+	for _ in $(seq 1 50); do grep -q 'listening on' "$WORK/tcpdump.err" && break; sleep 0.1; done
+}
+capture_stop() {
+	sleep 0.5
+	kill "$TCPDUMP_PID" 2>/dev/null || true
+	wait "$TCPDUMP_PID" 2>/dev/null || true
+	TCPDUMP_PID=""
+	# TLS_SPIKE_KEEP_PCAP=1 keeps the capture (handshakes and encrypted
+	# records; no key log is ever written) beside the result file.
+	[ -z "${TLS_SPIKE_KEEP_PCAP:-}" ] || cp "$WORK/case.pcap" "$OUTDIR/tls_spike_$1.pcap" 2>/dev/null || true
+}
+# wire_summary: the first ClientHello and its answer, and every cleartext
+# alert. Only public handshake fields; a TLS 1.3 alert sent after the
+# ServerHello is encrypted and shows up as application data.
+wire_summary() {
+	local ts=(tshark -r "$WORK/case.pcap" -d "tcp.port==$PORT,tls" -o tcp.desegment_tcp_streams:TRUE)
+	[ -s "$WORK/case.pcap" ] || { echo "  (no capture)"; return 0; }
+	echo "  TLS ClientHellos: $("${ts[@]}" -Y 'tls.handshake.type == 1' 2>/dev/null | wc -l), ServerHellos: $("${ts[@]}" -Y 'tls.handshake.type == 2' 2>/dev/null | wc -l)"
+	# GnuTLS shuffles the extension order, so the types are sorted; the
+	# groups are printed in hex, in the order offered.
+	"${ts[@]}" -Y 'tls.handshake.type == 1' -T fields -E separator='|' -E aggregator=' ' \
+		-e tls.handshake.ciphersuite -e tls.handshake.extensions_supported_group \
+		-e tls.handshake.extensions_key_share_group -e tls.extension.psk_ke_mode \
+		-e tls.handshake.extensions.supported_version -e tls.handshake.extension.type \
+		-e tls.handshake.extensions.psk.identities.length 2>/dev/null |
+		awk -F'|' '{
+			n = split($3, g, " "); ks = ""
+			for (i = 1; i <= n; i++) ks = ks sprintf("%s0x%04x", i > 1 ? " " : "", g[i])
+			n = split($6, e, " "); ex = ""
+			for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (e[j] + 0 < e[i] + 0) { x = e[i]; e[i] = e[j]; e[j] = x }
+			for (i = 1; i <= n; i++) ex = ex (i > 1 ? " " : "") e[i]
+			print "  ClientHello cipher suites: " $1; print "  ClientHello supported_groups: " $2
+			print "  ClientHello key_share groups: " ks; print "  ClientHello psk_key_exchange_modes: " $4
+			print "  ClientHello supported_versions: " $5; print "  ClientHello extension types (sorted): " ex
+			print "  ClientHello pre_shared_key identities length: " $7 " bytes"
+		}' | sort | uniq -c | sed -E 's/^ *([0-9]+) (.*)$/\2  (x\1)/'
+	"${ts[@]}" -Y 'tls.handshake.type == 2' -T fields -E separator='|' -E aggregator=' ' \
+		-e tls.handshake.ciphersuite -e tls.handshake.extensions_key_share_group \
+		-e tls.handshake.extensions_key_share_selected_group \
+		-e tls.handshake.extensions.psk.identity.selected -e _ws.col.Info 2>/dev/null |
+		awk -F'|' '{ printf "  ServerHello: cipher suite %s, key_share group %s, HelloRetryRequest selected group %s, selected PSK index %s  [%s]\n",
+			$1, ($2 == "" ? "-" : sprintf("0x%04x", $2)), ($3 == "" ? "-" : sprintf("0x%04x", $3)), ($4 == "" ? "-" : $4), $5 }' |
+		sort | uniq -c | sed -E 's/^ *([0-9]+) (.*)$/\2  (x\1)/'
+	"${ts[@]}" -Y 'tls.alert_message' -T fields -E separator='|' \
+		-e ip.src -e tls.alert_message.level -e tls.alert_message.desc 2>/dev/null | sort | uniq -c |
+		awk '{ split($2, f, "|"); print "  cleartext alert x" $1 ": from " f[1] " level " f[2] " description " f[3] }'
+	# The first frames that carry data or end the connection, as tshark names
+	# them (qid 0's connection is the first in the capture).
+	echo "  first frames of the first connection:"
+	"${ts[@]}" -Y 'tcp.stream == 0 && (tcp.len > 0 || tcp.flags.fin == 1 || tcp.flags.reset == 1)' \
+		-T fields -E separator='|' -e ip.src -e tcp.len -e _ws.col.Protocol -e _ws.col.Info 2>/dev/null | head -8 |
+		awk -F'|' -v h="$HOST_IP" '{ sub(/ Seq=.*/, "", $4); printf "    %s len %s: %s %s\n", ($1 == h ? "host  " : "target"), $2, $3, $4 }'
+	echo "  TCP: $("${ts[@]}" -Y 'tcp.flags.reset == 1' 2>/dev/null | wc -l) RST, $("${ts[@]}" -Y 'tcp.flags.fin == 1' 2>/dev/null | wc -l) FIN segments in the capture"
+}
+
+fio_verify() {
+	fio --name=verify --filename="$1" --rw=write --bsrange=4k-128k --iodepth=16 --numjobs=2 \
+		--ioengine=io_uring --direct=1 --size=16m --offset_increment=16m \
+		--verify=crc32c --verify_fatal=1 --verify_backlog=64 --group_reporting \
+		>"$WORK/fio.out" 2>&1
+}
+
+# run_case TARGET NAME HOSTIDX MODE: one connect. Writes the full record to
+# $WORK/<target>.<name>.txt and the comparable part to .cmp.
+run_case() {
+	local t="$1" name="$2" hi="$3" mode="$4"
+	local out="$WORK/$t.$name.txt" tag="tls-spike-$t-$name" rc ctrl=no ns=no fio=- cname="" dev="" sysfs="-"
+	local args=() hoff toff t0 t1
+	[ "$mode" = tls ] && args+=(--tls --tls-key="${HOSTKEY[$hi]}")
+	[ "$mode" = auto ] && args+=(--tls)
+	hoff=$(stat -c %s "$WORK/tlshd-host.log")
+	toff=0; [ -f "$WORK/tlshd-$t.log" ] && toff=$(stat -c %s "$WORK/tlshd-$t.log")
+	capture_start
+	echo "$tag begin" > /dev/kmsg
+	t0=$(date +%s.%N)
+	set +e
+	timeout 90 nvme connect -vvv -t tcp -a "$TGT_IP" -s "$PORT" -n "$NQN" -i 4 \
+		--hostnqn="$(hostnqn "$hi")" --hostid="$(hostid "$hi")" "${args[@]}" \
+		>"$WORK/connect.out" 2>&1
+	rc=$?
+	set -e
+	t1=$(date +%s.%N)
+	sleep 1
+	if cname=$(nvme_ctrl); then
+		ctrl=yes
+		sysfs="tls_mode=$(cat "/sys/class/nvme/$cname/tls_mode" 2>/dev/null || echo absent)"
+		sysfs+=", tls_key $([ -n "$(cat "/sys/class/nvme/$cname/tls_key" 2>/dev/null)" ] && echo set || echo absent)"
+		sysfs+=", state=$(cat "/sys/class/nvme/$cname/state" 2>/dev/null)"
+		for _ in $(seq 1 20); do
+			dev=$(ls "/sys/class/nvme/$cname" 2>/dev/null | grep -E "^nvme[0-9]+(c[0-9]+)?n[0-9]+$" | head -1 || true)
+			[ -n "$dev" ] && break
+			sleep 0.5
+		done
+		# nvme0c0n1 (multipath path node) -> the nvme0n1 block device
+		dev=$(sed -E 's/c[0-9]+n/n/' <<<"$dev")
+		if [ -n "$dev" ] && [ -b "/dev/$dev" ]; then
+			ns=yes
+			if fio_verify "/dev/$dev"; then fio=pass; else fio=FAIL; fi
+		fi
+	fi
+	nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
+	for _ in $(seq 1 40); do nvme_ctrl >/dev/null || break; sleep 0.25; done
+	nvme_ctrl >/dev/null && fail "$t $name: controller did not go away"
+	echo "$tag end" > /dev/kmsg
+	capture_stop "$t-$name"
+	kmsg_section "$tag" begin > "$WORK/$t.$name.kmsg"
+	{
+		echo "connect exit status: $rc"
+		# -vvv adds the option string given to the kernel and the errno text.
+		echo "connect options: $(sed -n "s/^connect ctrl, '\\(.*\\)'\$/\\1/p" "$WORK/connect.out" | sed -E 's/tls_key=0x[0-9a-f]+/tls_key=<serial>/')"
+		echo "connect message: $(grep -vE "^(kernel supports|connect ctrl, ')" "$WORK/connect.out" | tr '\n' ' ' | norm)"
+		echo "controller appeared: $ctrl"
+		echo "controller sysfs: $sysfs"
+		echo "namespace appeared: $ns"
+		echo "fio --verify: $fio"
+		echo "host kernel log:"
+		grep -E '^(nvme nvme[0-9]+|nvme_tcp|nvme|nvme_fabrics|nvme_keyring): ' "$WORK/$t.$name.kmsg" | norm | sed 's/^/  /' || true
+	} > "$out.cmp"
+	{
+		cat "$out.cmp"
+		echo "connect took: $(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f s", b - a }')"
+		# From the kernel log's timestamps: "start TLS" to "handshake done".
+		echo "queue 0 handshake took: $(dmesg | awk -v start="$tag begin" '
+			index($0, start) { on = 1 }
+			on && /queue 0: start TLS/ && !a { a = $0; sub(/^\[ */, "", a); sub(/\].*/, "", a) }
+			on && a && /nvme nvme[0-9]+: queue 0: TLS handshake done/ && !b { b = $0; sub(/^\[ */, "", b); sub(/\].*/, "", b) }
+			END { if (a && b) printf "%.0f ms", (b - a) * 1000; else print "-" }')"
+		echo "target kernel log:"
+		grep -E '^nvmet' "$WORK/$t.$name.kmsg" | norm | sort | uniq -c | sed 's/^ */  x/' || true
+		echo "other kernel log lines:"
+		grep -vE '^(nvmet|(nvme nvme[0-9]+|nvme_tcp|nvme|nvme_fabrics|nvme_keyring): )' "$WORK/$t.$name.kmsg" | norm | sort | uniq -c | sed 's/^ */  x/' || true
+		echo "host tlshd log:"
+		tail -c "+$((hoff + 1))" "$WORK/tlshd-host.log" | sed -E 's/^tlshd\[[0-9]+\]: //' | sort | uniq -c | sed 's/^ */  x/'
+		if [ -f "$WORK/tlshd-$t.log" ]; then
+			echo "target tlshd log:"
+			tail -c "+$((toff + 1))" "$WORK/tlshd-$t.log" | sed -E 's/^tlshd\[[0-9]+\]: //' | sort | uniq -c | sed 's/^ */  x/'
+		fi
+		echo "on the wire:"
+		wire_summary
+	} > "$out"
+}
+
+# ---- Targets -------------------------------------------------------------
+# A target is a pair of functions, <name>_up and <name>_down. <name>_up must
+# leave a TLS-only NVMe/TCP listener for $NQN on $TGT_IP:$PORT inside the
+# namespace $NS (run it with `tgt ...`), backed by $LOOP, with its PSKs taken
+# from the `.nvme` keyring. A target that needs a tlshd of its own starts it
+# with `tlshd_start <name> "$WORK/tlshd-<name>.log" tgt`.
+
+# Kernel nvmet: tsas tls1.3 turns treq into "required", so the port is
+# TLS-only. The listener socket is created in the namespace of the process
+# that writes the subsystem symlink.
+nvmet_up() {
+	local sub="$CFG/subsystems/$NQN" id
+	tlshd_start nvmet "$WORK/tlshd-nvmet.log" tgt
+	TLSHD_TGT_PID=$TLSHD_PID
+	mkdir "$sub"
+	echo 1 > "$sub/attr_allow_any_host"
+	mkdir "$sub/namespaces/1"
+	echo -n "$LOOP" > "$sub/namespaces/1/device_path"
+	echo 1 > "$sub/namespaces/1/enable"
+	for id in $(seq 1 99); do [ -e "$CFG/ports/$id" ] || { NVMET_PORTDIR="$CFG/ports/$id"; break; }; done
+	mkdir "$NVMET_PORTDIR"
+	echo tcp > "$NVMET_PORTDIR/addr_trtype"		# first: it clears tsas
+	echo ipv4 > "$NVMET_PORTDIR/addr_adrfam"
+	echo "$TGT_IP" > "$NVMET_PORTDIR/addr_traddr"
+	echo "$PORT" > "$NVMET_PORTDIR/addr_trsvcid"
+	echo tls1.3 > "$NVMET_PORTDIR/addr_tsas"
+	tgt ln -s "$sub" "$NVMET_PORTDIR/subsystems/$NQN"
+	log "[tls-spike] nvmet port: tsas=$(cat "$NVMET_PORTDIR/addr_tsas") treq=$(cat "$NVMET_PORTDIR/addr_treq")"
+}
+
+# The spike build of iotgt: added by the ticket that builds it.
+iotgt_up()   { fail "target iotgt is not wired up yet (TLS spike follow-up ticket)"; }
+iotgt_down() { :; }
+
+# ---- setup ---------------------------------------------------------------
+modprobe nvme-tcp; modprobe nvmet; modprobe nvmet-tcp
+modprobe loop 2>/dev/null || fail "no loop device support (CONFIG_BLK_DEV_LOOP)"
+[ -e /sys/kernel/config/nvmet ] || mount -t configfs none /sys/kernel/config
+keyctl describe %:.nvme >/dev/null 2>&1 || fail "no .nvme keyring (CONFIG_NVME_KEYRING)"
+log "[tls-spike] guest kernel $(uname -r); $(nvme version | head -1); $(tlshd --version 2>&1 | head -1); $(rpm -q gnutls 2>/dev/null || echo 'gnutls ?')"
+log "[tls-spike] pid 1 is $(cat /proc/1/comm); systemd state: $(systemctl is-system-running 2>&1 | head -1 || true); tlshd unit: $(systemctl is-active tlshd 2>&1 | head -1 || true)"
+log "[tls-spike] nvme_tcp.tls_handshake_timeout=$(cat /sys/module/nvme_tcp/parameters/tls_handshake_timeout) s"
+
+# The handshake status values are only at debug level in both drivers.
+DD=/proc/dynamic_debug/control
+if [ -w "$DD" ]; then
+	for f in nvme_tcp_tls_done nvme_tcp_start_tls nvmet_tcp_tls_handshake_done nvmet_tcp_tls_handshake nvmet_tcp_tls_key_lookup; do
+		echo "func $f +p" > "$DD" 2>/dev/null || true
+	done
+else
+	log "[tls-spike] note: no dynamic debug, the handshake status lines will be missing"
+fi
+
+ip netns add "$NS"
+ip link add tls-h type veth peer name tls-t netns "$NS"
+ip addr add "$HOST_IP/24" dev tls-h
+ip link set tls-h up
+tgt ip addr add "$TGT_IP/24" dev tls-t
+tgt ip link set tls-t up
+tgt ip link set lo up
+for _ in $(seq 1 30); do ping -c1 -W1 "$TGT_IP" >/dev/null 2>&1 && break; sleep 0.2; done
+ping -c1 -W1 "$TGT_IP" >/dev/null 2>&1 || fail "no route to the target namespace"
+
+truncate -s 64M "$WORK/ns.img"
+LOOP=$(losetup -f --show "$WORK/ns.img")
+
+tlshd_start host "$WORK/tlshd-host.log"
+TLSHD_HOST_PID=$TLSHD_PID
+log "[tls-spike] tlshd priority strings (from its debug log):"
+grep -i 'priority string' "$WORK/tlshd-host.log" | sed -E 's/^tlshd\[[0-9]+\]: //; s/^/    /' | tee -a "$RESULT"
+
+# Keys. The host's keyring is created in this script's session keyring and
+# named to nvme-cli by its name (a decimal serial is not accepted by
+# gen-tls-key: "Failed to insert key, error 126").
+keyctl clear %:.nvme
+keyctl newring "$HOST_RING" @s >/dev/null
+gen_key "$HOST_RING" 0 1 1; HOSTKEY[0]=$GENSERIAL		# sha256: both sides
+put_key .nvme 0 1 "$GENKEY"
+gen_key "$HOST_RING" 1 2 1; HOSTKEY[1]=$GENSERIAL		# sha384: both sides
+put_key .nvme 1 1 "$GENKEY"
+gen_key "$HOST_RING" 2 1 1; HOSTKEY[2]=$GENSERIAL		# unknown-id: host only
+# wrong-key: identity version 0 carries no digest of the key, so two
+# different keys get the same identity.
+gen_key "$HOST_RING" 3 1 0; HOSTKEY[3]=$GENSERIAL
+gen_key .nvme 3 1 0
+unset GENKEY
+ring_list "%:$HOST_RING" "$HOST_RING (host)"
+ring_list %:.nvme ".nvme (target)"
+
+# ---- run -------------------------------------------------------------------
+FAILED=0
+cases=()
+for c in "${CASES[@]}"; do
+	[ ${#ONLY[@]} = 0 ] || [[ " ${ONLY[*]} " == *" ${c%%|*} "* ]] && cases+=("$c")
+done
+[ ${#cases[@]} -gt 0 ] || fail "no case matches: ${ONLY[*]}"
+
+for t in "${TARGETS[@]}"; do
+	declare -F "${t}_up" >/dev/null || fail "unknown target: $t"
+	log ""
+	log "======== target: $t ========"
+	"${t}_up"
+	for c in "${cases[@]}"; do
+		IFS='|' read -r name hi mode want <<<"$c"
+		run_case "$t" "$name" "$hi" "$mode"
+		f="$WORK/$t.$name.txt" status=ok
+		if [ "$want" = connected ]; then
+			grep -q '^connect exit status: 0$' "$f" && grep -q '^namespace appeared: yes$' "$f" &&
+				grep -q '^fio --verify: pass$' "$f" || status=UNEXPECTED
+		else
+			! grep -q '^connect exit status: 0$' "$f" && grep -q '^controller appeared: no$' "$f" || status=UNEXPECTED
+		fi
+		[ "$status" = ok ] || FAILED=1
+		log ""
+		log "---- $t / $name (host$hi, $mode; expected: $want) -> $status"
+		sed 's/^/  /' "$f" | tee -a "$RESULT"
+		[ "$status" = ok ] || [ ! -s "$WORK/fio.out" ] || tail -20 "$WORK/fio.out" | tee -a "$RESULT"
+	done
+	"${t}_down"
+done
+
+# With a second target: what the host saw, side by side. A difference is a
+# finding to write down, not a failure of the run.
+if [ ${#TARGETS[@]} -gt 1 ]; then
+	log ""
+	log "======== ${TARGETS[0]} against ${TARGETS[1]} ========"
+	for c in "${cases[@]}"; do
+		name=${c%%|*}
+		a="$WORK/${TARGETS[0]}.$name.txt.cmp" b="$WORK/${TARGETS[1]}.$name.txt.cmp"
+		if cmp -s "$a" "$b"; then
+			log "[tls-spike] $name: the host saw the same"
+		else
+			log "[tls-spike] $name: DIFFERENCE"
+			diff -u --label "${TARGETS[0]}" --label "${TARGETS[1]}" "$a" "$b" | sed 's/^/  /' | tee -a "$RESULT" || true
+		fi
+	done
+fi
+
+log ""
+log "======== summary ========"
+for t in "${TARGETS[@]}"; do
+	for c in "${cases[@]}"; do
+		name=${c%%|*} f="$WORK/$t.${c%%|*}.txt"
+		log "$(printf '%-6s %-11s status=%-3s ctrl=%-3s ns=%-3s fio=%-4s | %s' "$t" "$name" \
+			"$(sed -n 's/^connect exit status: //p' "$f")" "$(sed -n 's/^controller appeared: //p' "$f")" \
+			"$(sed -n 's/^namespace appeared: //p' "$f")" "$(sed -n 's/^fio --verify: //p' "$f")" \
+			"$(sed -n 's/^connect message: //p' "$f")")"
+	done
+done
+leak_check
+
+if [ "$FAILED" = 0 ]; then
+	if [ ${#ONLY[@]} = 0 ]; then
+		log "[tls-spike] RESULT: PASS"
+	else
+		log "[tls-spike] RESULT: PASS (only: ${ONLY[*]})"
+	fi
+else
+	log "[tls-spike] RESULT: FAIL (a case did not end as expected, see above)"
+	exit 1
+fi
