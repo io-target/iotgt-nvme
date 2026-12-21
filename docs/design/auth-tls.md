@@ -6,6 +6,14 @@ sub-issues #3 to #7 (issue #2, failing closed, is done). The facts this
 design rests on are in [auth-tls-research.md](auth-tls-research.md),
 cited here as "research §N" or by finding id (auth-08, tls-15, ...).
 
+The issue #5 spike has run. Its decision record,
+[auth-tls-spike.md](auth-tls-spike.md), keeps s2n-tls, answers the
+TLS questions of section 8, and lists what this design got wrong or
+left out for TLS
+([record §6](auth-tls-spike.md#6-what-the-design-got-wrong-or-left-out)).
+This design is not rewritten: where the spike corrects it, a line
+starting "Spike:" points at the record. Issue #6 is built from both.
+
 ## 1. Intent
 
 iotgt mirrors kernel nvmet, and DH-HMAC-CHAP and TLS are the largest
@@ -94,6 +102,9 @@ Known limits, shared with kernel nvmet:
   process with fsuid 0. No capability overrides that, and nobody can
   change the keyring's permissions (`drivers/nvme/common/keyring.c:260-264`,
   `security/keys/key.c:1007-1017`, `security/keys/permission.c:54,82`).
+  Spike: uid 0 alone is not enough. The process must also possess the
+  keyring, by linking it into its process keyring
+  ([record 3.10](auth-tls-spike.md#310-the-psk-from-the-keyring)).
 
 ## 4. Approaches considered
 
@@ -110,6 +121,12 @@ If the issue #5 spike finds s2n-tls unusable, the fallback is the
 openssl crate with hand-written FFI for the SHA-384 PSK callback and
 kTLS installed from the keylog secrets. The spike's decision record
 must say so before any TLS code lands.
+
+Spike: s2n-tls stays ([record §1](auth-tls-spike.md#1-verdict)). The
+"Against" cell above understates one point: in a vendored build the
+safe `s2n-tls` crate cannot do the kTLS switch at all, so the whole
+connection goes through `s2n-tls-sys`
+([record 3.2](auth-tls-spike.md#32-the-ktls-switch)).
 
 ### Record layer (decided by the user: kTLS only)
 
@@ -138,6 +155,10 @@ must say so before any TLS code lands.
   (`nvme gen-tls-key --insert --keyring <name>`). Either way iotgt
   reads the exact bytes nvme-cli derived, so it never reimplements
   nvme-cli's key derivation (research open question 18).
+  Spike: this works, but not as one command run by the admin. The
+  keyring must hang under that user's user keyring, and nvme-cli must
+  run as that user in a session keyring that holds it
+  ([record 3.11](auth-tls-spike.md#311-a-non-root-target)).
 - C. PSKs in the config file: iotgt would have to reproduce nvme-cli's
   derivation exactly, and the file's permissions would be the only
   protection.
@@ -260,9 +281,17 @@ RDMA ports keep their current checks: their `tsas` is a QP type, and
 - `--tls-keyring <NAME>`, default `.nvme`: the keyring searched for
   `psk` keys. It is found by description, as libnvme's
   `nvme_lookup_keyring` does.
+  Spike: that lookup fails for a non-root target in a private session
+  keyring, and for root the keyring must also be linked into the
+  process keyring
+  ([record 3.10](auth-tls-spike.md#310-the-psk-from-the-keyring),
+  [3.11](auth-tls-spike.md#311-a-non-root-target)).
 - `--send-zc` does not apply to TLS connections. They use plain sends,
   and startup logs that once when a TLS port and `--send-zc` are both
   configured.
+  Spike: confirmed, and it must be done per connection: with zero-copy
+  send left on, the connect works and the first large read drops the
+  connection ([record 3.5](auth-tls-spike.md#35-zero-copy)).
 
 ### 6.2 Startup checks
 
@@ -278,6 +307,10 @@ Before serving, with a message that says what to fix:
 
 No check needs any PSK to exist yet. Keys are looked up per handshake,
 so an admin can add hosts without restarting iotgt.
+
+Spike: checks 2 and 3 must also cover the kernel modules a non-root
+target cannot load itself, `tls` and `nvme-keyring`
+([record 6.2](auth-tls-spike.md#62-left-out)).
 
 ### 6.3 TLS accept path (control thread)
 
@@ -303,6 +336,18 @@ tls(stream):
   -> today's accept_handshake and read_connect, now over kTLS
   QueueConn carries the identity's hostnqn to the queue
 ```
+
+Spike: four corrections to this path
+([record §6](auth-tls-spike.md#6-what-the-design-got-wrong-or-left-out)).
+The 8-byte check is needed on a TLS-only port too, before s2n sees the
+socket ([record 3.9](auth-tls-spike.md#39-plaintext-detection-by-the-first-8-bytes)).
+The s2n connection is owned through `s2n-tls-sys`, not the safe crate
+([record 3.2](auth-tls-spike.md#32-the-ktls-switch)). s2n's blinding
+must be set to self-service, and a failed handshake must be closed at
+once and without an alert, or the host sees a different error than
+from nvmet
+([record 3.7](auth-tls-spike.md#37-handshake-time-and-deadline),
+[4.4](auth-tls-spike.md#44-differences)).
 
 The identity check happens when the Connect runs
 (`fabrics_exec::connect`, on the admin and IO queues alike). A
@@ -337,6 +382,14 @@ and send paths work on a kTLS socket as on TCP. A non-data record makes
 the receive fail with -EIO (tls-15), and the existing error path tears
 the connection down. The log line for that error says it may be a TLS
 alert or KeyUpdate. Teardown sends no close_notify.
+
+Spike: confirmed, with three additions. The connection's zero-copy
+send flag must be off ([record 3.5](auth-tls-spike.md#35-zero-copy)).
+-EPIPE at the host's disconnect is normal on kTLS and is not an error
+([record 3.3](auth-tls-spike.md#33-receive-on-the-queue-thread)). The
+`TLS_RX_EXPECT_NO_PAD` socket option saves a copy per record in the
+kernel ([record 3.5](auth-tls-spike.md#35-zero-copy)). For the -EIO,
+see [record 3.4](auth-tls-spike.md#34-non-data-records).
 
 ### 6.5 Discovery log
 
@@ -476,6 +529,9 @@ does not exist on RDMA.
 - **tlshd in the guest:** guest tests start tlshd themselves and wait
   until it is ready (research open questions 15 and 16). The dev box's
   tlshd service is disabled.
+  Spike: the recipe is in [record 3.6](auth-tls-spike.md#36-tlshd), and
+  what else the tests need in
+  [record 6.3](auth-tls-spike.md#63-for-issue-6s-tests).
 - **Non-root keyring:** run iotgt as an ordinary user with
   `--tls-keyring` pointing at that user's keyring, with keys inserted by
   nvme-cli. This confirms option B works end to end.
@@ -486,7 +542,7 @@ does not exist on RDMA.
 |---|---|
 | issue #3 | done: codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`. It refused `ctrl_key` and the FFDHE groups, which issue #4 then added |
 | issue #4 | done: FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP`. The exchange on IO queues was left out: hosts from 6.16 do not run it there, and older ones only log a warning per IO queue (5.3) |
-| issue #5 | spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
+| issue #5 | done, see [auth-tls-spike.md](auth-tls-spike.md): s2n-tls stays. It was a spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
 | issue #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
 | issue #7 | secure concatenation |
 
@@ -506,9 +562,18 @@ issue #6) can proceed in parallel. Issue #7 needs both.
 - How s2n-tls picks the PSK by the offered identity: a client-hello
   callback, a PSK selection callback, or appending candidates. The
   spike shows which works.
+  Spike: all three work; use the PSK selection callback
+  ([record 3.1](auth-tls-spike.md#31-psk-selection)).
 - How the handshake drives s2n on a non-blocking socket with Tokio
   readiness, and the exact deadlines (match nvmet's values).
+  Spike: `s2n_negotiate()` inside `TcpStream::try_io()` on the fd s2n
+  was given, with a 10 s deadline
+  ([record 3.2](auth-tls-spike.md#32-the-ktls-switch),
+  [3.7](auth-tls-spike.md#37-handshake-time-and-deadline)).
 - How to probe kTLS at startup.
+  Spike: not built, but the loopback probe of 6.2 also catches a
+  missing `tls` module
+  ([record 6.2](auth-tls-spike.md#62-left-out)).
 - Module and type names, error texts, log levels.
 - Where the authentication timer lives, and whether FFDHE work leaves
   the admin thread (6.6).
@@ -518,20 +583,29 @@ issue #6) can proceed in parallel. Issue #7 needs both.
 
 ## 8. Research questions still open
 
-These get settled inside the issues named:
+These get settled inside the issues named. "Answered" means the issue
+#5 spike answered it; the link goes to the section of its decision
+record, [auth-tls-spike.md](auth-tls-spike.md), that holds the answer
+and its evidence.
 
 | Question (research §7) | Settled in |
 |---|---|
 | 4: transport data paths for AUTH_SEND | settled in issue #3 (research §7) |
 | 5: ATR and ASCR bit positions | ATR settled in issue #3 (research §7); ASCR belongs to issue #7 |
 | 9: blktests nvme/044 invalid ctrl key | settled in issue #4 (research §7) |
-| 15, 16: tlshd readiness and systemd in the guest | issue #5 |
-| 17: cipher suites tlshd offers | issue #5 |
+| 12: bytes the TLS library read past the handshake, sequence numbers at hand-off | answered: s2n-tls holds none ([record 3.2](auth-tls-spike.md#32-the-ktls-switch)) |
+| 13: a non-data record on a provided-buffer receive | answered: -EIO, fatal ([record 3.4](auth-tls-spike.md#34-non-data-records)) |
+| 14: zero-copy send with TLS device offload | open: not looked at by the spike ([record §7](auth-tls-spike.md#7-not-answered-not-run)) |
+| 15, 16: tlshd readiness and systemd in the guest | answered: wait for tlshd's `Kernel capabilities:` log line; the guest has no systemd ([record 3.6](auth-tls-spike.md#36-tlshd)) |
+| 17: cipher suites tlshd offers | answered ([record 3.6](auth-tls-spike.md#36-tlshd)) |
 | 21, 22: nvmet alert parsing and stalls | moot: non-data records end the connection |
-| 23, 24: what the host sees on TLS failures | issue #5 spike (failure paths), then issue #6 tests |
-| 26: GnuTLS key_share and HelloRetryRequest | issue #5 |
+| 23, 24: what the host sees on TLS failures | answered: -110 for an unknown identity or a wrong key, -104 at once for a plaintext host, the same from nvmet and the spike ([record 4.2](auth-tls-spike.md#42-failure-cases)); then issue #6 tests |
+| 26: GnuTLS key_share and HelloRetryRequest | answered: key shares for X25519MLKEM768 and secp256r1; no HelloRetryRequest occurs, and tlshd accepts one ([record 3.6](auth-tls-spike.md#36-tlshd)) |
 | 27: no ATR on the concatenation TLS reconnect | issue #7 |
 
 Settled by this design: 1 (5.3), 2 (5.2), 3 (5.3), 8 (5.3), 18 (the
-keyring holds what nvme-cli derived), 19 (5.3), 20 (5.3), 25 (s2n-tls
-chosen).
+keyring holds what nvme-cli derived; the spike confirmed it by a run,
+[record 3.10](auth-tls-spike.md#310-the-psk-from-the-keyring)), 19
+(5.3), 20 (5.3; the spike ran both behaviours,
+[record 3.9](auth-tls-spike.md#39-plaintext-detection-by-the-first-8-bytes)),
+25 (s2n-tls chosen, and kept by the spike).
