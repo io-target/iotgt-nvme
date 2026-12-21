@@ -78,9 +78,11 @@ pub struct AdminState<B> {
     /// failed: the liveness tick slows to its ceiling (see
     /// [`ConnCtx::liveness_interval`]).
     pub(crate) connect_ran: Cell<bool>,
-    /// Pending async events (result dwords) and the wakers of parked
-    /// AER futures.
+    /// Pending async events (result dwords).
     pub events: RefCell<std::collections::VecDeque<u32>>,
+    /// The wakers of parked AER futures, woken by an event and at close.
+    /// A command awaiting a DH job parks its waker here too, for the wake
+    /// at close.
     pub aer_wakers: RefCell<Vec<std::task::Waker>>,
     /// Async event configuration (Set Features AEC).
     pub aec: Cell<u32>,

@@ -462,7 +462,7 @@ fn ffdhe_work_does_not_hold_up_other_controllers() {
 #[test]
 fn disconnect_during_dh_work_leaves_the_target_serving() {
     // Review Focus 2: a host that leaves while its DH work runs. Its
-    // controller is torn down once the job is done, the late result is
+    // controller is torn down without waiting for the job, the result is
     // dropped, and the next host authenticates.
     const SLOW_HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-555555555555";
     let host = |group| {
