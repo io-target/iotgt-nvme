@@ -3,12 +3,13 @@
 //! The admin thread serves every controller's admin queue, so a job that
 //! takes milliseconds (an FFDHE exponentiation) must not run on it. [`run`]
 //! hands the job to a small pool of helper threads and awaits the result on
-//! the caller's io_uring through a mailbox. The pool holds a bounded number
-//! of jobs; past it, [`run`] refuses the job at once.
+//! the caller's io_uring through a mailbox. Jobs past the helper threads
+//! queue, first in, first out: the pool never refuses one, as kernel nvmet
+//! never fails an authentication for load.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -16,9 +17,6 @@ use std::thread;
 use iotgt::uring::mailbox::mailbox;
 
 type Task = Box<dyn FnOnce() + Send>;
-
-/// The most jobs the pool holds per worker, queued or running.
-const JOBS_PER_WORKER: usize = 4;
 
 /// The process's pool, created on first use so no thread exists before
 /// the per-port fork.
@@ -36,14 +34,12 @@ fn pool() -> io::Result<&'static Pool> {
     Ok(POOL.get_or_init(|| pool))
 }
 
-/// Helper threads, and the count of the jobs they hold.
+/// Helper threads and their job queue.
 struct Pool {
     /// The submit side of the workers' job queue.
     tx: Sender<Task>,
-    /// Jobs queued or running: one per live [`Slot`], at most `cap`.
-    held: Arc<AtomicUsize>,
-    /// [`JOBS_PER_WORKER`] per worker.
-    cap: usize,
+    /// The number of helper threads.
+    workers: usize,
 }
 
 impl Pool {
@@ -68,11 +64,7 @@ impl Pool {
                     }
                 })?;
         }
-        Ok(Pool {
-            tx,
-            held: Arc::default(),
-            cap: JOBS_PER_WORKER * workers,
-        })
+        Ok(Pool { tx, workers })
     }
 
     /// [`run`] on this pool.
@@ -81,18 +73,16 @@ impl Pool {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let slot = Slot::take(&self.held, self.cap)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "offload pool busy"))?;
         let (tx, mut rx) = mailbox::<thread::Result<T>>()?;
+        let abandoned = Abandon::default();
+        let flag = Arc::clone(&abandoned.0);
         let task: Task = Box::new(move || {
-            let r = catch_unwind(AssertUnwindSafe(job));
-            // The job has finished, panicking or not: its place is given
-            // back before the caller can see the result, and whether or not
-            // the caller's mailbox is still there.
-            drop(slot);
-            let _ = tx.send(r);
+            // Nobody awaits the result any more: skip the work.
+            if flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(job)));
         });
-        // A job that never reaches a worker gives its place back here.
         self.tx
             .send(task)
             .map_err(|_| io::Error::other("offload pool is gone"))?;
@@ -102,56 +92,56 @@ impl Pool {
     }
 }
 
-/// A job's place in its pool: taken by [`Pool::run`], given back on the
-/// worker once the job has finished, or wherever the job is dropped if it
-/// never reaches one.
-struct Slot(Arc<AtomicUsize>);
+/// Keeps every helper thread of the process's pool busy until it is
+/// dropped; see [`block_pool`].
+#[doc(hidden)]
+pub struct PoolBlock(#[allow(dead_code)] Vec<Sender<()>>);
 
-impl Slot {
-    /// A place in a pool that holds `held` jobs, if that is fewer than
-    /// `cap`.
-    fn take(held: &Arc<AtomicUsize>, cap: usize) -> Option<Slot> {
-        // The count orders no other memory. A caller that has seen a job's
-        // result sees its place given back: the worker gives it back
-        // before it sends the result through the mailbox's lock. A plain
-        // compare-exchange loop: `fetch_update` is deprecated from Rust
-        // 1.99, and its replacement, `try_update`, is newer than the MSRV.
-        let mut n = held.load(Ordering::Relaxed);
-        loop {
-            if n >= cap {
-                return None;
-            }
-            match held.compare_exchange_weak(n, n + 1, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some(Slot(Arc::clone(held))),
-                Err(now) => n = now,
-            }
-        }
+/// Test support: queues one job per helper thread that ends only when the
+/// returned guard is dropped, so every job submitted after this call
+/// stays queued until then. Integration tests run the target in their own process and
+/// cannot see `cfg(test)` items, hence a public, undocumented function.
+#[doc(hidden)]
+pub fn block_pool() -> io::Result<PoolBlock> {
+    let pool = pool()?;
+    let mut gates = Vec::with_capacity(pool.workers);
+    for _ in 0..pool.workers {
+        let (gate, wait) = mpsc::channel::<()>();
+        // `recv` returns once the guard drops the sender.
+        pool.tx
+            .send(Box::new(move || {
+                let _ = wait.recv();
+            }))
+            .map_err(|_| io::Error::other("offload pool is gone"))?;
+        gates.push(gate);
     }
+    Ok(PoolBlock(gates))
 }
 
-impl Drop for Slot {
+/// Marks a job abandoned when its caller's future is dropped, so a worker
+/// that has not started the job skips it. The flag orders no other memory.
+#[derive(Default)]
+struct Abandon(Arc<AtomicBool>);
+
+impl Drop for Abandon {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
 /// Run `job` on a pool thread and await its result on the caller's ring.
 ///
-/// The process's pool holds at most [`JOBS_PER_WORKER`] jobs per worker,
-/// queued or running. Past that, `run` refuses the job at once, with
-/// [`io::ErrorKind::WouldBlock`] ("offload pool busy"). A job takes its
-/// place at the first poll and gives it back once it has finished, a
-/// panicking one too.
+/// Jobs run in the order they arrive, and none is refused: past the
+/// helper threads they queue. An admin session has at most one job, so
+/// the queue holds at most one job per controller.
 ///
-/// The cap bounds how long a closing connection waits for its job. A
-/// queue that closes does not drop the future awaiting the job: its slot
-/// task stays, the job runs to completion, and the caller drops the result
-/// after the await (`auth_exec` finds the queue no longer serving). An
-/// admin session has at most one job, so the wait is for at most the
-/// cap's jobs, spread over the workers.
+/// Dropping the future abandons the job. One still queued is skipped when
+/// a worker reaches it; one already running finishes, and its result is
+/// dropped on the worker, where the send into the dropped mailbox fails.
+/// `auth_exec` drops the future when its queue closes or its session
+/// moves on, so a teardown waits for no job.
 ///
-/// A panicking job yields an error. Dropping the future early drops the
-/// mailbox, so the worker's send fails and the result is dropped there.
+/// A panicking job yields an error.
 pub(crate) async fn run<T, F>(job: F) -> io::Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -162,7 +152,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
     use std::task::Poll;
 
     use super::*;
@@ -198,23 +187,21 @@ mod tests {
     }
 
     #[test]
-    fn full_pool_refuses_jobs_until_they_finish() {
+    fn jobs_past_the_helper_threads_queue_and_run_in_order() {
         // A pool of its own: the process's is shared with other tests.
         let pool = Pool::new(1).unwrap();
-        let cap = pool.cap;
-        assert_eq!(cap, JOBS_PER_WORKER);
         // Each job waits for this lock while the test holds it.
         let gate = Arc::new(Mutex::new(()));
         let closed = gate.lock().unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
         block_on(async {
-            // A panicking job gives its place back...
-            assert!(pool.run(|| -> usize { panic!("boom") }).await.is_err());
-            // ...so `cap` jobs fit: one runs and waits, the others queue.
-            let mut jobs: Vec<_> = (0..cap)
+            // One job runs and waits; the others queue behind it.
+            let mut jobs: Vec<_> = (0..20usize)
                 .map(|i| {
-                    let gate = Arc::clone(&gate);
+                    let (gate, ran) = (Arc::clone(&gate), Arc::clone(&ran));
                     Box::pin(pool.run(move || {
                         drop(gate.lock());
+                        ran.lock().unwrap().push(i);
                         i
                     }))
                 })
@@ -226,23 +213,81 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
-            assert_eq!(pool.held.load(Ordering::Relaxed), cap);
-            // The pool is full: the next job is refused at its first poll.
-            let next =
-                std::future::poll_fn(|cx| Poll::Ready(pin!(pool.run(move || cap)).poll(cx))).await;
-            let Poll::Ready(Err(err)) = next else {
-                panic!("a job past the cap was taken");
-            };
-            assert_eq!(
-                (err.kind(), err.to_string().as_str()),
-                (io::ErrorKind::WouldBlock, "offload pool busy")
-            );
-            // Let the jobs run: each gives its place back as it finishes.
             drop(closed);
             for (i, job) in jobs.into_iter().enumerate() {
                 assert_eq!(job.await.unwrap(), i);
             }
-            assert_eq!(pool.held.load(Ordering::Relaxed), 0);
+        });
+        assert_eq!(*ran.lock().unwrap(), (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn job_abandoned_in_the_queue_never_runs() {
+        let pool = Pool::new(1).unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let job = |name: &'static str, gated: bool| {
+            let (gate, ran) = (Arc::clone(&gate), Arc::clone(&ran));
+            Box::pin(pool.run(move || {
+                if gated {
+                    drop(gate.lock());
+                }
+                ran.lock().unwrap().push(name);
+            }))
+        };
+        block_on(async {
+            let mut running = job("running", true);
+            let mut abandoned = job("abandoned", false);
+            std::future::poll_fn(|cx| {
+                assert!(running.as_mut().poll(cx).is_pending());
+                assert!(abandoned.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Its caller goes away while it is queued behind `running`.
+            drop(abandoned);
+            drop(closed);
+            running.await.unwrap();
+            // Queued after the abandoned job, so the worker has passed it.
+            job("next", false).await.unwrap();
+        });
+        assert_eq!(*ran.lock().unwrap(), ["running", "next"]);
+    }
+
+    #[test]
+    fn job_abandoned_while_running_finishes_and_the_pool_carries_on() {
+        let pool = Pool::new(1).unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let ran = Arc::new(Mutex::new(false));
+        block_on(async {
+            let (g, r) = (Arc::clone(&gate), Arc::clone(&ran));
+            let (started, wait_started) = mpsc::channel();
+            let mut running = Box::pin(pool.run(move || {
+                started.send(()).unwrap();
+                drop(g.lock());
+                *r.lock().unwrap() = true;
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(running.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // The worker has taken the job before its caller goes away.
+            wait_started.recv().unwrap();
+            drop(running);
+            drop(closed);
+            assert_eq!(pool.run(|| 7).await.unwrap(), 7);
+        });
+        assert!(*ran.lock().unwrap());
+    }
+
+    #[test]
+    fn pool_carries_on_after_a_panicking_job() {
+        let pool = Pool::new(1).unwrap();
+        block_on(async {
+            assert!(pool.run(|| -> usize { panic!("boom") }).await.is_err());
             assert_eq!(pool.run(|| 7).await.unwrap(), 7);
         });
     }

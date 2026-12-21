@@ -29,7 +29,9 @@
 //! command, so no borrow spans an await. While a job runs, any AUTH
 //! command fails the session, so a session has at most one job in flight;
 //! a result for a job the session no longer owns (a timeout rewound it,
-//! or it failed) is dropped. The NULL group never awaits.
+//! or it failed) is dropped. The pool queues a job it has no free thread
+//! for and never refuses one, and a queue that closes drops its job
+//! ([`await_job`]). The NULL group never awaits.
 
 use std::fmt;
 use std::io;
@@ -526,7 +528,7 @@ impl Session {
                 self.refuse(cntlid, reason::DHGROUP_UNUSABLE, "no shared secret");
                 return Ok(());
             }
-            // The job did not run (the pool was full, say), which says
+            // The job did not run (the pool is gone, say), which says
             // nothing of the host's key: INTERNAL for the AUTH_SEND, which
             // a host retries by reconnecting. A Failure1 reads as a rejected
             // key, and Linux 6.10 and later never reconnect after one. The
@@ -856,12 +858,13 @@ async fn take_host_message<B: Backend>(
         return Ok(());
     };
     let peer = reply.dh_value.to_vec();
-    let secret = offload::run(move || dh.shared_secret(&peer)).await;
+    let job_run = offload::run(move || dh.shared_secret(&peer));
+    let secret = await_job(admin, job, job_run).await;
     if !serving(admin) {
         return Err(INVALID);
     }
     let mut auth = admin.auth.borrow_mut();
-    let Some(session) = auth.as_mut().filter(|s| s.owns_job(job)) else {
+    let (Some(secret), Some(session)) = (secret, auth.as_mut().filter(|s| s.owns_job(job))) else {
         // A message during the job, or the deadline, moved the session
         // on; the command still completes SUCCESS.
         debug!(cntlid, job, "late shared secret dropped");
@@ -925,12 +928,13 @@ async fn controller_message<B: Backend>(
             Answer::KeyPair { job, group } => (job, group),
         }
     };
-    let pair = offload::run(move || DhKeyPair::generate(group)).await;
+    let job_run = offload::run(move || DhKeyPair::generate(group));
+    let pair = await_job(admin, job, job_run).await;
     if !serving(admin) {
         return Err(INVALID);
     }
     let mut auth = admin.auth.borrow_mut();
-    let Some(session) = auth.as_mut().filter(|s| s.owns_job(job)) else {
+    let (Some(pair), Some(session)) = (pair, auth.as_mut().filter(|s| s.owns_job(job))) else {
         debug!(cntlid, job, "late key pair dropped");
         return Err(INVALID);
     };
@@ -994,6 +998,51 @@ fn serving<B>(admin: &AdminState<B>) -> bool {
     !admin.closing.get() && !admin.retired.get()
 }
 
+/// The output of `run`, the session's DH job `job`, or `None` once the
+/// queue is closing or the session no longer owns the job (the deadline
+/// rewound it, or it failed). `run` is then dropped, which abandons the
+/// job ([`offload::run`]): a teardown waits for no DH work, and a session
+/// that moves on leaves no job behind, so the pool holds at most one job
+/// per controller. Woken with the parked AERs, at close and at a rewind.
+async fn await_job<B, T>(
+    admin: &AdminState<B>,
+    job: u32,
+    run: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    use std::task::Poll;
+    let mut run = std::pin::pin!(run);
+    let mut parked: Option<std::task::Waker> = None;
+    let out = std::future::poll_fn(|cx| {
+        let owned = admin
+            .auth
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.owns_job(job));
+        if admin.closing.get() || !owned {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(out) = run.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        let mut wakers = admin.aer_wakers.borrow_mut();
+        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            wakers.push(cx.waker().clone());
+        }
+        parked = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await;
+    // A long-lived controller re-authenticates again and again: leave no
+    // waker behind.
+    if let Some(parked) = parked {
+        admin
+            .aer_wakers
+            .borrow_mut()
+            .retain(|w| !w.will_wake(&parked));
+    }
+    out
+}
+
 /// Keeps the registry's IO-queue gate equal to [`Session::pending`]: open
 /// once the host authenticates, shut again when the session fails, so no
 /// IO queue joins a failed controller. Connect shut it for a keyed host,
@@ -1045,6 +1094,11 @@ impl<B> AdminState<B> {
                 session.step = Step::Negotiate;
                 // nvmet sets dhchap_tid to -1.
                 session.t_id = u16::MAX;
+                // A command awaiting a DH job drops it ([`await_job`]).
+                drop(auth);
+                for waker in self.aer_wakers.borrow_mut().drain(..) {
+                    waker.wake();
+                }
                 debug!(
                     cntlid = self.cntlid.get(),
                     "authentication exchange timed out, rewound to negotiate"
@@ -1640,16 +1694,13 @@ mod tests {
         }
     }
 
-    /// The offload's answer when its pool is full.
-    fn pool_busy<T>() -> JobResult<T> {
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "offload pool busy",
-        ))
+    /// The offload's answer when a job could not run.
+    fn pool_gone<T>() -> JobResult<T> {
+        Err(io::Error::other("offload pool is gone"))
     }
 
     #[test]
-    fn offload_refusal_is_internal_at_the_challenge_and_the_reply() {
+    fn job_that_could_not_run_is_internal_at_the_challenge_and_the_reply() {
         // AUTH_RECEIVE: INTERNAL, back at the Challenge, nothing failed.
         let mut s = ffdhe_session(Instant::now());
         assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
@@ -1658,7 +1709,7 @@ mod tests {
         };
         assert!(s.owns_job(job));
         assert!(matches!(
-            s.finish_challenge(1, 4096, pool_busy()),
+            s.finish_challenge(1, 4096, pool_gone()),
             Err(status::INTERNAL)
         ));
         assert_eq!(s.step, Step::Challenge);
@@ -1674,7 +1725,7 @@ mod tests {
             host_challenge: None,
         };
         assert_eq!(
-            s.finish_reply(1, pool_busy(), &reply, "h", "s"),
+            s.finish_reply(1, pool_gone(), &reply, "h", "s"),
             Err(status::INTERNAL)
         );
         assert_eq!(s.step, Step::Failure1);

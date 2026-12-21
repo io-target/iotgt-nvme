@@ -157,6 +157,8 @@ the controller to authenticate itself: `nvme connect
   (a fresh key pair, then the shared secret), more for the larger
   groups. It runs on up to four helper threads (`iotgt-offload`), so one
   host's exchange does not hold up other controllers' admin commands.
+  When more hosts authenticate at once than there are helper threads,
+  their exchanges queue: none is refused, they are only answered later.
 - Neither the keys nor anything derived from them are logged.
 - A `ctrl_key` without `key` is refused at config load, but only for a
   host that this process would challenge: one in `allowed_hosts` of a

@@ -59,6 +59,12 @@ pub mod tcp;
 #[cfg(test)]
 mod testutil;
 
+/// Hooks for this package's integration tests; not part of the API.
+#[doc(hidden)]
+pub mod testing {
+    pub use crate::offload::{PoolBlock, block_pool};
+}
+
 pub use config::TargetConfig;
 
 /// Maximum data transfer size (MDTS): 2^5 x 4 KiB pages = 128 KiB,
