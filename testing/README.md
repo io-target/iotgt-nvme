@@ -31,6 +31,18 @@ testing/run_vmtest.sh testing/vmtest/
 # multi-NUMA guest: spread_cpus IO-thread placement
 testing/run_affinity.sh
 
+# DH-HMAC-CHAP: the stock host against kernel nvmet and iotgt, compared
+testing/run_dhchap.sh
+
+# TLS 1.3 PSK: the same comparison over NVMe/TCP TLS, in every port mode;
+# also runs the kTLS tests of tests/tls.rs, which skip on a host without
+# the tls module. In the guest they run with IOTGT_REQUIRE_KTLS=1, which
+# makes such a skip a failure (set it for `cargo test --test tls` on any
+# machine that is meant to run them). The guest needs ktls-utils (tlshd)
+# and keyutils
+testing/run_tls.sh
+testing/run_tls.sh sha256 wrong-key   # only the cases named
+
 # xfstests (./check -g quick) over both transports, iotgt or nvmet
 testing/iotgt_xfstests.sh
 
