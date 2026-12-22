@@ -4,7 +4,7 @@ description = "NVMe target: sans-IO codec, command execution, and the NVMe/TCP a
 version = "0.1.0"
 publish = false
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/io-target/iotgt-nvme"
 authors = ["Ming Lei <tom.leiming@gmail.com>"]
@@ -12,10 +12,14 @@ keywords = ["nvme", "nvme-tcp", "io-uring", "storage", "target"]
 categories = ["network-programming", "asynchronous", "os::linux-apis"]
 
 [features]
-default = ["rdma"]
+default = ["rdma", "tls"]
 # NVMe/RDMA transport (RoCE / InfiniBand via ibverbs) on `iotgt::rdma`; needs
 # the system rdma-core and libclang.
 rdma = ["iotgt/rdma", "dep:sideway", "dep:rdma-mummy-sys"]
+# TLS 1.3 with a PSK on NVMe/TCP ports, through s2n-tls. Builds C (s2n and
+# AWS-LC) with the system C compiler. A port that asks for TLS refuses to
+# start in a build without this feature.
+tls = ["dep:s2n-tls", "dep:s2n-tls-sys"]
 
 [lib]
 name = "iotgt_nvme"
@@ -65,6 +69,12 @@ zeroize = { version = "1", features = ["serde"] }
 # libclang >= 22, which 0.2.4's (0.66) did not.
 sideway = { version = "=0.4.3", optional = true }
 rdma-mummy-sys = { version = "0.2.6", optional = true }
+# TLS handshake (`tls` feature). `unstable-ktls` is for handing the record
+# layer to kernel TLS; the -sys crate is for the connection calls the safe
+# crate does not expose. 0.3.50 is the floor: it is the release the TLS
+# spike (issue #5) ran, and its MSRV, 1.91, sets this package's.
+s2n-tls = { version = "0.3.50", optional = true, features = ["unstable-ktls"] }
+s2n-tls-sys = { version = "0.3.50", optional = true, features = ["unstable-ktls"] }
 
 [dev-dependencies]
 iotgt = { git = "https://github.com/io-target/iotgt", rev = "175535739713dc009739afdf625093181709bfaa", default-features = false, features = ["test-helpers"] }

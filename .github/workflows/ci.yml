@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # (a) Formatting and lints, RDMA transport included.
+  # (a) Formatting and lints, RDMA transport and TLS included.
   lint:
     name: fmt + clippy
     runs-on: ubuntu-latest
@@ -33,10 +33,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # Both transports without the `tls` feature: nothing outside the
+      # feature may name s2n.
+      - run: cargo check --all-targets --no-default-features --features rdma
 
   # (b) The declared MSRV builds everything.
   msrv:
-    name: MSRV (1.88) check
+    name: MSRV (1.91) check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,13 +49,14 @@ jobs:
           sudo apt-get install -y libibverbs-dev librdmacm-dev libclang-dev
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88"
+          toolchain: "1.91"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets
 
   # (c) The TCP-only target: no rdma-core headers or libclang are
   # installed here on purpose, so a build that still pulls in sideway or
-  # rdma-mummy-sys fails. Same image as `test`.
+  # rdma-mummy-sys fails. It has no `tls` feature either, so no s2n or
+  # AWS-LC. Same image as `test`.
   no-rdma:
     name: TCP-only without rdma-core
     runs-on: ubuntu-26.04
@@ -66,11 +70,11 @@ jobs:
       # The tree goes into a variable first: a failing `cargo tree` then
       # fails the step, where `! cargo tree | grep` would pass on empty
       # output.
-      - name: no RDMA crate in the rdma-free dependency tree
+      - name: no RDMA or TLS crate in the featureless dependency tree
         run: |
           tree="$(cargo tree --no-default-features)"
-          if grep 'sideway\|rdma-mummy-sys' <<<"$tree"; then
-            echo "cargo tree --no-default-features reaches an RDMA crate" >&2
+          if grep 'sideway\|rdma-mummy-sys\|s2n-tls\|aws-lc' <<<"$tree"; then
+            echo "cargo tree --no-default-features reaches an RDMA or TLS crate" >&2
             exit 1
           fi
 

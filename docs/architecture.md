@@ -194,9 +194,11 @@ Rules that keep it clean:
   CQ reaping and work-request helpers are `iotgt::rdma` (library spec
   §6).
 - **Features.** The package takes `iotgt` with default features off. Its
-  own `rdma` feature (on by default) turns `iotgt/rdma` on. A
-  `--no-default-features` build is TCP-only and needs neither rdma-core
-  nor libclang.
+  own `rdma` feature (on by default) turns `iotgt/rdma` on. Its `tls`
+  feature (on by default) brings in `s2n-tls` and `s2n-tls-sys`, which
+  build s2n and AWS-LC from C; their MSRV, 1.91, is the package's. A
+  `--no-default-features` build is TCP-only, has no TLS, and needs
+  neither rdma-core nor libclang.
 
 ### 3.1 Assembly: the binary on the harness
 

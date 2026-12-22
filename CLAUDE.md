@@ -6,7 +6,7 @@ with code in this repository.
 ## Project
 
 `iotgt-nvme` is a userspace NVMe target on io_uring, in Rust (edition
-2024, MSRV 1.88, Linux ≥ 6.11), built on the
+2024, MSRV 1.91, Linux ≥ 6.11), built on the
 [`iotgt`](https://github.com/io-target/iotgt) library: one package with
 `src/lib.rs` and one binary, `iotgt-nvme --transport tcp|rdma`.
 `docs/architecture.md` is the authoritative as-built spec for this side
@@ -27,7 +27,7 @@ Run from the repository root.
 
 ```sh
 cargo build --release                  # the target binary
-cargo build --no-default-features      # NVMe/TCP only, no rdma-core
+cargo build --no-default-features      # NVMe/TCP only, no rdma-core, no TLS
 cargo test                             # codec, fuzz, integration suites
 cargo test --test io_verify            # one integration test file
 cargo test --test layering             # the sans-IO codec scan

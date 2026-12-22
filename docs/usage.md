@@ -2,8 +2,9 @@
 
 One binary, `iotgt-nvme`. Build with `cargo build --release`
 (`--no-default-features` drops the RDMA transport and its rdma-core /
-libclang build requirement); it lands in
-`target/release/`. `--transport` picks the fabric; examples use the default,
+libclang build requirement, and the `tls` feature with its C build of
+s2n and AWS-LC); it lands in
+`target/release/`. The build needs Rust 1.91 or later. `--transport` picks the fabric; examples use the default,
 TCP.
 
 | `--transport` | Fabric | Default control socket |
