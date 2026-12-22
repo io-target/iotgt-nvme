@@ -35,6 +35,45 @@ fn help_lists_transport() {
     assert!(stdout(&out).contains("--transport"));
 }
 
+/// `--tls-keyring` names the keyring TLS ports read their PSKs from;
+/// `.nvme` is the default, the keyring nvme-cli inserts into.
+#[test]
+fn help_lists_tls_keyring_with_its_default() {
+    let out = run(&["--help"]);
+    let help = stdout(&out);
+    let line = help
+        .lines()
+        .position(|l| l.contains("--tls-keyring <NAME>"))
+        .unwrap_or_else(|| panic!("no --tls-keyring in: {help}"));
+    let text: String = help.lines().skip(line).take(6).collect();
+    assert!(text.contains("[default: .nvme]"), "{text}");
+}
+
+/// TLS is NVMe/TCP only, so the keyring option is refused with RDMA,
+/// like the other TCP-only flags.
+#[test]
+fn tls_keyring_is_rejected_with_rdma() {
+    let out = run(&["--transport", "rdma", "--tls-keyring", "mykeys"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--tls-keyring applies only to --transport tcp"),
+        "{err}"
+    );
+}
+
+/// The option takes a name and parses: what fails here is the missing
+/// control socket, not the command line.
+#[test]
+fn tls_keyring_takes_a_name() {
+    let sock = "/nonexistent/iotgt-nvme-cli-test.sock";
+    let out = run(&["--tls-keyring", "mykeys", "stat", "--socket", sock]);
+    let err = stderr(&out);
+    assert!(!out.status.success());
+    assert!(!err.contains("unexpected argument"), "{err}");
+    assert!(!err.contains("Usage:"), "{err}");
+}
+
 #[cfg(not(feature = "rdma"))]
 #[test]
 fn rdma_without_feature_is_a_clear_error() {

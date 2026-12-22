@@ -12,6 +12,10 @@ use crate::registry::CNTLID_MAX;
 use crate::subsystem::{HostTable, TlsMode, TransportType};
 use iotgt::control::config::BackendConfig;
 
+/// The keyring TLS PSKs are read from unless `--tls-keyring` names
+/// another: the one nvme-cli and kernel nvmet use.
+pub const DEFAULT_TLS_KEYRING: &str = ".nvme";
+
 /// The NVMe-owned part of the target configuration, carried in
 /// [`TargetConfig::proto`](iotgt::harness::TargetConfig::proto).
 #[derive(Debug, Clone)]
@@ -40,6 +44,10 @@ pub struct NvmeConfig {
     /// file's `addr.treq` and `addr.tsas`; a target built from flags
     /// alone is plain.
     pub tls: TlsMode,
+    /// Name of the keyring a TLS port reads its PSKs from
+    /// (`--tls-keyring`, default [`DEFAULT_TLS_KEYRING`]). Read by the
+    /// TLS handshake only; a plain port never looks at it.
+    pub tls_keyring: String,
     /// Subsystems served on this port.
     pub subsystems: Vec<SubsystemConfig>,
     /// DH-HMAC-CHAP settings of every host entry, keyed or not, by
@@ -79,6 +87,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
             io_queue_size: 128,
             recv_buf_bytes: 0,
             tls: TlsMode::Plain,
+            tls_keyring: DEFAULT_TLS_KEYRING.into(),
             hosts: Arc::default(),
             subsystems: vec![SubsystemConfig {
                 nqn: nqn.into(),
@@ -251,6 +260,12 @@ mod tests {
             backend: BackendConfig::Memory { size_mb },
             uuid: None,
         }
+    }
+
+    #[test]
+    fn tls_keyring_defaults_to_the_nvme_keyring() {
+        // `.nvme` is where `nvme gen-tls-key --insert` puts a PSK.
+        assert_eq!(single_memory("nqn.a", 1).proto.tls_keyring, ".nvme");
     }
 
     #[test]

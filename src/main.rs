@@ -3,8 +3,8 @@
 //! Runs on the shared `iotgt::harness` queue-thread pool (admin thread + N IO
 //! threads, CPU-pinned), with the runtime control socket (`ctl`/`list`/`stat`
 //! served by the harness with the NVMe ops). `--transport` picks the wire
-//! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`) are
-//! rejected with RDMA.
+//! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`,
+//! `--tls-keyring`) are rejected with RDMA.
 
 use iotgt::harness::client::ctl;
 use iotgt_nvme::client::{list_target, stat_target};
@@ -60,6 +60,11 @@ struct Args {
     /// copies; a real NIC is needed for any benefit. tcp only.
     #[arg(long)]
     send_zc: bool,
+
+    /// Keyring a TLS port reads its PSKs from (`psk` keys, as `nvme
+    /// gen-tls-key --insert` adds them). tcp only. [default: .nvme]
+    #[arg(long, value_name = "NAME")]
+    tls_keyring: Option<String>,
 
     /// Max IO queue depth in entries advertised to the host (MAXCMD);
     /// the host uses min(its queue-size, this). The admin queue is
@@ -143,6 +148,7 @@ fn validate(args: &Args) {
         ("--no-hdgst", args.no_hdgst),
         ("--no-ddgst", args.no_ddgst),
         ("--recv-buf-mb", args.recv_buf_mb != 0),
+        ("--tls-keyring", args.tls_keyring.is_some()),
     ];
     for (flag, set) in tcp_only {
         if set {
@@ -250,6 +256,9 @@ fn main() -> std::io::Result<()> {
     cfg.proto.allow_hdgst = !args.no_hdgst;
     cfg.proto.allow_ddgst = !args.no_ddgst;
     cfg.proto.send_zc = args.send_zc;
+    if let Some(keyring) = args.tls_keyring {
+        cfg.proto.tls_keyring = keyring;
+    }
     cfg.proto.poll = args.poll;
     cfg.proto.io_queue_size = args.io_queue_size;
     cfg.proto.recv_buf_bytes = args.recv_buf_mb.saturating_mul(1024 * 1024);
