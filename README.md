@@ -10,7 +10,9 @@ NVMe codec, the target model (subsystems, namespaces, controller
 registry), NVMe command execution, and the NVMe/TCP and NVMe/RDMA
 transports. Protocol behavior mirrors the Linux kernel target (nvmet);
 interop is validated against the kernel NVMe/TCP and NVMe/RDMA host
-drivers.
+drivers. Hosts can be authenticated with DH-HMAC-CHAP, and NVMe/TCP
+ports can serve TLS 1.3 with a pre-shared key
+([`docs/usage.md`](docs/usage.md#tls-on-nvmetcp)).
 
 One process, one queue thread per NVMe IO queue, no locks in the data
 path:
@@ -150,6 +152,8 @@ testing/run_vmtest.sh testing/vmtest/       # every guest test
 testing/run_affinity.sh                     # multi-NUMA guest: spread_cpus placement
 testing/run_rdma_loopback.sh                # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh                 # rxe: kernel nvme-rdma host bring-up
+testing/run_dhchap.sh                       # DH-HMAC-CHAP: stock host vs nvmet and iotgt
+testing/run_tls.sh                          # TLS 1.3 PSK: stock host vs nvmet and iotgt
 testing/iotgt_xfstests.sh                   # xfstests -g quick over TCP and RDMA
 ```
 
@@ -166,10 +170,12 @@ nvmet need two cabled NIC ports: `testing/run_fio_perf.sh` and
 - [`docs/architecture.md`](docs/architecture.md) — as-built spec of the
   NVMe side. The engine underneath is specified in the library's
   [`docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md).
-- [`docs/usage.md`](docs/usage.md) — command line, config file, control
-  API, host connection, test harnesses.
-- [`docs/nvme-tcp.md`](docs/nvme-tcp.md) — the NVMe/TCP transport: PDU
-  phase machine, gather/zero-copy send, copy budget, recv ring.
+- [`docs/usage.md`](docs/usage.md) — command line, config file, host
+  authentication, TLS setup, control API, host connection, test
+  harnesses.
+- [`docs/nvme-tcp.md`](docs/nvme-tcp.md) — the NVMe/TCP transport: the
+  TLS path, PDU phase machine, gather/zero-copy send, copy budget, recv
+  ring.
 - [`docs/nvme-rdma.md`](docs/nvme-rdma.md) — the NVMe/RDMA transport:
   wire protocol, CM, queue pipeline, poll mode.
 - [`docs/nvmet-comparison.md`](docs/nvmet-comparison.md),

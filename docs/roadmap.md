@@ -32,6 +32,11 @@ the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
 targets, and the 128 KiB / 70/30 mix workloads (see
 [`benchmark-plan.md`](benchmark-plan.md)).
 
+Also open, owed for issue #6: TLS throughput against kernel nvmet TLS on
+real hardware, and a check on the same rig that plaintext connections
+lost nothing to the TLS work. The TLS path has only been run in the
+test VM so far.
+
 ## 3. Protocol/robustness backlog
 
 Done:
@@ -56,6 +61,16 @@ Done:
   (`src/liveness.rs`; nvmet: `nvmet_ctrl_fatal_error` →
   `delete_ctrl`). The same tick gives RDMA traffic-based keep-alive, so
   RDMA controllers advertise `CTRATT.TBKAS` too.
+- DH-HMAC-CHAP (issues #3 and #4): host and controller
+  authentication, the NULL and FFDHE groups, re-authentication and
+  `SET_HOST_DHCHAP`, on TCP and RDMA.
+- TLS 1.3 with a pre-shared key on NVMe/TCP (issue #6, after the
+  issue #5 spike): TLS-only and TLS-or-plaintext ports, PSKs from a
+  kernel keyring, the handshake in the target and the records in kernel
+  TLS ([`nvme-tcp.md`](nvme-tcp.md#tls-control-thread-before-the-icreq),
+  [`usage.md`](usage.md#tls-on-nvmetcp)). `testing/run_tls.sh` compares
+  it with kernel nvmet. Still owed for issue #6: the throughput
+  measurement in section 2.
 
 Open:
 
@@ -79,14 +94,12 @@ Open:
   per-port discovery log pages, and port identity in `GET_STATS`. Queue
   threads and the registry need no change: controllers are keyed by
   (subsystem, host), not by port.
-- Auth/TLS (design: [`design/auth-tls.md`](design/auth-tls.md); TLS
-  spike decision record:
-  [`design/auth-tls-spike.md`](design/auth-tls-spike.md)).
-  Done: DH-HMAC-CHAP, complete apart from secure concatenation: host
-  and controller authentication, the NULL and FFDHE groups,
-  re-authentication and `SET_HOST_DHCHAP` (issues #3 and #4), and the
-  TLS spike (issue #5: s2n-tls stays). Open: TLS for NVMe/TCP
-  (issue #6), secure concatenation (issue #7).
+- **Secure channel concatenation** (issue #7): a TLS PSK derived from
+  a DH-HMAC-CHAP exchange, so a host needs only its DH-HMAC-CHAP
+  secret. It needs the exchange on a TLS queue, which is not asked for
+  today, and a store for the generated PSKs (`NVMe1G...` identities,
+  refused today). Design: [`design/auth-tls.md`](design/auth-tls.md)
+  §6.7. It is the last open part of the auth and TLS work.
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.
