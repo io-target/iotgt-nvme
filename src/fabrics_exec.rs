@@ -72,6 +72,23 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
     if cmd.recfmt.get() != 0 {
         return Outcome::status(ctx.cqe(0, cid, status::CONNECT_FORMAT | status::DNR));
     }
+    // On a TLS connection the PSK must be one made for the host that
+    // connects (design 5.3): access lists are by host NQN, so without
+    // this a host holding any valid PSK could connect under another
+    // host's NQN. The identity's subsystem is not compared: one PSK may
+    // serve several subsystems and discovery. nvmet has no such check.
+    if let Some(tls) = ctx.tls_peer()
+        && tls.hostnqn != hostnqn
+    {
+        warn!(
+            qid = ctx.queue.qid(),
+            hostnqn,
+            psk_hostnqn = tls.hostnqn,
+            "connect refused: the TLS PSK was made for another host"
+        );
+        return Outcome::status(ctx.cqe(0, cid, status::CONNECT_INVALID_HOST | status::DNR));
+    }
+
     match &ctx.role {
         Role::Admin(admin) => {
             // The queue is tearing down (`close`), or its controller was
@@ -300,7 +317,8 @@ mod tests {
     use crate::dispatch::ConnCtx;
     use crate::testutil::NoBackend;
     use crate::testutil::{
-        HOST, SUBSYS, connect_data, connect_sqe, discovery_admin, io_ctx_of, keyed_admin, tls_peer,
+        HOST, SUBSYS, connect_data, connect_sqe, discovery_admin, io_ctx_of, keyed_admin, logged,
+        tls_peer,
     };
 
     /// The combined status code of an outcome (SCT/SC, DNR, no phase bit).
@@ -345,10 +363,47 @@ mod tests {
         assert!(registry.is_empty(), "no controller created");
     }
 
+    const OTHER_HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:other-host";
+
     /// The cntlid of a successful Connect.
     fn cntlid_of(outcome: &Outcome) -> u16 {
         assert_eq!(status_of(outcome), status::SUCCESS);
         u16::try_from(outcome.cqe.result.get() & 0xFFFF).expect("cntlid")
+    }
+
+    /// The status of a Connect on `ctx`, and what it logged.
+    fn connect_logged(ctx: &Rc<ConnCtx<NoBackend>>) -> (u16, String) {
+        let mut status = 0;
+        let log = logged(|| status = status_of(&execute(ctx, &connect_sqe(0))));
+        (status, log)
+    }
+
+    /// Access lists are by host NQN, so the PSK that made the TLS session
+    /// must be the Connect's host's (design 5.3): a host holding any valid
+    /// PSK must not connect under another host's NQN. nvmet does not check.
+    #[test]
+    fn tls_psk_of_another_host_fails_the_admin_connect() {
+        let registry = Registry::new(1, 0xffef);
+        for ctx in [discovery_admin(&registry), keyed_admin(&registry)] {
+            ctx.set_tls_peer(tls_peer(OTHER_HOST));
+            let (status, log) = connect_logged(&ctx);
+            assert_eq!(status, status::CONNECT_INVALID_HOST | status::DNR);
+            assert!(registry.is_empty(), "no controller created");
+            assert_eq!(log.lines().count(), 1, "one log line: {log}");
+            assert!(log.contains(HOST) && log.contains(OTHER_HOST), "{log}");
+        }
+    }
+
+    /// The PSK's host is the Connect's host: served. Only the host NQN of
+    /// the identity counts, so the discovery subsystem and any NVM
+    /// subsystem are reached with the same PSK.
+    #[test]
+    fn tls_psk_of_the_connecting_host_is_served() {
+        let registry = Registry::new(1, 0xffef);
+        for ctx in [discovery_admin(&registry), keyed_admin(&registry)] {
+            ctx.set_tls_peer(tls_peer(HOST));
+            assert_eq!(status_of(&execute(&ctx, &connect_sqe(0))), status::SUCCESS);
+        }
     }
 
     /// An IO queue of the TLS controller `cntlid`, with the TLS session
@@ -365,6 +420,23 @@ mod tests {
         admin.set_tls_peer(tls_peer(HOST));
         let cntlid = cntlid_of(&execute(&admin, &connect_sqe(0)));
         (admin, cntlid)
+    }
+
+    /// The same check on an IO queue: each connection has its own TLS
+    /// session, made with a PSK of its own.
+    #[test]
+    fn tls_psk_of_another_host_fails_the_io_connect() {
+        let registry = Registry::new(1, 0xffef);
+        let (_admin, cntlid) = tls_controller(&registry);
+        let io = tls_io(&registry, cntlid, OTHER_HOST);
+        let (status, log) = connect_logged(&io);
+        assert_eq!(status, status::CONNECT_INVALID_HOST | status::DNR);
+        assert_eq!(registry.snapshot()[0].queues.len(), 1, "no queue installed");
+        assert_eq!(log.lines().count(), 1, "one log line: {log}");
+        assert!(log.contains(HOST) && log.contains(OTHER_HOST), "{log}");
+
+        let io = tls_io(&registry, cntlid, HOST);
+        assert_eq!(cntlid_of(&execute(&io, &connect_sqe(0))), cntlid);
     }
 
     /// nvmet asks no host to authenticate in-band on a TLS queue
