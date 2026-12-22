@@ -114,6 +114,7 @@ impl Transport for TcpTransport {
             sqsize: entries as u16,
             sqhd_disabled,
             send_zc: cfg.proto.send_zc,
+            tls: None,
             connect_sqe: first.sqe,
             connect_data: first.data,
             port: Arc::clone(&port.port),
