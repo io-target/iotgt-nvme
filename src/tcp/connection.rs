@@ -201,12 +201,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         // Once per connection, after the receive loop has ended.
         match CloseCause::of_recv(tls, &err) {
             CloseCause::HostClosed => debug!(qid = conn.qid, "connection closed by the host"),
-            CloseCause::TlsRecord => info!(
-                qid = conn.qid,
-                "connection closed: the receive failed with EIO, which on a TLS \
-                 connection may be a TLS alert or a KeyUpdate from the host; \
-                 iotgt closes the connection on any TLS record that is not data"
-            ),
+            CloseCause::TlsRecord => info!(qid = conn.qid, "connection closed: {TLS_RECORD_NOTE}"),
             CloseCause::Error => debug!(qid = conn.qid, "connection closed: {err}"),
         }
     }
@@ -238,7 +233,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         Unwedge::Signal => unsafe {
             libc::shutdown(fd, libc::SHUT_RDWR);
         },
-        Unwedge::Abort => abort_connection(fd),
+        Unwedge::Abort => abort_connection(fd, tls),
     };
     let teardown = q.shutdown(unwedge, resources.hand_over()).await;
     resources.settle(teardown);
@@ -364,7 +359,7 @@ const FLUSH_TICK: Duration = Duration::from_millis(10);
 
 /// How long [`wait_flushed`] waits at most: past the grace after which
 /// `Queue::shutdown` aborts the connection (a tenth of its budget), and
-/// well inside the budget, so a socket the abort cannot empty (not TCP)
+/// well inside the budget, so a socket the abort cannot empty (kTLS, or not TCP)
 /// still ends in a clean teardown.
 const FLUSH_BUDGET: Duration = TEARDOWN_BUDGET.checked_div(4).expect("nonzero divisor");
 
@@ -377,7 +372,8 @@ const FLUSH_BUDGET: Duration = TEARDOWN_BUDGET.checked_div(4).expect("nonzero di
 /// gets its last bytes (a C2HTermReq among them) and the FIN. One that
 /// never acks keeps the sender running past the grace, so
 /// `Queue::shutdown` aborts the connection, which empties the write
-/// queue and ends this wait. Without it the fd would be closed over
+/// queue and ends this wait (on a kTLS socket the deadline ends it, and
+/// the close resets). Without it the fd would be closed over
 /// unacked data and the kernel would keep an orphaned socket
 /// retransmitting for minutes; kernel nvmet avoids that with
 /// `sock_no_linger()`.
@@ -444,11 +440,18 @@ fn connected(fd: RawFd) -> bool {
 /// on close, too late here: the fd must stay open until the send task
 /// has finished.
 ///
-/// A socket that cannot be disconnected (not TCP: the unit tests' Unix
-/// socket pairs) is shut down instead, which still fails a parked send.
+/// A kTLS socket (`tls`) is never disconnected: the kernel's TLS code
+/// does not support it, and refuses it only since Linux 6.15
+/// (`tls_disconnect()`); before, it purges the queues under a TLS
+/// context that still uses them. It is shut down instead, which fails a
+/// parked send, and set to reset on close as nvmet's is. That is soon
+/// enough there: kTLS takes no zero-copy sends, so nothing but
+/// [`wait_flushed`], which has a deadline, waits for the write queue.
+/// A socket that cannot be disconnected (the unit tests' Unix socket
+/// pairs) takes the same path.
 ///
 /// `fd` must be the connection's open socket.
-fn abort_connection(fd: RawFd) {
+fn abort_connection(fd: RawFd, tls: bool) {
     let unspec = libc::sockaddr {
         sa_family: libc::sa_family_t::try_from(libc::AF_UNSPEC).expect("AF_UNSPEC is 0"),
         sa_data: [0; 14],
@@ -458,9 +461,25 @@ fn abort_connection(fd: RawFd) {
     // SAFETY: `fd` is the connection's open socket (the caller's
     // contract); `unspec`/`len` describe a valid sockaddr. A disconnect
     // frees socket buffers inside the kernel only; the fd stays open.
-    if unsafe { libc::connect(fd, &unspec, len) } != 0 {
-        // SAFETY: as above; shutdown only signals.
-        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+    if tls || unsafe { libc::connect(fd, &unspec, len) } != 0 {
+        let reset = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let len = libc::socklen_t::try_from(std::mem::size_of::<libc::linger>())
+            .expect("linger fits socklen_t");
+        // SAFETY: as above; `reset`/`len` describe a valid linger, and
+        // shutdown only signals.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const reset).cast(),
+                len,
+            );
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
     }
 }
 
@@ -519,6 +538,13 @@ fn spawn_liveness_task<B: Backend>(
     })
 }
 
+/// What an EIO from a receive on a TLS connection is, for the log.
+/// Every record that is not data ends the connection here. Kernel
+/// nvmet differs: it goes on after a warning-level alert.
+const TLS_RECORD_NOTE: &str = "the receive failed with EIO, which on a TLS connection may be a \
+     TLS alert or a KeyUpdate from the host; iotgt closes the connection on any TLS record \
+     that is not data";
+
 /// How a connection's receive or send path ended, for the log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseCause {
@@ -554,6 +580,19 @@ impl CloseCause {
             Some(libc::EPIPE) if tls => CloseCause::HostClosed,
             _ => CloseCause::Error,
         }
+    }
+}
+
+/// The error `err` of a connection's setup on the control thread (the
+/// ICReq exchange and the read of the Connect), for the log line. On a
+/// TLS connection an EIO is named for what it may be, as the queue
+/// thread names it; anything else is returned as it came.
+pub(crate) fn setup_error(tls: bool, err: std::io::Error) -> std::io::Error {
+    match CloseCause::of_recv(tls, &err) {
+        CloseCause::TlsRecord => {
+            std::io::Error::new(err.kind(), format!("{TLS_RECORD_NOTE} ({err})"))
+        }
+        CloseCause::HostClosed | CloseCause::Error => err,
     }
 }
 
@@ -803,6 +842,32 @@ mod tests {
         });
     }
 
+    /// The abort of a TLS connection leaves the socket connected and sets
+    /// it to reset on close; only a plain one is disconnected.
+    #[test]
+    fn the_abort_never_disconnects_a_tls_connection() {
+        use std::os::fd::AsRawFd;
+        for tls in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut host = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (target, _) = listener.accept().unwrap();
+            abort_connection(target.as_raw_fd(), tls);
+            assert_eq!(connected(target.as_raw_fd()), tls, "tls {tls}");
+            drop(target);
+            let err = std::io::Read::read(&mut host, &mut [0]).map(|_| ());
+            if !tls {
+                assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                continue;
+            }
+            // The FIN of the shutdown may be read before the reset.
+            let start = std::time::Instant::now();
+            while err.is_ok() && host.take_error().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5), "no reset");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     /// At the host's disconnect a kTLS socket often fails the receive
     /// or the last send with EPIPE where plain TCP reads end-of-stream
     /// (spike record 3.3): on a TLS connection that is a close. EIO on
@@ -842,6 +907,38 @@ mod tests {
             assert_eq!(CloseCause::of_recv(false, &os(errno)), CloseCause::Error);
             assert_eq!(CloseCause::of_send(false, &os(errno)), CloseCause::Error);
         }
+    }
+
+    /// A TLS alert or a KeyUpdate that arrives before the queue thread
+    /// has the connection (before the ICReq, or before the Connect)
+    /// fails the control thread's read with EIO. Its error says what
+    /// that may be, as the queue thread's log line does; every other
+    /// error, and every error of a plaintext connection, is unchanged.
+    #[test]
+    fn eio_during_the_setup_of_a_tls_connection_is_named() {
+        let os = std::io::Error::from_raw_os_error;
+        let named = setup_error(true, os(libc::EIO));
+        assert_eq!(named.kind(), os(libc::EIO).kind());
+        let text = named.to_string();
+        assert!(text.contains(TLS_RECORD_NOTE), "{text}");
+        assert!(
+            text.contains("TLS alert") && text.contains("KeyUpdate"),
+            "{text}"
+        );
+        // It says what iotgt does, and claims nothing of nvmet, which
+        // goes on after a warning-level alert.
+        assert!(text.contains("closes the connection"), "{text}");
+        assert!(!text.contains("nvmet"), "{text}");
+        for (tls, errno) in [
+            (false, libc::EIO),
+            (true, libc::EPIPE),
+            (true, libc::ECONNRESET),
+        ] {
+            let err = setup_error(tls, os(errno));
+            assert_eq!(err.raw_os_error(), Some(errno), "tls {tls}");
+        }
+        let eof: std::io::Error = std::io::ErrorKind::UnexpectedEof.into();
+        assert_eq!(setup_error(true, eof).to_string(), "unexpected end of file");
     }
 
     #[test]

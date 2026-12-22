@@ -1,0 +1,659 @@
+#![allow(clippy::cast_possible_truncation)] // test sizes bounded by constants
+
+//! TLS 1.3 with a PSK on an NVMe/TCP port, on the wire: an in-process
+//! target whose PSKs come from an in-memory store, and a TLS client
+//! that is not the target's code (s2n-tls's client, with its own
+//! record layer in user space).
+//!
+//! The target hands the record layer to kernel TLS after the
+//! handshake. Tests that go past the handshake need the kernel's `tls`
+//! module and skip, saying so, on a machine that cannot do kTLS; with
+//! `IOTGT_REQUIRE_KTLS=1` in the environment they fail there instead. The
+//! tests of what is refused, of the first bytes, of the deadline and
+//! of the handshake itself run everywhere: their targets start with
+//! the startup check's kTLS probe replaced.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::tls::{ClientPsk, ConnectError, Hash, POLICY, POLICY_RETRY, TlsStream};
+use common::{Client, HOSTNQN, NQN, Wire, pattern, rw_sqe};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::subsystem::TlsMode;
+use iotgt_nvme::testing::tls::{MemoryPskStore, ktls_probe};
+use iotgt_nvme::{TargetConfig, spec, status};
+
+/// Test keys: any bytes of the hash's length will do.
+const KEY_256: [u8; 32] = [0x5a; 32];
+const KEY_384: [u8; 48] = [0xc3; 48];
+
+const BLOCK: u64 = 512;
+/// 128 KiB: a write by R2T and a read that is one large C2HData.
+const BIG: u32 = 131_072;
+
+/// "At once": far below the handshake deadline that these targets run
+/// with, yet long enough for a machine under load.
+const AT_ONCE: Duration = Duration::from_secs(20);
+/// The deadline of a target whose test is not about the deadline.
+const LONG_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The version 0 identity of [`HOSTNQN`] at [`NQN`] for SHA-256.
+fn identity_256() -> String {
+    format!("NVMe0R01 {HOSTNQN} {NQN}")
+}
+
+/// The version 1 identity of [`HOSTNQN`] at [`NQN`] for SHA-384; the
+/// digest is any base64 text to the target, which matches the whole
+/// identity.
+fn identity_384() -> String {
+    format!(
+        "NVMe1R02 {HOSTNQN} {NQN} hPFzDsbtw6tFvRMmtHJ9kqbmTUvhi4TDTw8vyKlw2bPuR7xQGd2drJLB6BrIVIXZ"
+    )
+}
+
+fn psk_256(identity: &str) -> ClientPsk<'_> {
+    ClientPsk {
+        identity,
+        key: &KEY_256,
+        hash: Hash::Sha256,
+    }
+}
+
+fn psk_384(identity: &str) -> ClientPsk<'_> {
+    ClientPsk {
+        identity,
+        key: &KEY_384,
+        hash: Hash::Sha384,
+    }
+}
+
+/// A store with the two test keys.
+fn store() -> Arc<MemoryPskStore> {
+    let store = MemoryPskStore::new();
+    store.insert(&identity_256(), &KEY_256);
+    store.insert(&identity_384(), &KEY_384);
+    Arc::new(store)
+}
+
+/// A target on a TLS port in `mode` with PSKs from `store`, after
+/// `tune`. The kTLS probe of the startup check is replaced, so the
+/// target starts on any machine.
+fn target_with(
+    mode: TlsMode,
+    store: &Arc<MemoryPskStore>,
+    tune: impl FnOnce(&mut TargetConfig),
+) -> SocketAddr {
+    let mut config = iotgt_nvme::config::single_memory(NQN, 64);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.pin_threads = false;
+    config.proto.tls = mode;
+    config.proto.tls_hooks.psk_store = Some(Arc::clone(store) as _);
+    config.proto.tls_hooks.ktls_probe = Some(|| Ok(()));
+    config.proto.tls_hooks.deadline = Some(LONG_DEADLINE);
+    tune(&mut config);
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
+}
+
+fn target(mode: TlsMode) -> SocketAddr {
+    target_with(mode, &store(), |_| {})
+}
+
+/// Set to `1`, this turns the skip of a test that needs kTLS into a
+/// failure: for a run that is there to run them (the VM run of
+/// `testing/run_tls.sh`), where passing by skipping would pass nothing.
+const REQUIRE_KTLS: &str = "IOTGT_REQUIRE_KTLS";
+
+/// Whether this machine can do kTLS; says why a test is skipped when
+/// it cannot, and fails it instead under [`REQUIRE_KTLS`].
+fn ktls(test: &str) -> bool {
+    match ktls_probe() {
+        Ok(()) => true,
+        Err(e) => {
+            let why = format!(
+                "kernel TLS is not available here ({e}); \
+                 load the `tls` module (as root: modprobe tls) to run it"
+            );
+            assert!(
+                std::env::var_os(REQUIRE_KTLS).is_none_or(|v| v != "1"),
+                "{test}: {REQUIRE_KTLS}=1, and {why}"
+            );
+            // Straight to stderr: the test harness shows what a
+            // passing test prints only on request.
+            let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {why}");
+            false
+        }
+    }
+}
+
+/// A TLS client's NVMe/TCP connection: handshake, then the ICReq
+/// exchange over it.
+fn tls_client(addr: SocketAddr, psk: ClientPsk<'_>, policy: &str) -> Client {
+    let tls = TlsStream::connect(addr, psk, policy).expect("TLS handshake");
+    Client::handshake_on(Wire::Tls(tls), false, false)
+}
+
+/// Write `len` bytes at `slba` and read them back, checking the data.
+fn write_read_verify(io: &mut Client, cid: u16, slba: u64, len: u32, seed: u8) {
+    let data = pattern(len as usize, seed);
+    let nlb0 = u16::try_from(u64::from(len) / BLOCK - 1).unwrap();
+    let in_capsule = len <= 4096;
+    let write = rw_sqe(spec::io_opcode::WRITE, cid, slba, nlb0, len, !in_capsule);
+    if in_capsule {
+        io.send_capsule(&write, &data);
+    } else {
+        io.send_capsule(&write, &[]);
+        let (decoded, _) = io.recv_pdu();
+        let PduKind::R2T { ttag, length, .. } = decoded.kind else {
+            panic!("expected R2T, got {:?}", decoded.kind);
+        };
+        assert_eq!(length, len);
+        io.send_h2c_data(cid, ttag, 0, &data, true);
+    }
+    assert_eq!(io.recv_response().status.get() >> 1, status::SUCCESS);
+
+    let read = rw_sqe(spec::io_opcode::READ, cid + 1, slba, nlb0, len, true);
+    io.send_capsule(&read, &[]);
+    let (decoded, payload) = io.recv_pdu();
+    assert!(
+        matches!(decoded.kind, PduKind::C2HData { .. }),
+        "expected C2HData, got {:?}",
+        decoded.kind
+    );
+    assert_eq!(io.recv_response().status.get() >> 1, status::SUCCESS);
+    assert_eq!(payload, data, "read back {len} bytes at lba {slba}");
+}
+
+/// An admin and an IO queue of one controller, with small and large
+/// I/O on the IO queue.
+fn serve_io(mut admin: Client, mut io: Client) {
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+    io.stream()
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    write_read_verify(&mut io, 10, 0, 4096, 1);
+    for round in 0u8..4 {
+        let slba = 64 + u64::from(round) * (u64::from(BIG) / BLOCK);
+        write_read_verify(&mut io, 20 + 2 * u16::from(round), slba, BIG, round);
+    }
+    admin.enable_controller(2);
+    assert_eq!(admin.keep_alive(3), status::SUCCESS);
+}
+
+/// Read from a raw socket until the target closes it. `Ok` when it
+/// closed (a FIN, or a reset) within `limit` without sending a byte.
+fn closed_without_an_answer(stream: &mut TcpStream, limit: Duration) -> Result<(), String> {
+    stream.set_read_timeout(Some(limit)).unwrap();
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(0) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Ok(n) => Err(format!(
+            "the target answered with {n} bytes: {:02x?}",
+            &buf[..n]
+        )),
+        Err(e) => Err(format!("not closed within {limit:?}: {e}")),
+    }
+}
+
+fn icreq() -> [u8; 128] {
+    let mut pdu = [0u8; 128];
+    let n = iotgt_nvme::pdu::encode_icreq(&mut pdu, false, false, 4);
+    assert_eq!(n, 128);
+    pdu
+}
+
+// ---- the first 8 bytes --------------------------------------------------
+
+/// nvmet resets a plaintext host on a `required` port in 0.15 s; the
+/// host must not wait out the handshake deadline for it.
+#[test]
+fn plaintext_icreq_on_a_tls_only_port_is_closed_at_once_without_an_icresp() {
+    let addr = target(TlsMode::TlsOnly);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(&icreq()).unwrap();
+    closed_without_an_answer(&mut stream, AT_ONCE).unwrap();
+}
+
+#[test]
+fn first_bytes_that_are_neither_icreq_nor_client_hello_are_closed_at_once() {
+    for mode in [TlsMode::TlsOnly, TlsMode::TlsOrPlain] {
+        let addr = target(mode);
+        for garbage in [&[0xffu8; 16][..], b"GET / HTTP/1.1\r\n\r\n", &[0u8; 8]] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(garbage).unwrap();
+            closed_without_an_answer(&mut stream, AT_ONCE)
+                .unwrap_or_else(|e| panic!("{mode:?}, {garbage:02x?}: {e}"));
+        }
+    }
+}
+
+/// When the target closed the connection, counted from `start`, having
+/// sent nothing.
+fn closed_after(stream: &mut TcpStream, start: Instant) -> Duration {
+    closed_without_an_answer(stream, AT_ONCE).unwrap();
+    start.elapsed()
+}
+
+/// A short first segment must not downgrade the port: nvmet takes
+/// fewer than 8 bytes for plaintext. Here the connection is closed at
+/// the deadline, counted from the accept, on either kind of TLS port.
+#[test]
+fn fewer_than_8_bytes_are_closed_at_the_deadline() {
+    let deadline = Duration::from_millis(600);
+    for mode in [TlsMode::TlsOnly, TlsMode::TlsOrPlain] {
+        let addr = target_with(mode, &store(), |c| {
+            c.proto.tls_hooks.deadline = Some(deadline);
+        });
+        for sent in [&icreq()[..4], &[][..]] {
+            // The accept cannot come before the connect, so neither can
+            // the close come before `start + deadline`.
+            let start = Instant::now();
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(sent).unwrap();
+            let closed = closed_after(&mut stream, start);
+            assert!(closed >= deadline, "{mode:?}: closed after {closed:?}");
+        }
+    }
+}
+
+/// The one deadline covers the handshake too: a host that starts a
+/// ClientHello and stalls is closed at the deadline.
+#[test]
+fn a_stalled_handshake_is_closed_at_the_deadline() {
+    let deadline = Duration::from_millis(600);
+    let addr = target_with(TlsMode::TlsOnly, &store(), |c| {
+        c.proto.tls_hooks.deadline = Some(deadline);
+    });
+    let start = Instant::now();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    // A record header that promises 512 bytes of ClientHello.
+    stream
+        .write_all(&[
+            0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03,
+        ])
+        .unwrap();
+    let closed = closed_after(&mut stream, start);
+    assert!(closed >= deadline, "closed after {closed:?}");
+}
+
+/// A connection that sends nothing holds nothing up: others are
+/// served while it waits for its deadline.
+#[test]
+fn an_idle_connection_does_not_hold_up_the_next() {
+    let addr = target(TlsMode::TlsOrPlain);
+    let _idle = TcpStream::connect(addr).unwrap();
+    let start = Instant::now();
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
+    assert!(start.elapsed() < AT_ONCE, "took {:?}", start.elapsed());
+}
+
+// ---- TLS-or-plaintext port, the plaintext side --------------------------
+
+#[test]
+fn a_plaintext_host_is_served_on_a_tls_or_plaintext_port() {
+    let addr = target(TlsMode::TlsOrPlain);
+    serve_io(
+        Client::handshake(addr, false, false),
+        Client::handshake(addr, false, false),
+    );
+}
+
+/// An ICReq that arrives in two segments is still an ICReq.
+#[test]
+fn a_slow_icreq_is_served_on_a_tls_or_plaintext_port() {
+    let addr = target(TlsMode::TlsOrPlain);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let pdu = icreq();
+    stream.write_all(&pdu[..4]).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    stream.write_all(&pdu[4..]).unwrap();
+    stream.set_read_timeout(Some(AT_ONCE)).unwrap();
+    let mut icresp = [0u8; 128];
+    stream.read_exact(&mut icresp).expect("an ICResp");
+    assert_eq!(icresp[0], iotgt_nvme::pdu::pdu_type::ICRESP);
+}
+
+// ---- the handshake ------------------------------------------------------
+
+/// The PSK is the one stored under the identity the host offers, and
+/// the identity's hash picks the cipher suite.
+#[test]
+fn the_handshake_completes_with_the_psk_of_the_offered_identity() {
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    let tls = TlsStream::connect(addr, psk_256(&id), POLICY).expect("SHA-256 PSK");
+    assert_eq!(tls.cipher_suite(), "TLS_AES_128_GCM_SHA256");
+    assert!(!tls.handshake_type().contains("HELLO_RETRY"));
+    let id = identity_384();
+    let tls = TlsStream::connect(addr, psk_384(&id), POLICY).expect("SHA-384 PSK");
+    assert_eq!(tls.cipher_suite(), "TLS_AES_256_GCM_SHA384");
+}
+
+/// A host whose key share the target does not take is asked again
+/// (HelloRetryRequest), and the PSK is selected a second time.
+#[test]
+fn the_handshake_completes_after_a_hello_retry_request() {
+    let addr = target(TlsMode::TlsOnly);
+    for (id, psk) in [
+        (identity_256(), psk_256 as fn(&str) -> ClientPsk<'_>),
+        (identity_384(), psk_384),
+    ] {
+        let tls = TlsStream::connect(addr, psk(&id), POLICY_RETRY).expect("handshake");
+        let handshake = tls.handshake_type();
+        assert!(handshake.contains("HELLO_RETRY"), "{handshake}");
+    }
+}
+
+/// The refusal a host must see: a close, at once, with no TLS alert.
+fn refused(addr: SocketAddr, psk: ClientPsk<'_>) {
+    let start = Instant::now();
+    match TlsStream::connect(addr, psk, POLICY) {
+        Err(ConnectError::Closed(_)) => {}
+        Err(ConnectError::Other(e)) => panic!("{}: not a plain close: {e}", psk.identity),
+        Ok(_) => panic!("{}: the handshake completed", psk.identity),
+    }
+    assert!(start.elapsed() < AT_ONCE, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn an_unknown_identity_is_refused() {
+    let addr = target(TlsMode::TlsOnly);
+    // Another host, another subsystem, and the SHA-256 identity with
+    // the other hash id: none of them has a key.
+    for id in [
+        format!("NVMe0R01 nqn.2014-08.org.nvmexpress:uuid:other {NQN}"),
+        format!("NVMe0R01 {HOSTNQN} nqn.2026-06.io.iotgt:other"),
+        format!("NVMe0R02 {HOSTNQN} {NQN}"),
+        // A prefix of a stored identity, and one that it is a prefix of.
+        format!("NVMe0R01 {HOSTNQN} nqn.2026-06.io.iotgt:tes"),
+        format!("NVMe0R01 {HOSTNQN} {NQN}2"),
+    ] {
+        refused(addr, psk_256(&id));
+    }
+}
+
+#[test]
+fn a_wrong_key_is_refused() {
+    let addr = target(TlsMode::TlsOnly);
+    for mode_addr in [addr, target(TlsMode::TlsOrPlain)] {
+        let id = identity_256();
+        let mut psk = psk_256(&id);
+        let wrong = [0x5b; 32];
+        psk.key = &wrong;
+        refused(mode_addr, psk);
+        // The right key under the wrong hash.
+        let mut psk = psk_256(&id);
+        psk.hash = Hash::Sha384;
+        refused(mode_addr, psk);
+    }
+}
+
+/// Identities the target does not serve are refused even when the
+/// store has a key under them: generated PSKs (secure concatenation),
+/// unknown versions and hash ids, and what is not an NVMe identity.
+#[test]
+fn identities_that_are_not_served_are_refused_whatever_the_store_holds() {
+    let store = store();
+    let ids = [
+        format!("NVMe1G01 {HOSTNQN} {NQN} digest"),
+        format!("NVMe2R01 {HOSTNQN} {NQN} digest"),
+        format!("NVMe0R03 {HOSTNQN} {NQN}"),
+        format!("NVMe0R01 {HOSTNQN}"),
+        "client".to_owned(),
+    ];
+    for id in &ids {
+        store.insert(id, &KEY_256);
+    }
+    let addr = target_with(TlsMode::TlsOnly, &store, |_| {});
+    for id in &ids {
+        refused(addr, psk_256(id));
+    }
+}
+
+/// s2n's default is to sleep 10 to 30 s after a failed handshake, on
+/// the thread that serves every handshake. Failed handshakes must not
+/// delay the ones after them.
+#[test]
+fn a_failed_handshake_does_not_stall_the_next_connection() {
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    let start = Instant::now();
+    for _ in 0..3 {
+        let mut psk = psk_256(&id);
+        let wrong = [0x11; 32];
+        psk.key = &wrong;
+        refused(addr, psk);
+    }
+    TlsStream::connect(addr, psk_256(&id), POLICY).expect("the right key, after failures");
+    // Three blinding delays would be 30 s at least.
+    assert!(start.elapsed() < AT_ONCE, "took {:?}", start.elapsed());
+}
+
+/// Keys are looked up at every handshake: a host added while the
+/// target runs is served without a restart.
+#[test]
+fn a_key_added_after_startup_is_found() {
+    let store = Arc::new(MemoryPskStore::new());
+    let addr = target_with(TlsMode::TlsOnly, &store, |_| {});
+    let id = identity_256();
+    refused(addr, psk_256(&id));
+    store.insert(&id, &KEY_256);
+    TlsStream::connect(addr, psk_256(&id), POLICY).expect("the key added meanwhile");
+}
+
+// ---- over kernel TLS ----------------------------------------------------
+
+#[test]
+fn a_sha256_psk_host_connects_and_does_io_over_tls() {
+    if !ktls("a_sha256_psk_host_connects_and_does_io_over_tls") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY),
+        tls_client(addr, psk_256(&id), POLICY),
+    );
+}
+
+#[test]
+fn a_sha384_psk_host_connects_and_does_io_over_tls() {
+    if !ktls("a_sha384_psk_host_connects_and_does_io_over_tls") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_384();
+    serve_io(
+        tls_client(addr, psk_384(&id), POLICY),
+        tls_client(addr, psk_384(&id), POLICY),
+    );
+}
+
+#[test]
+fn a_host_is_served_over_tls_after_a_hello_retry_request() {
+    if !ktls("a_host_is_served_over_tls_after_a_hello_retry_request") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY_RETRY),
+        tls_client(addr, psk_256(&id), POLICY_RETRY),
+    );
+}
+
+#[test]
+fn tls_and_plaintext_hosts_are_both_served_on_a_tls_or_plaintext_port() {
+    if !ktls("tls_and_plaintext_hosts_are_both_served_on_a_tls_or_plaintext_port") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOrPlain);
+    let id = identity_256();
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY),
+        tls_client(addr, psk_256(&id), POLICY),
+    );
+    serve_io(
+        Client::handshake(addr, false, false),
+        Client::handshake(addr, false, false),
+    );
+    // Digests work under TLS as without it.
+    let tls = |()| TlsStream::connect(addr, psk_256(&id), POLICY).expect("TLS handshake");
+    serve_io(
+        Client::handshake_on(Wire::Tls(tls(())), true, true),
+        Client::handshake_on(Wire::Tls(tls(())), true, true),
+    );
+}
+
+/// kTLS refuses zero-copy sends: with `--send-zc` left on for a TLS
+/// connection its first large read drops the connection. Plaintext
+/// connections of the same port keep zero-copy.
+#[test]
+fn a_tls_connection_on_a_send_zc_port_passes_data() {
+    if !ktls("a_tls_connection_on_a_send_zc_port_passes_data") {
+        return;
+    }
+    let addr = target_with(TlsMode::TlsOrPlain, &store(), |c| c.proto.send_zc = true);
+    let id = identity_384();
+    serve_io(
+        tls_client(addr, psk_384(&id), POLICY),
+        tls_client(addr, psk_384(&id), POLICY),
+    );
+    serve_io(
+        Client::handshake(addr, false, false),
+        Client::handshake(addr, false, false),
+    );
+}
+
+/// A host that disconnects (no close_notify, as the Linux host) is
+/// torn down like a plaintext one, and the target goes on serving.
+#[test]
+fn a_tls_host_that_disconnects_leaves_the_target_serving() {
+    if !ktls("a_tls_host_that_disconnects_leaves_the_target_serving") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    for _ in 0..3 {
+        serve_io(
+            tls_client(addr, psk_256(&id), POLICY),
+            tls_client(addr, psk_256(&id), POLICY),
+        );
+    }
+    // A host that goes away in the middle: a FIN, then a reset because
+    // it never read the answers to its last commands. A reset after
+    // the FIN is where kTLS may fail the target's receive or send with
+    // EPIPE (spike record 3.3); whatever the kernel reports, it must be
+    // no more than a close.
+    for _ in 0..3 {
+        let mut admin = tls_client(addr, psk_256(&id), POLICY);
+        let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+        let mut io = tls_client(addr, psk_256(&id), POLICY);
+        assert_eq!(
+            io.connect_io(1, cntlid, 1).status.get() >> 1,
+            status::SUCCESS
+        );
+        let nlb0 = u16::try_from(u64::from(BIG) / BLOCK - 1).unwrap();
+        for cid in 10..14 {
+            io.send_capsule(&rw_sqe(spec::io_opcode::READ, cid, 0, nlb0, BIG, true), &[]);
+        }
+        io.stream().shutdown(std::net::Shutdown::Write).unwrap();
+        drop(io);
+        drop(admin);
+    }
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY),
+        tls_client(addr, psk_256(&id), POLICY),
+    );
+}
+
+/// A TLS host that has stopped reading is aborted at teardown, as a
+/// plaintext one is: it gets a reset, and the target's kernel does not go
+/// on retransmitting to it. A kTLS socket cannot be disconnected since
+/// Linux 6.15, so there the reset comes with the close.
+#[test]
+fn a_tls_host_that_stopped_reading_is_reset_at_teardown() {
+    if !ktls("a_tls_host_that_stopped_reading_is_reset_at_teardown") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+    let mut admin = tls_client(addr, psk_256(&id), POLICY);
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    let mut io = tls_client(addr, psk_256(&id), POLICY);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+    // Far more data than the socket buffers hold, never read: the host's
+    // window closes with the rest unacked in the target's write queue.
+    let nlb0 = u16::try_from(u64::from(BIG) / BLOCK - 1).unwrap();
+    for cid in 0..30 {
+        io.send_capsule(&rw_sqe(spec::io_opcode::READ, cid, 0, nlb0, BIG, true), &[]);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // The target sees the end of the stream and tears the queue down; the
+    // host keeps its socket open and reads nothing.
+    io.stream().shutdown(std::net::Shutdown::Write).unwrap();
+    let start = Instant::now();
+    while io.stream().take_error().unwrap().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "no reset {:?} after the end of the stream",
+            start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The target closed the TLS connection without sending a record:
+/// the TCP socket itself reads end-of-stream (or a reset).
+fn closed_without_a_record(tls: &mut TlsStream) {
+    let mut buf = [0u8; 64];
+    tls.socket().set_read_timeout(Some(AT_ONCE)).unwrap();
+    match tls.socket().read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected a close without a record, got {other:?}"),
+    }
+}
+
+/// A TLS alert from the host ends the connection, wherever it is
+/// received: the kernel fails the receive with EIO on a record that is
+/// not data. The target answers with no record, not even a
+/// close_notify, and goes on serving.
+#[test]
+fn a_tls_alert_from_the_host_closes_the_connection() {
+    if !ktls("a_tls_alert_from_the_host_closes_the_connection") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOnly);
+    let id = identity_256();
+
+    // Before the ICReq: the control thread is the one receiving.
+    let mut tls = TlsStream::connect(addr, psk_256(&id), POLICY).expect("TLS handshake");
+    tls.send_close_notify();
+    closed_without_a_record(&mut tls);
+
+    // On a connected admin queue: its queue thread is.
+    let mut admin = tls_client(addr, psk_256(&id), POLICY);
+    admin.connect(0, 32, 0xFFFF, 1);
+    admin.tls().send_close_notify();
+    closed_without_a_record(admin.tls());
+
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY),
+        tls_client(addr, psk_256(&id), POLICY),
+    );
+}

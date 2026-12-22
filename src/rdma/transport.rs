@@ -111,7 +111,7 @@ impl Transport for RdmaTransport {
     }
 
     fn build_port(cfg: &TargetConfig, bound: SocketAddr) -> io::Result<Arc<NvmePort>> {
-        target::build_port(cfg, bound, TransportType::Rdma)
+        target::build_port(cfg, bound, TransportType::Rdma).map(Arc::new)
     }
 
     fn ctl_ops(

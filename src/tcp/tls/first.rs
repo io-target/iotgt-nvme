@@ -15,22 +15,12 @@ const FIRST_BYTES_LOWAT: libc::c_int = 8;
 const _: () = assert!(FIRST_BYTES_LOWAT as usize == FIRST_BYTES);
 
 fn set_rcvlowat(stream: &TcpStream, bytes: libc::c_int) -> io::Result<()> {
-    // SAFETY: the fd is the stream's open socket, and SO_RCVLOWAT takes
-    // one int, passed with its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVLOWAT,
-            (&raw const bytes).cast(),
-            libc::socklen_t::try_from(size_of::<libc::c_int>()).expect("an int's size"),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    super::ktls::setsockopt(
+        stream.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_RCVLOWAT,
+        &bytes.to_ne_bytes(),
+    )
 }
 
 /// True when the peer has closed or reset: nothing more will arrive.

@@ -14,18 +14,74 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 pub const NQN: &str = "nqn.2026-06.io.iotgt:test";
 pub const HOSTNQN: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-3333-444444444444";
 
+#[cfg(feature = "tls")]
+pub mod tls;
+
+/// What a [`Client`] talks over: the TCP socket itself, or a TLS
+/// session on it.
+pub enum Wire {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(tls::TlsStream),
+}
+
+impl Wire {
+    /// The TCP socket, under TLS or not.
+    pub fn socket(&mut self) -> &mut TcpStream {
+        match self {
+            Wire::Plain(stream) => stream,
+            #[cfg(feature = "tls")]
+            Wire::Tls(tls) => tls.socket(),
+        }
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "tls")]
+            Wire::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "tls")]
+            Wire::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Wire::Plain(stream) => stream.flush(),
+            #[cfg(feature = "tls")]
+            Wire::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
 pub struct Client {
-    stream: TcpStream,
+    stream: Wire,
     hdgst: bool,
     ddgst: bool,
 }
 
 impl Client {
     pub fn handshake(addr: std::net::SocketAddr, hdgst: bool, ddgst: bool) -> Client {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
         // Segmentation-sensitive tests rely on each write hitting the
         // wire immediately (the target side sets nodelay already).
         stream.set_nodelay(true).unwrap();
+        Client::handshake_on(Wire::Plain(stream), hdgst, ddgst)
+    }
+
+    /// The ICReq exchange on a connection that is already set up: a
+    /// TCP socket, or a TLS session after its handshake.
+    pub fn handshake_on(mut stream: Wire, hdgst: bool, ddgst: bool) -> Client {
         let mut buf = [0u8; 128];
         let n = pdu::encode_icreq(&mut buf, hdgst, ddgst, 4);
         stream.write_all(&buf[..n]).unwrap();
@@ -264,7 +320,7 @@ impl Client {
             if left.is_zero() {
                 return false;
             }
-            self.stream.set_read_timeout(Some(left)).unwrap();
+            self.stream.socket().set_read_timeout(Some(left)).unwrap();
             match self.stream.read(&mut buf) {
                 Ok(0) => return true,
                 Ok(_) => {}
@@ -291,9 +347,20 @@ impl Client {
         self.recv_response().status.get() >> 1
     }
 
-    /// Raw stream access (abuse tests).
+    /// The TLS session this client talks over. Panics on a plaintext
+    /// client.
+    #[cfg(feature = "tls")]
+    pub fn tls(&mut self) -> &mut tls::TlsStream {
+        match &mut self.stream {
+            Wire::Tls(tls) => tls,
+            Wire::Plain(_) => panic!("not a TLS client"),
+        }
+    }
+
+    /// Raw stream access (abuse tests): the TCP socket, which under
+    /// TLS carries records, not PDUs.
     pub fn stream(&mut self) -> &mut TcpStream {
-        &mut self.stream
+        self.stream.socket()
     }
 
     pub fn connect(&mut self, qid: u16, sqsize: u16, cntlid: u16, cid: u16) -> u16 {
