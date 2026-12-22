@@ -24,6 +24,15 @@ use crate::subsystem::{NsCache, PortConfig, Subsystem};
 use iotgt::engine::backend::Backend;
 use iotgt::engine::queue::QueueCore;
 
+/// What the TLS handshake of a connection established. A connection
+/// that has one is a TLS connection; a plaintext connection has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsPeer {
+    /// The host NQN of the PSK identity the handshake used: the host
+    /// that the key was made for.
+    pub hostnqn: String,
+}
+
 /// Per-connection dispatch context (single-threaded, shared by the
 /// connection's tasks via `Rc`).
 #[allow(missing_docs)]
@@ -38,6 +47,9 @@ pub struct ConnCtx<B> {
     pub connect_data: Box<ConnectData>,
     /// Peer "ip:port" of this queue's TCP connection (for `LIST_CONTROLLER`).
     pub peer: String,
+    /// Set by the transport before the Connect runs, on a TLS
+    /// connection only; see [`ConnCtx::tls_peer`].
+    tls: OnceCell<TlsPeer>,
     pub role: Role<B>,
 }
 
@@ -130,6 +142,20 @@ pub struct IoState<B> {
 }
 
 impl<B: Backend> ConnCtx<B> {
+    /// Record that this queue's connection is a TLS connection, and
+    /// what its handshake established. The transport calls it once,
+    /// before the queue's Connect runs; a later call changes nothing.
+    pub fn set_tls_peer(&self, peer: TlsPeer) {
+        let _ = self.tls.set(peer);
+    }
+
+    /// The TLS handshake of this queue's connection: `Some` on a TLS
+    /// connection, with the host NQN of its PSK identity, `None` on a
+    /// plaintext one (and on RDMA).
+    pub fn tls_peer(&self) -> Option<&TlsPeer> {
+        self.tls.get()
+    }
+
     /// Context for an admin queue: owns the controller registers.
     pub fn new_admin(
         queue: Rc<QueueCore<Sqe>>,
@@ -146,6 +172,7 @@ impl<B: Backend> ConnCtx<B> {
             registry,
             connect_data,
             peer,
+            tls: OnceCell::new(),
             role: Role::Admin(AdminState {
                 regs: RefCell::new(RegisterState::new(iotgt::engine::MAX_QUEUE_ENTRIES)),
                 cntlid: Cell::new(0),
@@ -184,6 +211,7 @@ impl<B: Backend> ConnCtx<B> {
             registry,
             connect_data,
             peer,
+            tls: OnceCell::new(),
             role: Role::Io(IoState {
                 cntlid: Cell::new(0),
                 subsys: OnceCell::new(),

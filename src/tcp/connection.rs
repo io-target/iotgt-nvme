@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::dispatch::{self, ConnCtx};
+use crate::dispatch::{self, ConnCtx, TlsPeer};
 use crate::fabrics::ConnectData;
 use crate::liveness::Verdict;
 use crate::registry::Registry;
@@ -48,6 +48,9 @@ pub struct QueueConn<B> {
     /// Ship payload-carrying batches as SENDMSG_ZC, gating slot reuse
     /// on the zero-copy notification (--send-zc).
     pub send_zc: bool,
+    /// `Some` on a TLS connection (the socket does kTLS): what its
+    /// handshake established. `None` on a plaintext connection.
+    pub tls: Option<TlsPeer>,
     /// The already-consumed Connect command, to be executed as this
     /// queue's first command.
     pub connect_sqe: Sqe,
@@ -118,6 +121,13 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         )
     };
 
+    // A TLS connection: the socket does kTLS. Nothing on the IO path
+    // looks at this; it names the close in the log, and the Connect
+    // reads the peer from the context.
+    let tls = conn.tls.is_some();
+    if let Some(peer) = conn.tls {
+        ctx.set_tls_peer(peer);
+    }
     on_ctx(&ctx);
     // Should this future be dropped before `retire` below (a panic, or a
     // cancellation), the queue leaks (see `ConnResources`), and this
@@ -154,6 +164,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
             conn.hdr_digest,
             conn.data_digest,
             conn.send_zc,
+            tls,
         );
         async move {
             send.await;
@@ -187,7 +198,17 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     )
     .await
     {
-        debug!(qid = conn.qid, "connection closed: {err}");
+        // Once per connection, after the receive loop has ended.
+        match CloseCause::of_recv(tls, &err) {
+            CloseCause::HostClosed => debug!(qid = conn.qid, "connection closed by the host"),
+            CloseCause::TlsRecord => info!(
+                qid = conn.qid,
+                "connection closed: the receive failed with EIO, which on a TLS \
+                 connection may be a TLS alert or a KeyUpdate from the host; \
+                 iotgt closes the connection on any TLS record that is not data"
+            ),
+            CloseCause::Error => debug!(qid = conn.qid, "connection closed: {err}"),
+        }
     }
 
     // The socket closes with the last clone: leave that to `resources`.
@@ -498,6 +519,44 @@ fn spawn_liveness_task<B: Backend>(
     })
 }
 
+/// How a connection's receive or send path ended, for the log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseCause {
+    /// The host closed or reset the connection: a close, not an error.
+    HostClosed,
+    /// The receive hit a TLS record that carries no data.
+    TlsRecord,
+    /// A transport error.
+    Error,
+}
+
+impl CloseCause {
+    /// What the error `err` of the receive loop means on a connection
+    /// that is TLS or not.
+    fn of_recv(tls: bool, err: &std::io::Error) -> CloseCause {
+        match err.raw_os_error() {
+            // The kernel's TLS receive returns the socket error before
+            // it looks at the receive shutdown, and a reset after the
+            // host's FIN leaves EPIPE there (spike record 3.3).
+            Some(libc::EPIPE) if tls => CloseCause::HostClosed,
+            // A plain receive has no control buffer for the record
+            // type, so kTLS fails it on any record that is not data.
+            Some(libc::EIO) if tls => CloseCause::TlsRecord,
+            _ => CloseCause::Error,
+        }
+    }
+
+    /// What the error `err` of the send loop means on a connection
+    /// that is TLS or not.
+    fn of_send(tls: bool, err: &std::io::Error) -> CloseCause {
+        match err.raw_os_error() {
+            // The last response to a host that has already closed.
+            Some(libc::EPIPE) if tls => CloseCause::HostClosed,
+            _ => CloseCause::Error,
+        }
+    }
+}
+
 /// Send path, run as the queue's sender: `Queue::shutdown` joins it
 /// before freeing anything its gather send references.
 async fn send_task(
@@ -506,9 +565,15 @@ async fn send_task(
     hdr_digest: bool,
     data_digest: bool,
     send_zc: bool,
+    tls: bool,
 ) {
     if let Err(err) = send::send_loop(&queue, &fd, hdr_digest, data_digest, send_zc).await {
-        debug!(qid = queue.qid(), "send loop ended: {err}");
+        match CloseCause::of_send(tls, &err) {
+            CloseCause::HostClosed => debug!(qid = queue.qid(), "send loop ended: the host closed"),
+            CloseCause::TlsRecord | CloseCause::Error => {
+                debug!(qid = queue.qid(), "send loop ended: {err}")
+            }
+        }
         // A dead send path leaves the connection half-alive: the recv
         // loop keeps accepting commands whose responses can never ship,
         // and the host only notices at its IO timeout (~30 s). Shut the
@@ -617,6 +682,7 @@ mod tests {
             sqsize: 4,
             sqhd_disabled: false,
             send_zc: false,
+            tls: None,
             connect_sqe: Sqe::zeroed(),
             connect_data: Box::new(ConnectData::new_zeroed()),
             port,
@@ -707,6 +773,75 @@ mod tests {
 
     async fn await_finished(task: &JoinHandle<()>) {
         poll_until("run_queue to end", || task.is_finished().then_some(())).await;
+    }
+
+    /// What the TLS handshake established travels with the
+    /// connection to the queue's dispatch context, where the Connect
+    /// reads it; a plaintext connection has none.
+    #[test]
+    fn tls_peer_of_the_connection_reaches_the_dispatch_context() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            for tls in [
+                None,
+                Some(TlsPeer {
+                    hostnqn: "nqn.2014-08.org.nvmexpress:uuid:tls-host".into(),
+                }),
+            ] {
+                let (mut conn, mut peer, _active) = io_conn();
+                conn.tls = tls.clone();
+                let seen = Rc::new(RefCell::new(None));
+                let task = tokio::task::spawn_local(run_queue(conn, {
+                    let seen = Rc::clone(&seen);
+                    move |ctx| *seen.borrow_mut() = Some(ctx.tls_peer().cloned())
+                }));
+                await_response(&mut peer).await;
+                assert_eq!(seen.borrow_mut().take().expect("on_ctx ran"), tls);
+                drop(peer);
+                await_finished(&task).await;
+            }
+        });
+    }
+
+    /// At the host's disconnect a kTLS socket often fails the receive
+    /// or the last send with EPIPE where plain TCP reads end-of-stream
+    /// (spike record 3.3): on a TLS connection that is a close. EIO on
+    /// a TLS receive is a record that is not data. On a plaintext
+    /// connection both stay errors.
+    #[test]
+    fn epipe_and_eio_on_a_tls_connection_are_named_for_what_they_are() {
+        let os = std::io::Error::from_raw_os_error;
+        assert_eq!(
+            CloseCause::of_recv(true, &os(libc::EPIPE)),
+            CloseCause::HostClosed
+        );
+        assert_eq!(
+            CloseCause::of_send(true, &os(libc::EPIPE)),
+            CloseCause::HostClosed
+        );
+        assert_eq!(
+            CloseCause::of_recv(true, &os(libc::EIO)),
+            CloseCause::TlsRecord
+        );
+        // Only a receive meets a record; a send that fails with EIO is
+        // an error. So is anything else.
+        assert_eq!(CloseCause::of_send(true, &os(libc::EIO)), CloseCause::Error);
+        assert_eq!(
+            CloseCause::of_recv(true, &os(libc::ECONNRESET)),
+            CloseCause::Error
+        );
+        assert_eq!(
+            CloseCause::of_recv(true, &os(libc::EBADMSG)),
+            CloseCause::Error
+        );
+        assert_eq!(
+            CloseCause::of_recv(true, &std::io::Error::other("no errno")),
+            CloseCause::Error
+        );
+        for errno in [libc::EPIPE, libc::EIO] {
+            assert_eq!(CloseCause::of_recv(false, &os(errno)), CloseCause::Error);
+            assert_eq!(CloseCause::of_send(false, &os(errno)), CloseCause::Error);
+        }
     }
 
     #[test]
