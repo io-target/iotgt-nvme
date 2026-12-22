@@ -660,10 +660,90 @@ fn a_tls_alert_from_the_host_closes_the_connection() {
 
 // ---- TLS at Connect -----------------------------------------------------
 
+/// Another host, with a PSK of its own in [`connect_store`].
+const OTHER_HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:0b0b0b0b-1111-2222-3333-444444444444";
+
+/// The identity of `hostnqn` at `subsysnqn` for SHA-256.
+fn identity_of(hostnqn: &str, subsysnqn: &str) -> String {
+    format!("NVMe0R01 {hostnqn} {subsysnqn}")
+}
+
+/// The test keys, a key of [`OTHER_HOST`] for [`NQN`], and a key of
+/// [`HOSTNQN`] made for another subsystem.
+fn connect_store() -> Arc<MemoryPskStore> {
+    let store = store();
+    store.insert(&identity_of(OTHER_HOST, NQN), &KEY_256);
+    store.insert(&identity_of(HOSTNQN, OTHER_SUBSYS), &KEY_256);
+    store
+}
+
+const OTHER_SUBSYS: &str = "nqn.2026-06.io.iotgt:other";
+
+const INVALID_HOST: u16 = status::CONNECT_INVALID_HOST | status::DNR;
+
 /// The cntlid of a successful admin Connect.
 fn cntlid_of(cqe: &spec::Cqe) -> u16 {
     assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
     u16::try_from(cqe.result.get() & 0xFFFF).unwrap()
+}
+
+/// Access lists are by host NQN: a host with a valid PSK of its own
+/// must not connect under another host's NQN (design 5.3; nvmet does
+/// not check). The Connect fails with a status, on the admin queue and
+/// on an IO queue, and the target goes on serving.
+#[test]
+fn a_connect_as_another_host_than_the_psks_is_refused() {
+    if !ktls("a_connect_as_another_host_than_the_psks_is_refused") {
+        return;
+    }
+    let addr = target_with(TlsMode::TlsOnly, &connect_store(), |_| {});
+    let own = identity_256();
+    let others = identity_of(OTHER_HOST, NQN);
+
+    // The admin queue, either way round.
+    let mut admin = tls_client(addr, psk_256(&own), POLICY);
+    let cqe = admin.connect_admin_as(OTHER_HOST, 1);
+    assert_eq!(cqe.status.get() >> 1, INVALID_HOST);
+    let mut admin = tls_client(addr, psk_256(&others), POLICY);
+    let cqe = admin.connect_admin(NQN, 60_000, 1);
+    assert_eq!(cqe.status.get() >> 1, INVALID_HOST);
+    // Discovery is not exempt.
+    let mut admin = tls_client(addr, psk_256(&others), POLICY);
+    let cqe = admin.connect_admin(iotgt_nvme::fabrics::DISCOVERY_NQN, 0, 1);
+    assert_eq!(cqe.status.get() >> 1, INVALID_HOST);
+
+    // An IO queue: the Connect names the controller's host, the TLS
+    // session of this connection is another host's.
+    let mut admin = tls_client(addr, psk_256(&own), POLICY);
+    let cntlid = cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    let mut io = tls_client(addr, psk_256(&others), POLICY);
+    assert_eq!(io.connect_io(1, cntlid, 1).status.get() >> 1, INVALID_HOST);
+    // The queue was not installed: the right host takes qid 1.
+    let mut io = tls_client(addr, psk_256(&own), POLICY);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+    // The other host is served under its own NQN.
+    let mut admin = tls_client(addr, psk_256(&others), POLICY);
+    cntlid_of(&admin.connect_admin_as(OTHER_HOST, 1));
+}
+
+/// Only the host NQN of the identity is compared: a PSK made for
+/// another subsystem serves this one and discovery.
+#[test]
+fn the_subsystem_of_the_psk_identity_is_not_compared() {
+    if !ktls("the_subsystem_of_the_psk_identity_is_not_compared") {
+        return;
+    }
+    let addr = target_with(TlsMode::TlsOnly, &connect_store(), |_| {});
+    let id = identity_of(HOSTNQN, OTHER_SUBSYS);
+    serve_io(
+        tls_client(addr, psk_256(&id), POLICY),
+        tls_client(addr, psk_256(&id), POLICY),
+    );
+    let mut admin = tls_client(addr, psk_256(&id), POLICY);
+    cntlid_of(&admin.connect_admin(iotgt_nvme::fabrics::DISCOVERY_NQN, 0, 1));
 }
 
 /// A TLS-or-plaintext port whose subsystem admits only [`HOSTNQN`],
