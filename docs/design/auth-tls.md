@@ -581,6 +581,10 @@ issue #6) can proceed in parallel. Issue #7 needs both.
 - Whether an IO queue whose TLS state differs from its admin queue's
   should be refused. Check what nvmet does in issue #6 first, then
   match it, or refuse if nvmet has no rule.
+  Issue #6: nvmet has no rule (`nvmet_execute_io_connect` and
+  `nvmet_ctrl_find_get` compare the NQNs and the cntlid, and nothing
+  reads `sq->tls_key` there), so iotgt refuses, either way round, with
+  CONNECT_INVALID_PARAM|DNR.
 
 ## 8. Research questions still open
 
