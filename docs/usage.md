@@ -14,8 +14,8 @@ TCP.
 
 The client subcommands (`ctl`/`list`/`stat`) default to the socket of the
 `--transport` given (or pass `--socket`). With `--transport rdma`, the
-TCP-only flags `--send-zc`, `--no-hdgst`, `--no-ddgst` and a non-zero
-`--recv-buf-mb` are rejected (exit 2).
+TCP-only flags `--send-zc`, `--no-hdgst`, `--no-ddgst`, `--tls-keyring`
+and a non-zero `--recv-buf-mb` are rejected (exit 2).
 
 ## Running the target
 
@@ -43,6 +43,7 @@ iotgt-nvme --config /etc/nvmet/config.json --io-threads 4
 | `--control-socket <path>` | see table above | control socket, mode 0600; refuses a path a live instance serves |
 | `--no-hdgst` / `--no-ddgst` | allowed | TCP only: refuse header / data digest |
 | `--send-zc` | off | TCP only, experimental: `SENDMSG_ZC`; fails at startup if unsupported; loopback always copies |
+| `--tls-keyring <name>` | `.nvme` | TCP only: the keyring a TLS port reads its PSKs from. Nothing reads it yet (issue #6) |
 | `--recv-buf-mb <n>` | `0` | TCP only: zero-copy recv ring per IO connection ([`nvme-tcp.md`](nvme-tcp.md)) |
 | `--poll` | off | RDMA only: busy-poll while IO is in flight ([`nvme-rdma.md`](nvme-rdma.md)) |
 

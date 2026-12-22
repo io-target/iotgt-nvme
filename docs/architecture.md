@@ -524,6 +524,7 @@ and checked before any thread starts.
 |-------|----------|
 | Ports | each port of the binary's transport gives a listen address |
 | Port TLS mode | `addr.treq` and `addr.tsas` of a TCP port give a `subsystem::TlsMode`: `Plain`, `TlsOnly` or `TlsOrPlain`, read as nvmet reads them (`Addr::tls_mode` in `nvmet`). It travels as `NvmeConfig.tls` to `PortConfig.tls`, which the TCP handshake reads through `NvmePort::tls_mode()`. An RDMA port is always `Plain`. A request for a secure channel that cannot be met is refused at load |
+| TLS keyring | `--tls-keyring <NAME>` (default `.nvme`) is carried as `NvmeConfig.tls_keyring`, which the handshake receives with the config. Nothing reads keys yet |
 | Startup check | a TLS port in a build without the `tls` feature is refused (`config::check_tls_build`), before any port process is forked |
 | TLS ports today | the TLS handshake is not built yet (issue #6): `TcpTransport::handshake` closes every connection to a TLS port, in both TLS modes, and never answers in plaintext |
 | Several ports | `config::apply_file()` forks one process per port (`iotgt::harness::fork_per_port`), before any thread exists: fork is only safe in a single-threaded process |
