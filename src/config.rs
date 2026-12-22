@@ -48,6 +48,10 @@ pub struct NvmeConfig {
     /// (`--tls-keyring`, default [`DEFAULT_TLS_KEYRING`]). Read by the
     /// TLS handshake only; a plain port never looks at it.
     pub tls_keyring: String,
+    /// Test hooks of a TLS port; all unset in production.
+    #[cfg(feature = "tls")]
+    #[doc(hidden)]
+    pub tls_hooks: crate::tcp::tls::Hooks,
     /// Subsystems served on this port.
     pub subsystems: Vec<SubsystemConfig>,
     /// DH-HMAC-CHAP settings of every host entry, keyed or not, by
@@ -88,6 +92,8 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
             recv_buf_bytes: 0,
             tls: TlsMode::Plain,
             tls_keyring: DEFAULT_TLS_KEYRING.into(),
+            #[cfg(feature = "tls")]
+            tls_hooks: Default::default(),
             hosts: Arc::default(),
             subsystems: vec![SubsystemConfig {
                 nqn: nqn.into(),
@@ -120,15 +126,28 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
 /// port derives `<socket>.port<id>` and dies with the parent
 /// (`PDEATHSIG`).
 ///
+/// A port the target cannot serve stops the call before any process is
+/// forked: a TLS port in a build without the `tls` feature, or on a
+/// machine without kernel TLS or without the PSK keyring that
+/// `cfg.proto.tls_keyring` names (so that is set before the call).
+///
 /// Must be called before the target is spawned; the multi-port path
 /// verifies the process is still single-threaded and errors otherwise.
 pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) -> io::Result<()> {
     let targets = crate::nvmet::load(path, trtype).map_err(io::Error::other)?;
     let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
     // Before any port process is forked: one port that cannot be served
-    // stops them all.
+    // stops them all, before any of them serves.
     for target in &targets {
         check_tls_build(target.tls)
+            .map_err(|e| io::Error::other(format!("port {}: {e}", target.portid)))?;
+    }
+    // What every TLS port needs is the same (kernel TLS and the PSK
+    // keyring), so it is checked once. Each port's process then sets up
+    // its own TLS state, which a fork does not carry.
+    #[cfg(feature = "tls")]
+    if let Some(target) = targets.iter().find(|target| target.tls.is_tls()) {
+        crate::tcp::tls::check(&cfg.proto)
             .map_err(|e| io::Error::other(format!("port {}: {e}", target.portid)))?;
     }
     let (index, mine) = iotgt::harness::fork_per_port(targets)?;

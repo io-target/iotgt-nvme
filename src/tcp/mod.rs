@@ -43,6 +43,12 @@ pub(in crate::tcp) const CONNECT_DISABLE_SQFLOW: u8 = 1 << 2;
 
 /// Start an NVMe/TCP target's control thread; returns the bound address (for
 /// ephemeral-port tests). Runs until the process exits.
+///
+/// A TLS port is refused in a build without the `tls` feature. Its other
+/// startup checks, kernel TLS and the PSK keyring, run on the control
+/// thread when the port model is built (`TcpTransport::build_port`),
+/// before the first connection is accepted; their refusal is this
+/// call's error too.
 pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {
     crate::config::check_tls_build(config.proto.tls).map_err(io::Error::other)?;
     if config.proto.send_zc {

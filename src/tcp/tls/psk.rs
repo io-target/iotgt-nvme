@@ -24,7 +24,6 @@ impl Psk {
     }
 
     /// The key bytes, for the TLS library only.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the handshake is its caller"))]
     pub(super) fn expose(&self) -> &[u8] {
         &self.0
     }

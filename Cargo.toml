@@ -29,6 +29,13 @@ path = "src/lib.rs"
 name = "iotgt-nvme"
 path = "src/main.rs"
 
+# The TLS wire tests drive the target with s2n-tls's client, which only
+# a build with the `tls` feature has.
+[[test]]
+name = "tls"
+path = "tests/tls.rs"
+required-features = ["tls"]
+
 [dependencies]
 # The protocol-neutral engine: slot engine, reactor, send harness, queue
 # lifetime, backends, and the queue-thread pool / control API both transports

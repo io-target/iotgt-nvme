@@ -65,6 +65,15 @@ pub mod tls_psk;
 #[doc(hidden)]
 pub mod testing {
     pub use crate::offload::{PoolBlock, block_pool};
+
+    /// A TLS port without a kernel keyring: the hooks go into
+    /// `NvmeConfig::tls_hooks` before the target is spawned.
+    #[cfg(feature = "tls")]
+    pub mod tls {
+        pub use crate::tcp::tls::Hooks;
+        pub use crate::tcp::tls::ktls::probe as ktls_probe;
+        pub use crate::tcp::tls::psk::{MemoryPskStore, Psk, PskStore};
+    }
 }
 
 pub use config::TargetConfig;

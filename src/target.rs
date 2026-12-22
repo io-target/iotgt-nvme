@@ -27,6 +27,11 @@ pub struct NvmePort {
     /// The port's live controllers; cntlids come from the configured
     /// `cntlid_range`.
     pub registry: Arc<Registry>,
+    /// The TLS state of a TCP port that does TLS; `None` on a plain
+    /// port, and always on RDMA. The TCP handshake serves a connection
+    /// through it before the ICReq exchange.
+    #[cfg(feature = "tls")]
+    pub(crate) tls: Option<crate::tcp::tls::Acceptor>,
 }
 
 impl NvmePort {
@@ -40,12 +45,13 @@ impl NvmePort {
 /// Build the port state from the configured subsystems. `bound` is the
 /// listener's actual local address, so ephemeral ports (`--listen …:0`)
 /// report the real port in discovery log entries and `LIST_CONTROLLER`,
-/// not the configured 0. `trtype` is the serving fabric.
+/// not the configured 0. `trtype` is the serving fabric. The port comes
+/// without TLS state; the TCP transport adds it for a TLS port.
 pub fn build_port(
     cfg: &TargetConfig,
     bound: SocketAddr,
     trtype: TransportType,
-) -> io::Result<Arc<NvmePort>> {
+) -> io::Result<NvmePort> {
     let nvme = &cfg.proto;
     let mut subsystems = BTreeMap::new();
     for spec in &nvme.subsystems {
@@ -96,7 +102,12 @@ pub fn build_port(
         hosts: Arc::clone(&nvme.hosts),
     });
     let registry = Registry::new(nvme.cntlid_range.0, nvme.cntlid_range.1);
-    Ok(Arc::new(NvmePort { port, registry }))
+    Ok(NvmePort {
+        port,
+        registry,
+        #[cfg(feature = "tls")]
+        tls: None,
+    })
 }
 
 /// The NVMe control ops over `port`. `notify` routes a controller event

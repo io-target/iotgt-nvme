@@ -11,16 +11,57 @@ use std::sync::Arc;
 
 use crate::TargetConfig;
 use crate::config::NvmeConfig;
+use crate::dispatch::TlsPeer;
 use crate::event::CtrlEvent;
 use crate::subsystem::TransportType;
 use crate::target::{self, NvmePort};
-use crate::tcp::connection::{ConnPermit, QueueConn, run_queue as tcp_run_queue};
+use crate::tcp::connection::{ConnPermit, QueueConn, run_queue as tcp_run_queue, setup_error};
 use crate::tcp::handshake::{accept_handshake, read_connect};
 use iotgt::backend::AnyBackend;
 use iotgt::control::server::CtlOps;
 use iotgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 
 use crate::tcp::{CONNECT_DISABLE_SQFLOW, sqsize_cap};
+
+/// The start of a connection on a TLS port, before the ICReq exchange:
+/// `Some` after a TLS handshake, with the socket switched to kTLS;
+/// `None` for a connection that goes on in plaintext (any connection
+/// on a plain port, and an ICReq on a TLS-or-plaintext port). An error
+/// closes the connection, with no plaintext answer.
+#[cfg(feature = "tls")]
+async fn start_tls(
+    stream: &tokio::net::TcpStream,
+    port: &NvmePort,
+    accepted: tokio::time::Instant,
+) -> io::Result<Option<TlsPeer>> {
+    // `build_port` gives every TLS port its acceptor, and no other
+    // port one: a port without it is a plain port.
+    debug_assert_eq!(port.tls.is_some(), port.tls_mode().is_tls());
+    match &port.tls {
+        Some(acceptor) => acceptor.accept(stream, accepted).await,
+        None => Ok(None),
+    }
+}
+
+/// A build without the `tls` feature serves no TLS port: startup
+/// refuses one (`config::check_tls_build`), and should a connection
+/// reach such a port all the same, it is closed without a plaintext
+/// answer.
+#[cfg(not(feature = "tls"))]
+async fn start_tls(
+    _stream: &tokio::net::TcpStream,
+    port: &NvmePort,
+    _accepted: tokio::time::Instant,
+) -> io::Result<Option<TlsPeer>> {
+    if port.tls_mode().is_tls() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this port asks for TLS (tsas 'tls1.3'), which this build cannot serve; \
+             closing without a plaintext answer",
+        ));
+    }
+    Ok(None)
+}
 
 /// NVMe/TCP transport: a `TcpListener`, the ICReq/ICResp + first-Connect
 /// handshake, and the TCP `run_queue`.
@@ -50,7 +91,23 @@ impl Transport for TcpTransport {
     }
 
     fn build_port(cfg: &TargetConfig, bound: SocketAddr) -> io::Result<Arc<NvmePort>> {
-        target::build_port(cfg, bound, TransportType::Tcp)
+        // The startup checks of a TLS port, and what it serves TLS
+        // with: before the namespaces are opened, and before the first
+        // accept.
+        #[cfg(feature = "tls")]
+        let tls = cfg
+            .proto
+            .tls
+            .is_tls()
+            .then(|| crate::tcp::tls::Acceptor::new(&cfg.proto))
+            .transpose()?;
+        #[allow(unused_mut)]
+        let mut port = target::build_port(cfg, bound, TransportType::Tcp)?;
+        #[cfg(feature = "tls")]
+        {
+            port.tls = tls;
+        }
+        Ok(Arc::new(port))
     }
 
     fn ctl_ops(
@@ -67,29 +124,27 @@ impl Transport for TcpTransport {
         port: Arc<NvmePort>,
         permit: ConnPermit,
     ) -> io::Result<(Route, Self::Conn)> {
+        // The TLS deadline counts from the accept; this task was
+        // spawned right after it.
+        let accepted = tokio::time::Instant::now();
         let (mut stream, _peer) = raw;
-        // Until the TLS handshake is served (issue #6), a TLS port
-        // serves nothing: answering in plaintext would be a silent
-        // downgrade. That holds for a port that takes plaintext too,
-        // since a host sent there for TLS could not get it. Dropping
-        // the stream closes the connection; the harness logs the error
-        // with the peer.
-        if port.tls_mode().is_tls() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this port asks for TLS (tsas 'tls1.3'), which is not served yet; \
-                 closing without a plaintext answer",
-            ));
-        }
         stream.set_nodelay(true)?;
+        let tls = start_tls(&stream, &port, accepted).await?;
+        // kTLS refuses zero-copy sends: a TLS connection uses plain
+        // sends even under `--send-zc`, which the plaintext connections
+        // of the same port keep.
+        let send_zc = cfg.proto.send_zc && tls.is_none();
+        // On a TLS connection an EIO of either read is named.
+        let named = |err| setup_error(tls.is_some(), err);
         let negotiated = accept_handshake(
             &mut stream,
             cfg.proto.allow_hdgst,
             cfg.proto.allow_ddgst,
             crate::tcp::MAX_H2C_DATA,
         )
-        .await?;
-        let first = read_connect(&mut stream, negotiated).await?;
+        .await
+        .map_err(named)?;
+        let first = read_connect(&mut stream, negotiated).await.map_err(named)?;
         let connect = first.connect();
         let qid = connect.qid.get();
         let entries = connect.sqsize.get() as u32 + 1;
@@ -113,8 +168,8 @@ impl Transport for TcpTransport {
             #[allow(clippy::cast_possible_truncation)]
             sqsize: entries as u16,
             sqhd_disabled,
-            send_zc: cfg.proto.send_zc,
-            tls: None,
+            send_zc,
+            tls,
             connect_sqe: first.sqe,
             connect_data: first.data,
             port: Arc::clone(&port.port),
