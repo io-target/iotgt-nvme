@@ -30,6 +30,12 @@ never a panic or a silent close.
   - [Words used in this guide](#words-used-in-this-guide)
   - [One write and one read](#one-write-and-one-read)
 - [Handshake (control thread)](#handshake-control-thread)
+- [TLS (control thread, before the ICReq)](#tls-control-thread-before-the-icreq)
+  - [From accept to the ICReq](#from-accept-to-the-icreq)
+  - [What closes a connection before the ICReq](#what-closes-a-connection-before-the-icreq)
+  - [Checks at Connect](#checks-at-connect)
+  - [The queue thread on a TLS connection](#the-queue-thread-on-a-tls-connection)
+  - [How a TLS connection ends](#how-a-tls-connection-ends)
 - [Per-connection task set](#per-connection-task-set)
 - [Recv: PDU phase machine](#recv-pdu-phase-machine)
   - [Recv wiring (`recv.rs`)](#recv-wiring-recvrs)
@@ -88,7 +94,7 @@ Plain Tokio, one task per accepted socket (`handshake.rs`,
 
 | Step | Check or action |
 |------|-----------------|
-| 1. Accept | set `TCP_NODELAY` |
+| 1. Accept | set `TCP_NODELAY`. On a TLS port the TLS steps run here, before step 2: see [TLS](#tls-control-thread-before-the-icreq) |
 | 2. ICReq | PFV must be 1.0; HPDA must be 0 |
 | 3. ICResp | MAXH2CDATA = 16 MiB. HDGST / DDGST are on only if the host asks **and** the policy allows |
 | 4. First capsule | must be Connect with 1024 bytes of data (DDGST checked) |
@@ -97,8 +103,151 @@ Plain Tokio, one task per accepted socket (`handshake.rs`,
 
 - **Any failure just closes the socket.** No C2HTermReq, no Connect
   status. This is a known gap.
+- **On a TLS connection steps 2 to 6 are the same code.** The socket
+  already does TLS in the kernel, so the reads and writes here carry
+  plaintext PDUs.
 - **The Connect command is not run here.** It moves with the socket and
   becomes the queue's first command.
+
+## TLS (control thread, before the ICReq)
+
+A TCP port can serve TLS 1.3 with a pre-shared key. The port's mode
+comes from the config file ([`usage.md`](usage.md#port-security)):
+plaintext only, TLS only, or both ("TLS-or-plaintext"). The code is
+`tcp::tls`, in a build with the `tls` cargo feature (on by default).
+[`architecture.md`](architecture.md) §4.2 has the as-built detail of
+each piece; this section follows one connection.
+
+| Word | Meaning |
+|------|---------|
+| PSK | pre-shared key: a secret that the host and the target both hold before they connect. NVMe/TCP TLS uses no certificates |
+| PSK identity | the name of a PSK, sent by the host in its first TLS message: `NVMe<v>R<hh> <hostnqn> <subsysnqn>[ <digest>]`. `<v>` is the identity version (0 or 1), `<hh>` the hash (01 = SHA-256, 02 = SHA-384), and version 1 ends with a digest of the key |
+| ClientHello | the first message of a TLS handshake, from the host. It carries the PSK identity |
+| kTLS | kernel TLS: the kernel encrypts and decrypts the TLS records of a socket, so the program reads and writes plaintext on it |
+| PSK store | where the target gets a PSK by its identity. In a running target it is a kernel keyring (`--tls-keyring`, default `.nvme`) |
+| Alert, KeyUpdate | TLS records that carry no application data: an alert reports an error or a close; a KeyUpdate asks for new keys |
+| close_notify | the alert a TLS endpoint may send before it closes |
+
+The target does the TLS handshake itself, with the s2n-tls library, on
+the control thread. It runs no `tlshd` and has no TLS record code of
+its own: after the handshake the socket is switched to kTLS, and the
+ICReq exchange, the Connect and the queue thread use it as they use a
+plain TCP socket.
+
+### From accept to the ICReq
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant C as control thread
+    participant S as PSK store
+    participant Q as queue thread
+    H->>C: TCP connect
+    Note over C: wait for the first 8 bytes, peek at them
+    H->>C: ClientHello with one PSK identity
+    C->>S: look up the identity
+    S-->>C: the PSK
+    C->>H: rest of the TLS 1.3 handshake
+    H->>C: Finished
+    Note over C: switch the socket to kTLS, both directions
+    H->>C: ICReq
+    C->>H: ICResp
+    H->>C: Connect capsule
+    C->>Q: the socket, the Connect, the host NQN of the identity
+    Note over Q: run the Connect with the checks below
+    Q->>H: Connect response
+```
+
+| Step | What happens |
+|------|--------------|
+| 1. First 8 bytes | `tls::first::peek` waits until 8 bytes have arrived (the size of the NVMe/TCP common header) and looks at them with `MSG_PEEK`, so they stay in the socket; `tls_psk::classify` says what they are. An ICReq header is type 0, HLEN 128, PLEN 128. A ClientHello is a TLS handshake record (type 22, version 3.x) whose first message is type 1 |
+| 2. Decide | ClientHello: go on with step 3. ICReq on a TLS-or-plaintext port: skip to the plain handshake; the connection is a plaintext one from here on. Anything else closes the connection (next table) |
+| 3. TLS handshake | s2n-tls reads and writes the socket itself. TLS 1.3 only, TLS_AES_128_GCM_SHA256 or TLS_AES_256_GCM_SHA384, PSK only, no certificate, no session tickets |
+| 4. PSK lookup | inside step 3. The identity the host offers is parsed, then the PSK store is asked for the key stored under exactly that identity. The hash in the identity picks the cipher suite: 01 gives AES-128-GCM, 02 gives AES-256-GCM. The keyring is searched at every handshake, so a key added while the target runs is found |
+| 5. kTLS switch | the keys of the finished handshake go to the kernel for send and for receive, and the s2n connection is freed. `TLS_RX_EXPECT_NO_PAD` is then set, which lets the kernel decrypt a record straight into the reader's buffer |
+| 6. Plain handshake | [steps 2 to 6 above](#handshake-control-thread), unchanged. The host NQN of the PSK identity travels with the socket to the queue thread (`QueueConn.tls`) |
+
+One deadline covers steps 1 to 5: 10 s from the accept
+(`tls::HANDSHAKE_DEADLINE`, the default of nvmet's
+`tls_handshake_timeout`). Each connection is its own task, so one that
+waits does not hold up the next.
+
+### What closes a connection before the ICReq
+
+Before the ICReq exchange no PDU can carry an error, so each of these
+closes the socket at once: no TLS alert, no C2HTermReq, no fallback to
+plaintext. Kernel nvmet closes in the same places. The reason is in the
+target's log, as a warning that starts `connection setup failed:`.
+
+| Cause | Port mode | Text in the warning |
+|-------|-----------|---------------------|
+| An ICReq, from a host that does no TLS | TLS only | `a plaintext ICReq on a TLS-only port (treq 'required')`. The ICReq is left unread, so the close is a TCP reset |
+| First bytes that are neither an ICReq nor a ClientHello | both TLS modes | `the first bytes are neither a TLS ClientHello nor an ICReq` |
+| The host closes before 8 bytes | both TLS modes | `the peer closed after <n> bytes` |
+| Fewer than 8 bytes, or an unfinished handshake, at the deadline | both TLS modes | `no TLS handshake within 10s of the accept` |
+| An identity the store has no key for | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
+| An identity that is not served: an unknown version or hash, a generated PSK (`G` in place of `R`), not printable ASCII, longer than 521 bytes | both TLS modes | `TLS handshake failed: PSK identity '<identity>': <reason>`. In every text of this table `<identity>` is at most 256 characters, bytes that are not printable escaped; a longer one ends in `... (<n> bytes)` |
+| The keyring cannot be read | both TLS modes | `TLS handshake failed: PSK lookup for identity '<identity>': <error>` |
+| A key that differs from the host's | both TLS modes | `TLS handshake failed: s2n <error>` |
+| The kernel refuses the kTLS switch | both TLS modes | `TLS handshake done, but no kTLS: <error>` |
+
+Identities are logged; key bytes never are.
+
+A Linux host sees a failed handshake as a connect that fails with
+-110, and the plaintext refusal as one that fails with -104, the same
+as from kernel nvmet (`testing/run_tls.sh` compares the two targets).
+
+### Checks at Connect
+
+The Connect runs on the queue thread (`fabrics_exec::connect`). On a
+TLS connection it has the host NQN of the PSK identity
+(`ConnCtx::tls_peer()`), and three rules use it.
+
+| Rule | Applies to | Result when broken |
+|------|-----------|--------------------|
+| The host NQN in the Connect must be the host NQN of the PSK identity | admin and IO queues, the discovery subsystem too | CONNECT_INVALID_HOST\|DNR, and one warning with both NQNs: `connect refused: the TLS PSK was made for another host` |
+| An IO queue is TLS if and only if its admin queue is | IO queues (`Registry::install_io_queue`) | CONNECT_INVALID_PARAM\|DNR |
+| A host with a DH-HMAC-CHAP key is not asked to authenticate | the admin queue of a TLS connection | nothing is refused: the Connect response has no ATR bit, no command is gated, and IO queues may connect at once |
+
+- **Why the host NQN is checked.** Access lists name hosts by NQN.
+  Without the check a host with any valid PSK could connect under
+  another host's NQN. The subsystem NQN of the identity is not
+  compared, so one PSK can serve several subsystems and discovery.
+  nvmet does not check.
+- **Why the TLS state must match.** A plaintext queue must not join a
+  controller whose host proved itself with a PSK, nor a TLS queue a
+  plaintext controller. This can only come up on a TLS-or-plaintext
+  port. The Linux host opens every queue of a controller the same way.
+- **Authentication on a TLS queue.** As in nvmet, the PSK stands in
+  for DH-HMAC-CHAP. An AUTH_SEND or AUTH_RECEIVE that the host sends
+  all the same gets INVALID_FIELD\|DNR, as on any queue that was not
+  asked to authenticate. The same host on a plaintext connection of a
+  TLS-or-plaintext port is asked as usual.
+
+The statuses are final (DNR), so the host stops instead of retrying.
+
+### The queue thread on a TLS connection
+
+There is no TLS code on the IO path. The recv loop, the slot tasks and
+the send loop run as described below; the kernel encrypts each
+`sendmsg` and decrypts each receive.
+
+One thing differs: **zero-copy send is off.** kTLS refuses zero-copy
+sends, so a TLS connection uses copying sends also under `--send-zc`
+(`QueueConn.send_zc`). Plaintext connections of the same port keep
+zero-copy.
+
+### How a TLS connection ends
+
+| Event | What the target does |
+|-------|----------------------|
+| The host disconnects | the normal [teardown](#teardown-steps). On a kTLS socket the receive, or the last send, often fails with `EPIPE` where plain TCP reads end-of-stream; both are logged as a close by the host, not as an error |
+| A TLS alert or a KeyUpdate arrives | the receive fails with `EIO`: a plain receive cannot take a record that is not data. The target logs `connection closed: the receive failed with EIO, which on a TLS connection may be a TLS alert or a KeyUpdate from the host; iotgt closes the connection on any TLS record that is not data` and runs the normal teardown (kernel nvmet goes on after a warning-level alert: [`nvmet-comparison.md`](nvmet-comparison.md) §2). The same `EIO` during the ICReq exchange or the read of the Connect closes the connection from the control thread, with the same text in the `connection setup failed:` warning |
+| The target closes (teardown, keep-alive expiry, a protocol error) | the socket is shut down and closed as on plain TCP. The target sends no close_notify and no other alert, as nvmet sends none. A C2HTermReq, where one is due, goes out as an encrypted PDU first |
+
+The target never sends a KeyUpdate, and it cannot follow one: the
+connection closes. The Linux host sends none, and fails its own
+receive when it gets one.
 
 ## Per-connection task set
 
@@ -293,6 +442,10 @@ notifications, so a tag release never waits for new work.
 | Fixed buffer | the send arena is carved from the registered pool, so headers and payloads share one `buf_index` (`IORING_SEND_VECTORIZED`, no per-send pin). The first `EINVAL` / `EFAULT` / `EOPNOTSUPP` turns it off for the connection |
 | Batch cap | stop gathering at 1 MiB of payload (`ZC_GATHER_CAP`) |
 | Pin failure | `ENOMEM` / `ENOBUFS` (for example `RLIMIT_MEMLOCK`) → copy that batch |
+
+**Not on TLS connections.** kTLS refuses zero-copy sends, so a TLS
+connection always copies
+([above](#the-queue-thread-on-a-tls-connection)).
 
 **Why not `MSG_SPLICE_PAGES`, as nvmet does?** Splice gives pages to the
 skb and never says when they are free. That is fine for nvmet's fresh
@@ -510,6 +663,13 @@ Why the abort exists:
   task's notifications. Otherwise it would leave an orphaned socket
   retransmitting after the close.
 - Kernel nvmet aborts the same way (`sock_no_linger()` before release).
+
+On a kTLS socket, which is never disconnected (Linux 6.15 and later
+refuse it, and before that it was not safe):
+
+- The abort sets `SO_LINGER` `{1, 0}` instead, so the close sends the RST
+  and purges the queues.
+- The flush wait ends at its own limit, 2.5 s, and the close follows.
 
 What the abort costs:
 

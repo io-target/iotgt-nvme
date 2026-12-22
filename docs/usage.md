@@ -1,11 +1,12 @@
 # iotgt command-line usage
 
-One binary, `iotgt-nvme`. Build with `cargo build --release`
-(`--no-default-features` drops the RDMA transport and its rdma-core /
-libclang build requirement, and the `tls` feature with its C build of
-s2n and AWS-LC); it lands in
-`target/release/`. The build needs Rust 1.91 or later. `--transport` picks the fabric; examples use the default,
-TCP.
+One binary, `iotgt-nvme`. Build with `cargo build --release`; it lands
+in `target/release/`. The build needs Rust 1.91 or later. Two cargo
+features are on by default: `rdma` (the RDMA transport; needs the
+rdma-core headers and libclang) and `tls` (TLS on NVMe/TCP ports; needs
+a C compiler, since s2n-tls and AWS-LC are built from source).
+`--no-default-features` drops both. `--transport` picks the fabric;
+examples use the default, TCP.
 
 | `--transport` | Fabric | Default control socket |
 |---------------|--------|------------------------|
@@ -43,7 +44,7 @@ iotgt-nvme --config /etc/nvmet/config.json --io-threads 4
 | `--control-socket <path>` | see table above | control socket, mode 0600; refuses a path a live instance serves |
 | `--no-hdgst` / `--no-ddgst` | allowed | TCP only: refuse header / data digest |
 | `--send-zc` | off | TCP only, experimental: `SENDMSG_ZC`; fails at startup if unsupported; loopback always copies |
-| `--tls-keyring <name>` | `.nvme` | TCP only: the keyring a TLS port reads its PSKs from. Nothing reads it yet (issue #6) |
+| `--tls-keyring <name>` | `.nvme` | TCP only: the kernel keyring a TLS port reads its PSKs from ([TLS](#tls-on-nvmetcp)). A plaintext port never looks at it |
 | `--recv-buf-mb <n>` | `0` | TCP only: zero-copy recv ring per IO connection ([`nvme-tcp.md`](nvme-tcp.md)) |
 | `--poll` | off | RDMA only: busy-poll while IO is in flight ([`nvme-rdma.md`](nvme-rdma.md)) |
 
@@ -120,12 +121,10 @@ setting that cannot be read is not taken as "nothing asked". On RDMA
 `tsas` is the QP type and is not checked; an RDMA port is always
 plaintext, and `treq` = `required` is refused there.
 
-A TLS port needs a build with the `tls` cargo feature (on by default).
-A build without it refuses to start on such a port and says so.
-
-TLS itself is not served yet (issue #6). Until it is, a TLS port
-starts and closes every connection without answering: it never falls
-back to plaintext, also in the "TLS 1.3 or plaintext" mode.
+A port in one of the two TLS modes is called a TLS port below. What it
+needs, how to give it keys and what a host runs are in
+[TLS on NVMe/TCP](#tls-on-nvmetcp). A target started from flags alone,
+without `--config`, is always plaintext.
 
 The file is checked before any thread starts. Errors name the item: no
 port for the fabric, duplicate portid, bad address, a port that requires
@@ -206,6 +205,258 @@ instances, so a runtime `ctl` change (a namespace, or
 `SET_HOST_DHCHAP`) affects one port only.
 Each process gets a disjoint cntlid range, so a multipath host never
 sees a duplicate cntlid.
+
+## TLS on NVMe/TCP
+
+A TLS port serves TLS 1.3 with a pre-shared key (PSK): a secret that
+the host and the target both hold before they connect. There are no
+certificates. The host names the key it uses by a PSK identity, a
+string that holds the host NQN and the subsystem NQN, and the target
+looks the key up by that identity in a kernel keyring.
+
+iotgt does the TLS handshake inside the target process and then hands
+the connection's keys to the kernel, which encrypts and decrypts the
+traffic (kernel TLS, kTLS). The target needs no `tlshd`. The Linux
+host does: its kernel passes the handshake to `tlshd` (package
+ktls-utils). What happens on the wire is in
+[`nvme-tcp.md`](nvme-tcp.md#tls-control-thread-before-the-icreq).
+
+### What a TLS port needs
+
+| Need | Detail |
+|------|--------|
+| The `tls` cargo feature | on by default. It builds s2n-tls and AWS-LC from C, so the build needs a C compiler, and Rust 1.91 or later |
+| The kernel's `tls` module | for kTLS. Run as root, the target's startup check loads it. An ordinary user cannot load it: root runs `modprobe tls` once |
+| The kernel's `nvme-keyring` module | it provides the `psk` key type and the `.nvme` keyring. It is loaded with `nvme-tcp` or `nvmet-tcp`; otherwise root runs `modprobe nvme-keyring` once. The kernel does not load it on demand. The target's startup check asks the kernel for the key type and refuses to start without it |
+| A keyring with the PSKs | `.nvme` by default, which only root can use; `--tls-keyring <name>` names another: one under the target user's user keyring, or else one that root or the target's user owns. A keyring of that name made by any other user is never taken. See [A target that is not root](#a-target-that-is-not-root) |
+| nvme-cli | to make the keys and put them into the keyrings. The target itself never writes a key |
+
+TLS is on NVMe/TCP only. An RDMA port is always plaintext.
+
+### Set it up
+
+**1. Give the port a TLS mode** in the config file ([Port
+security](#port-security)). This port takes TLS only:
+
+```json
+"ports": [
+  { "addr": { "adrfam": "ipv4", "traddr": "0.0.0.0", "trsvcid": "4420",
+              "trtype": "tcp", "tsas": "tls1.3", "treq": "required" },
+    "portid": 1,
+    "subsystems": [ "nqn.2026-06.io.iotgt:test" ] }
+]
+```
+
+With `"treq": "not required"` the port also takes hosts that do not use
+TLS.
+
+**2. Make a key on the target machine** and insert it into the
+target's keyring, as root:
+
+```sh
+nvme gen-tls-key --keyring=.nvme --hostnqn=<host NQN> \
+    --subsysnqn=<subsystem NQN> --hmac=1 --identity=1 --insert
+```
+
+- It prints the key in interchange format, `NVMeTLSkey-1:01:<base64>:`,
+  and `Inserted TLS key <serial>`. The interchange key is the secret:
+  carry it to the host over a safe channel and keep it out of logs.
+- `--hmac=1` makes a SHA-256 key, used with TLS_AES_128_GCM_SHA256.
+  `--hmac=2` makes a SHA-384 key, used with TLS_AES_256_GCM_SHA384.
+- `--identity=1` gives an identity that ends with a digest of the key
+  (`NVMe1R01 <host NQN> <subsystem NQN> <digest>`). With `--identity=0`
+  the identity has no digest, so it does not tell two keys apart.
+- One key is for one pair of host NQN and subsystem NQN. To use
+  `nvme discover` over TLS as well, make a second key with
+  `--subsysnqn=nqn.2014-08.org.nvmexpress.discovery`.
+
+**3. Insert the same key on the host**, as root:
+
+```sh
+nvme check-tls-key --keyring=.nvme --hostnqn=<host NQN> \
+    --subsysnqn=<subsystem NQN> --identity=1 \
+    --keydata='NVMeTLSkey-1:01:<base64>:' --insert
+```
+
+The four values must be the ones of step 2, or the host offers an
+identity the target has no key for. A key on a command line is visible
+to other local users in `/proc/<pid>/cmdline` while the command runs,
+and it stays in the shell's history.
+
+**4. Start the target**, as root:
+
+```sh
+iotgt-nvme --config /etc/nvmet/config.json
+```
+
+The target searches the keyring at every handshake. A key inserted
+while it runs is found without a restart, and no key has to exist at
+startup. The keyring itself is fixed at startup: if it is deleted and
+made again under the same name, restart the target.
+
+**5. Connect from the host**, with `tlshd` running there:
+
+```sh
+modprobe nvme-tcp
+nvme connect -t tcp -a <target-ip> -s 4420 -n <subsystem NQN> \
+    --hostnqn=<host NQN> --tls
+```
+
+With `--tls` alone the host's kernel finds the key in its `.nvme`
+keyring by the two NQNs. A key in another keyring is named by its
+serial, in decimal: `--tls --tls-key=<serial>`; `tlshd` must be able
+to read that key. `nvme discover -t tcp -a <target-ip> -s 4420
+--hostnqn=<host NQN> --tls` works the same way, with the discovery key
+of step 2 in `.nvme` on both sides.
+
+### Rules the target applies
+
+- **The key must be made for the host that connects.** The host NQN in
+  the PSK identity must equal the host NQN of the Connect command, on
+  every queue. A host that connects with a key made for another host
+  NQN is refused (the Connect fails with "invalid host"), where kernel
+  nvmet serves it. The subsystem NQN of the identity is not compared.
+- **TLS does not replace the access list.** `allow_any_host` and
+  `allowed_hosts` apply as on a plaintext port.
+- **A host with a DH-HMAC-CHAP key is not asked to authenticate over
+  TLS**, as with kernel nvmet: the PSK has authenticated it. On a port
+  that also takes plaintext, the same host is asked when it connects
+  without TLS.
+- **All queues of a controller are TLS, or none is.** On a port that
+  takes both, an IO queue that differs from its admin queue is refused.
+  The Linux host opens all queues the same way.
+- **A failed handshake is closed at once**, without a TLS alert and
+  without falling back to plaintext. That covers an identity the
+  keyring has no key for, a key that differs from the host's, and a
+  host that takes longer than 10 s from the TCP connect to the end of
+  the handshake. The Linux host reports error -110. A host without
+  `--tls` on a TLS-only port is closed too (error -104 on the host).
+  The target logs the reason as a warning, `connection setup failed:
+  ...`, with the identity but never a key.
+- **`--send-zc` does not apply to TLS connections.** Kernel TLS refuses
+  zero-copy sends, so TLS connections use copying sends; plaintext
+  connections of the same port keep zero-copy. Startup logs this once.
+
+### Startup refusals
+
+A TLS port that cannot be served securely does not start. Each message
+says what to fix.
+
+| Cause | Message |
+|-------|---------|
+| `treq` = `required` on a TCP port without `tsas` = `tls1.3` | `port <id>: treq 'required' asks for a secure channel, which a TCP port provides only with tsas 'tls1.3'` |
+| `treq` = `required` on an RDMA port | `port <id>: treq 'required' asks for a secure channel, which iotgt does not support on this transport` |
+| A `treq` or `tsas` value kernel nvmet would not write | `port <id>: unrecognized treq '<value>' (expected 'not specified', 'required' or 'not required')`, `port <id>: unrecognized tsas '<value>' (expected 'none' or 'tls1.3')` |
+| A TLS port in a build without the `tls` feature | ``port <id>: tsas 'tls1.3' asks for TLS, but this binary was built without the `tls` feature; rebuild with it (it is on by default: drop --no-default-features, or add --features tls), or set the port's tsas to 'none'`` |
+| No kernel TLS: the `tls` module is not loaded and the target may not load it | ``tsas 'tls1.3' asks for TLS, but kernel TLS (kTLS) is not available: switching a socket to the 'tls' protocol failed: <error>. Load the kernel's `tls` module (as root: modprobe tls), or set the port's tsas to 'none'`` |
+| The kernel has no `psk` key type: the `nvme-keyring` module is not loaded | ``tsas 'tls1.3' asks for TLS, but the PSKs in the keyring '<name>' (--tls-keyring) cannot be read: the kernel has no `psk` key type, which the `nvme-keyring` module registers. Load the `nvme-keyring` module (as root: modprobe nvme-keyring), or set the port's tsas to 'none'`` |
+| The keyring does not exist, or this user cannot use it | ``tsas 'tls1.3' asks for TLS, but the keyring '<name>' that holds the PSKs cannot be found or searched: <error>. The default keyring, '.nvme', exists once the `nvme-keyring` module is loaded and can be used by root only; run as root, or name a keyring of this user with --tls-keyring (one made with `keyctl newring <name> @u`; its `psk` keys also need `nvme-keyring` loaded)`` |
+
+All of them are found when the config file is read, before any process
+is forked or thread started and before any port binds its address. So
+with several ports in the file ([one process per port](#config-file))
+one TLS port that cannot be served stops them all: the target exits,
+and no port, plaintext ones included, ever takes a connection. The last
+three name the first TLS port of the file as `port <id>: `. Each TLS
+port's own process checks them once more when it sets up its TLS state,
+before it accepts a connection.
+
+### A target that is not root
+
+Root is needed for two things only: loading the `tls` and
+`nvme-keyring` modules, once per boot, and using the `.nvme` keyring.
+With the modules loaded, an ordinary user can run a TLS target with a
+keyring of its own.
+
+**1. Make the keyring under the user keyring** (`@u`), as that user:
+
+```sh
+keyctl newring <name> @u
+```
+
+There it outlives the shell that made it. A keyring made in a session
+keyring is gone when the session ends.
+
+**2. Fill it with nvme-cli as that user**, in a session keyring that
+holds `@u`:
+
+```sh
+nvme gen-tls-key --keyring=<name> --hostnqn=<host NQN> \
+    --subsysnqn=<subsystem NQN> --hmac=1 --identity=1 --insert
+```
+
+A login session has such a session keyring (`pam_keyinit` sets it up).
+Elsewhere, for example in a script run by a service, make one for the
+command; without it nvme-cli fails with `Failed to insert key, error
+13`:
+
+```sh
+keyctl session - sh -c 'keyctl link @u @s && exec "$@"' sh \
+    nvme gen-tls-key --keyring=<name> --hostnqn=<host NQN> \
+    --subsysnqn=<subsystem NQN> --hmac=1 --identity=1 --insert
+```
+
+A key made elsewhere is inserted the same way with `nvme check-tls-key
+... --keydata=... --insert`, as in step 3 above.
+
+**3. Start the target as that user** and name the keyring:
+
+```sh
+iotgt-nvme --config <file> --tls-keyring <name> \
+    --control-socket <a path the user may create>
+```
+
+The target finds the keyring under the user keyring, whatever session
+keyring it is started in, and logs `TLS PSK keyring linked into the
+process keyring` with `found=UserKeyring`.
+
+What else differs for a target that is not root:
+
+| Thing | Without root | What to do |
+|-------|--------------|------------|
+| `.nvme`, the default keyring | cannot be used: the target refuses to start | `--tls-keyring <name>` |
+| The user's keyring, seen by root | root cannot read it from outside | give a root-run target its keys in `.nvme` |
+| The `tls` and `nvme-keyring` modules | cannot be loaded | root loads them once per boot |
+| The port | 4420 binds: it is not a privileged port | nothing |
+| The control socket | the default is in `$XDG_RUNTIME_DIR`, else `/tmp`; it must be a place the user may write | `--control-socket <path>` if the default is not the user's |
+| A block device as backend | usually owned by root | give the user access to it; a file the user owns needs nothing |
+| `RLIMIT_MEMLOCK` | io_uring charges registered buffers to it. With a low limit the buffer registration is refused and backend IO falls back to plain `readv`/`writev`; it still works | raise the limit to get fixed-buffer IO back |
+| How many keys | a user's keys are limited by `/proc/sys/kernel/keys/maxkeys` and `maxbytes` (200 and 20000 by default) | raise them for more hosts |
+
+Keys in a keyring do not survive a reboot, for root or a user: insert
+them again at boot.
+
+### Known limits
+
+- **No KeyUpdate.** One set of TLS keys protects a connection for its
+  whole life. The target never asks for new keys, and a KeyUpdate from
+  the host closes the connection. Kernel nvmet and the Linux host
+  cannot follow one either: the Linux host sends none and fails its
+  receive when it gets one. RFC 8446 §5.5 advises new AES-GCM keys
+  after about 2^24.5 full-size records (roughly 380 GB in one
+  direction); nothing here enforces that.
+- **A TLS alert from the host closes the connection.** The target
+  sends none itself, not even close_notify when it closes.
+- **An identity that starts another key's identity, in a keyring of
+  more than 1024 keys.** The kernel finds a `psk` key by the start of
+  its description, so when the key it returns is a longer one (the
+  identity `... nqn.x:vol1` beside a key for `... nqn.x:vol10`) the
+  target looks through the keyring for the exact one, and stops after
+  1024 keys. If the exact key is not among them the handshake is
+  refused, with `the keyring holds <n> keys, another key's identity
+  starts with this one, ...` in the warning; it is never served with
+  the longer key. Identities that are not the start of another, which
+  is every version 1 identity, are found in a keyring of any size.
+- **No secure channel concatenation** (a TLS key derived from a
+  DH-HMAC-CHAP exchange): issue #7. A host that asks for it in the
+  exchange is refused, and a generated PSK identity (`NVMe1G...`) is
+  never served.
+- **TLS 1.3 with a PSK only.** No certificates, no TLS 1.2, and no
+  cipher suite other than TLS_AES_128_GCM_SHA256 and
+  TLS_AES_256_GCM_SHA384.
+- **kTLS only.** There is no user-space record layer to fall back to
+  when the kernel has no TLS.
+- **NVMe/TCP only.** There is no TLS on RDMA.
 
 ## Runtime control: `ctl`, `list`, `stat`
 
@@ -329,7 +580,9 @@ nvme connect  -t tcp -a <target-ip> -s 4420 -n nqn.2026-06.io.iotgt:test \
 nvme disconnect -n nqn.2026-06.io.iotgt:test
 ```
 
-For RDMA: `modprobe nvme-rdma`, `-t rdma`, no digest options.
+For RDMA: `modprobe nvme-rdma`, `-t rdma`, no digest options. For a
+TLS port: add `--tls`, after the key setup in
+[TLS on NVMe/TCP](#tls-on-nvmetcp).
 
 ## Load generator (development tool)
 
@@ -354,6 +607,8 @@ test VM is not a useful target benchmark.
 cargo test                              # unit + in-process tests (incl. io_verify)
 testing/run_interop.sh                  # VM: discover/connect, fio --verify, fsck
 testing/run_interop.sh iotgt_fio        # only the fio data-integrity stage
+testing/run_dhchap.sh                   # VM: DH-HMAC-CHAP, nvmet against iotgt
+testing/run_tls.sh                      # VM: TLS 1.3 PSK, nvmet against iotgt
 sudo testing/capture-nvmet-fixtures.sh  # optional: kernel-nvmet pcap fixtures
 ```
 
