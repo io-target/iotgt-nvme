@@ -128,6 +128,7 @@ the inline size). Two fields were found the hard way:
 | Changed-NS log | real list, 0xFFFFFFFF on overflow; RAE honoured (`nvmet_clear_aen_bit`) | always the 0xFFFFFFFF "rescan all" sentinel, cleared on read; RAE ignored |
 | Other logs | real error log (128 slots), SMART from `part_stat`, CMD_EFFECTS, ANA, … | ERROR / SMART / FW_SLOT zero-filled |
 | Discovery log | `nvmet_execute_disc_get_log_page`, LPO windowed, live `nvmet_genctr` | LPO windowed; static `genctr` 1 |
+| Discovery entry `treq`, `tsas` | `nvmet_format_discovery_entry` copies the port's `disc_addr.treq` and tsas. Every port starts at `NVMF_TREQ_DISABLE_SQFLOW` (0x04); a TLS port adds "required" (0x05) or "not required" (0x06) and `tsas.tcp.sectype` 2. An RDMA entry carries qptype, prtype and cms | TCP entries match: 0x04 on a plain port, 0x05 and 0x06 with sectype 2 on the two TLS modes. A plain TCP port written as `treq` = `not required` lists 0x04, where nvmet lists 0x06 if `tsas` was not written after it. RDMA entries keep `treq` 0 and a zero tsas: the RDMA transport does not honor a Connect that turns SQ flow control off |
 | Multipath | CMIC = MULTI_PORT \| MULTI_CTRL \| ANA; NMIC shared | CMIC = MULTI_CTRL (bit 1); NMIC shared; no ANA |
 
 **Multipath without ANA.** CMIC bit 1 makes the Linux host build one

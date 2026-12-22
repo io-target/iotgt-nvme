@@ -524,6 +524,7 @@ and checked before any thread starts.
 |-------|----------|
 | Ports | each port of the binary's transport gives a listen address |
 | Port TLS mode | `addr.treq` and `addr.tsas` of a TCP port give a `subsystem::TlsMode`: `Plain`, `TlsOnly` or `TlsOrPlain`, read as nvmet reads them (`Addr::tls_mode` in `nvmet`). It travels as `NvmeConfig.tls` to `PortConfig.tls`, which the TCP handshake reads through `NvmePort::tls_mode()`. An RDMA port is always `Plain`. A request for a secure channel that cannot be met is refused at load |
+| Discovery log | each entry carries the port's mode as nvmet formats it (`admin::build_discovery_log`): `treq` is 0x04 (SQ flow control disable, which the TCP Connect honors) on a plain TCP port, 0x05 on a TLS-only port and 0x06 on a TLS-or-plaintext port, and the two TLS modes set `tsas.tcp.sectype` to 2 (TLS 1.3). RDMA entries keep `treq` 0 and a zero `tsas` |
 | TLS keyring | `--tls-keyring <NAME>` (default `.nvme`) is carried as `NvmeConfig.tls_keyring`, which the handshake receives with the config. Nothing reads keys yet |
 | Startup check | a TLS port in a build without the `tls` feature is refused (`config::check_tls_build`), before any port process is forked |
 | TLS ports today | the TLS handshake is not built yet (issue #6): `TcpTransport::handshake` closes every connection to a TLS port, in both TLS modes, and never answers in plaintext |

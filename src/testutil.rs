@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::registry::Registry;
-use crate::subsystem::{PortConfig, TlsMode, TransportType};
+use crate::subsystem::{PortConfig, Subsystem, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, BackendError, LbaRange};
 use iotgt::engine::queue::QueueCore;
 use zerocopy::FromZeros;
@@ -64,6 +64,33 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         subsystems: BTreeMap::new(),
         hosts: Arc::default(),
     })
+}
+
+/// A port on `trtype` in TLS mode `tls` that exports one subsystem with
+/// no namespaces, so its discovery log has one entry.
+pub fn exporting_port(trtype: TransportType, tls: TlsMode) -> PortConfig<NoBackend> {
+    let nqn = "nqn.2026-06.io.iotgt:test";
+    let subsystem = Subsystem::new(
+        nqn.to_owned(),
+        "SERIAL".to_owned(),
+        "model".to_owned(),
+        true,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    PortConfig {
+        traddr: "127.0.0.1".to_owned(),
+        trsvcid: "4420".to_owned(),
+        trtype,
+        tls,
+        max_qid: 1,
+        io_queue_size: 4,
+        queue_buf_bytes: 16 * iotgt::engine::pool::PAGE,
+        recv_buf_bytes: 0,
+        poll: false,
+        subsystems: BTreeMap::from([(nqn.to_owned(), Arc::new(subsystem))]),
+        hosts: Arc::default(),
+    }
 }
 
 /// An admin-queue context on `trtype`, not yet connected.
