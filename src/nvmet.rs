@@ -12,9 +12,10 @@
 //! Attributes with no iotgt counterpart (`param`, `ana_groups`,
 //! `referrals`, PI/cntlid tuning, …) are accepted and ignored, like
 //! nvmetcli's own error-skipping restore. Security settings are the
-//! exception: ignoring a port's request for a secure channel
-//! (`addr.treq`, `addr.tsas`) would serve it in plaintext, so such a
-//! port is refused. A host's DH-HMAC-CHAP settings (`hosts[].dhchap`)
+//! exception. A port's `addr.treq` and `addr.tsas` set what it accepts
+//! ([`TlsMode`]): plaintext, TLS 1.3, or both. A request for a secure
+//! channel that cannot be met is refused, since ignoring it would serve
+//! the port in plaintext. A host's DH-HMAC-CHAP settings (`hosts[].dhchap`)
 //! are loaded, not ignored: each host entry must parse, and the keys
 //! attach to the subsystems with `allow_any_host` off that list the
 //! host, as in nvmet's `nvmet_setup_auth`. A `ctrl_key` without a `key`
@@ -26,7 +27,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::subsystem::TransportType;
+use crate::subsystem::{TlsMode, TransportType};
 use serde::Deserialize;
 
 use iotgt::control::config::BackendConfig;
@@ -44,6 +45,9 @@ pub struct NvmetTarget {
     pub portid: u16,
     /// `addr.traddr:addr.trsvcid` of the port.
     pub listen: SocketAddr,
+    /// What the port accepts: plaintext, TLS, or both (`addr.treq` and
+    /// `addr.tsas`).
+    pub tls: TlsMode,
     /// The subsystems the port exports. A subsystem exported on
     /// several ports is instantiated independently by each port's
     /// process.
@@ -129,37 +133,63 @@ struct Addr {
     tsas: String,
 }
 
+/// The secure-channel requirement a port's `treq` names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Treq {
+    /// `not specified`, or the empty value configfs shows when nothing
+    /// is set.
+    NotSpecified,
+    Required,
+    NotRequired,
+}
+
 impl Addr {
-    /// Refuse a port that asks for a secure channel. iotgt has no TLS
-    /// or in-band authentication, so serving the port in plaintext
-    /// would be a silent downgrade. A value kernel nvmet would not
-    /// write is refused too: a security setting that cannot be read
-    /// must not be taken as "nothing asked". An empty value is what
-    /// configfs shows when nothing is set.
-    fn check_security(&self, portid: u16) -> Result<(), String> {
-        if self.trtype == "tcp" {
-            match self.tsas.as_str() {
-                "" | "none" => {}
-                "tls1.3" => {
-                    return Err(format!(
-                        "port {portid}: tsas 'tls1.3' asks for TLS, which iotgt does not support"
-                    ));
-                }
+    /// What the port accepts, from `treq` and `tsas`, as kernel nvmet
+    /// reads them: a TCP port with `tsas` = `tls1.3` does TLS, and
+    /// takes plaintext too only with `treq` = `not required`. nvmet
+    /// turns `not specified` into `required` on such a port
+    /// (`nvmet_addr_tsas_store`).
+    ///
+    /// A port that asks for a secure channel nothing can provide is
+    /// refused, since serving it in plaintext would be a silent
+    /// downgrade: `treq` = `required` on a TCP port without `tls1.3`,
+    /// and on every RDMA port, whose `tsas` is a QP type. A value
+    /// kernel nvmet would not write is refused too: a security setting
+    /// that cannot be read must not be taken as "nothing asked".
+    fn tls_mode(&self, portid: u16) -> Result<TlsMode, String> {
+        let treq = match self.treq.as_str() {
+            "" | "not specified" => Treq::NotSpecified,
+            "required" => Treq::Required,
+            "not required" => Treq::NotRequired,
+            other => {
+                return Err(format!(
+                    "port {portid}: unrecognized treq '{other}' \
+                     (expected 'not specified', 'required' or 'not required')"
+                ));
+            }
+        };
+        let tls13 = self.trtype == "tcp"
+            && match self.tsas.as_str() {
+                "" | "none" => false,
+                "tls1.3" => true,
                 other => {
                     return Err(format!(
-                        "port {portid}: unrecognized tsas '{other}' (expected 'none' or 'tls1.3')"
+                        "port {portid}: unrecognized tsas '{other}' \
+                         (expected 'none' or 'tls1.3')"
                     ));
                 }
-            }
-        }
-        match self.treq.as_str() {
-            "" | "not specified" | "not required" => Ok(()),
-            "required" => Err(format!(
-                "port {portid}: treq 'required' asks for a secure channel, which iotgt does not support"
+            };
+        match (tls13, treq) {
+            (true, Treq::NotRequired) => Ok(TlsMode::TlsOrPlain),
+            (true, Treq::Required | Treq::NotSpecified) => Ok(TlsMode::TlsOnly),
+            (false, Treq::NotSpecified | Treq::NotRequired) => Ok(TlsMode::Plain),
+            (false, Treq::Required) if self.trtype == "tcp" => Err(format!(
+                "port {portid}: treq 'required' asks for a secure channel, \
+                 which a TCP port provides only with tsas 'tls1.3'"
             )),
-            other => Err(format!(
-                "port {portid}: unrecognized treq '{other}' \
-                 (expected 'not specified', 'required' or 'not required')"
+            (false, Treq::Required) => Err(format!(
+                "port {portid}: treq 'required' asks for a secure channel, \
+                 which iotgt does not support on this transport"
             )),
         }
     }
@@ -230,7 +260,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
     }
     let mut targets = Vec::new();
     for port in ports {
-        port.addr.check_security(port.portid)?;
+        let tls = port.addr.tls_mode(port.portid)?;
         // SocketAddr's Display owns the IPv6 bracketing.
         let ip: std::net::IpAddr = port
             .addr
@@ -255,6 +285,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
         targets.push(NvmetTarget {
             portid: port.portid,
             listen: SocketAddr::new(ip, svc),
+            tls,
             subsystems,
             hosts: hosts.clone(),
         });
@@ -534,36 +565,53 @@ mod tests {
     }
 
     #[test]
-    fn secure_channel_requests_refused() {
-        // Serving these in plaintext would be a silent downgrade, so the
-        // load fails and names the port. Third field: the value the
-        // error must quote, where only one setting asks for security.
+    fn tcp_port_tls_mode_follows_treq_and_tsas() {
+        // The table of design 6.1. nvmet turns "not specified" into
+        // "required" when tsas is set to tls1.3 (nvmet_addr_tsas_store).
         let cases = [
+            ("", TlsMode::Plain),
+            (r#""treq": "", "tsas": """#, TlsMode::Plain),
+            (r#""treq": "not specified", "tsas": "none""#, TlsMode::Plain),
+            (r#""treq": "not required", "tsas": "none""#, TlsMode::Plain),
+            (r#""treq": "not required""#, TlsMode::Plain),
+            (r#""treq": "required", "tsas": "tls1.3""#, TlsMode::TlsOnly),
             (
-                "tcp",
-                r#""treq": "required", "tsas": "none""#,
-                Some("required"),
+                r#""treq": "not specified", "tsas": "tls1.3""#,
+                TlsMode::TlsOnly,
             ),
+            (r#""treq": "", "tsas": "tls1.3""#, TlsMode::TlsOnly),
+            (r#""tsas": "tls1.3""#, TlsMode::TlsOnly),
             (
-                "tcp",
                 r#""treq": "not required", "tsas": "tls1.3""#,
-                Some("tls1.3"),
-            ),
-            ("tcp", r#""treq": "required", "tsas": "tls1.3""#, None),
-            (
-                "rdma",
-                r#""treq": "required", "tsas": "connected""#,
-                Some("required"),
+                TlsMode::TlsOrPlain,
             ),
         ];
-        for (trtype, security, quoted) in cases {
+        for (security, mode) in cases {
+            let targets = from_str(&port_doc("tcp", security), TransportType::Tcp)
+                .unwrap_or_else(|e| panic!("{security}: {e}"));
+            assert_eq!(targets[0].portid, 7);
+            assert_eq!(targets[0].tls, mode, "{security}");
+        }
+    }
+
+    #[test]
+    fn secure_channel_without_a_way_to_serve_it_refused() {
+        // A secure channel is asked for, and nothing can provide it: TCP
+        // without tls1.3, and RDMA always. Serving these in plaintext
+        // would be a silent downgrade, so the load fails, names the
+        // port and quotes the value.
+        let cases = [
+            ("tcp", r#""treq": "required", "tsas": "none""#),
+            ("tcp", r#""treq": "required", "tsas": """#),
+            ("tcp", r#""treq": "required""#),
+            ("rdma", r#""treq": "required", "tsas": "connected""#),
+        ];
+        for (trtype, security) in cases {
             let err = from_str(&port_doc(trtype, security), transport(trtype))
                 .err()
                 .unwrap_or_else(|| panic!("{trtype} {security}: loaded"));
             assert!(err.contains("port 7"), "{security}: {err}");
-            if let Some(value) = quoted {
-                assert!(err.contains(&format!("'{value}'")), "{security}: {err}");
-            }
+            assert!(err.contains("'required'"), "{security}: {err}");
         }
     }
 
@@ -574,6 +622,13 @@ mod tests {
         let cases = [
             ("tcp", r#""treq": "mandatory""#, "mandatory"),
             ("tcp", r#""tsas": "tls1.2""#, "tls1.2"),
+            (
+                "tcp",
+                r#""treq": "mandatory", "tsas": "tls1.3""#,
+                "mandatory",
+            ),
+            ("tcp", r#""treq": "required", "tsas": "TLS1.3""#, "TLS1.3"),
+            ("rdma", r#""treq": "mandatory""#, "mandatory"),
         ];
         for (trtype, security, value) in cases {
             let err = from_str(&port_doc(trtype, security), transport(trtype))
@@ -585,32 +640,33 @@ mod tests {
     }
 
     #[test]
-    fn security_values_asking_for_nothing_accepted() {
-        // Every non-security value kernel nvmet can save: absent, empty
-        // (configfs shows "" for an unmatched value), the plaintext
-        // values, and RDMA's tsas, which is a QP type, not security.
+    fn rdma_port_is_plain_whatever_its_tsas() {
+        // RDMA's tsas is a QP type, not security: every value kernel
+        // nvmet can save loads, and none of them, not even one spelled
+        // like TCP's, makes a TLS port.
         let cases = [
-            ("tcp", ""),
-            ("tcp", r#""treq": "", "tsas": """#),
-            ("tcp", r#""treq": "not specified", "tsas": "none""#),
-            ("tcp", r#""treq": "not required", "tsas": "none""#),
-            ("rdma", r#""treq": "not specified", "tsas": "connected""#),
-            ("rdma", r#""treq": "not required", "tsas": "datagram""#),
+            "",
+            r#""treq": "", "tsas": """#,
+            r#""treq": "not specified", "tsas": "connected""#,
+            r#""treq": "not required", "tsas": "datagram""#,
+            r#""treq": "not specified", "tsas": "tls1.3""#,
         ];
-        for (trtype, security) in cases {
-            let targets = from_str(&port_doc(trtype, security), transport(trtype))
-                .unwrap_or_else(|e| panic!("{trtype} {security}: {e}"));
+        for security in cases {
+            let targets = from_str(&port_doc("rdma", security), TransportType::Rdma)
+                .unwrap_or_else(|e| panic!("{security}: {e}"));
             assert_eq!(targets[0].portid, 7);
+            assert_eq!(targets[0].tls, TlsMode::Plain, "{security}");
         }
     }
 
     #[test]
     fn only_served_ports_checked() {
-        // A TLS-only tcp port is the tcp process's problem; the rdma
-        // process serving the plaintext rdma port still starts.
+        // A tcp port asking for what cannot be served is the tcp
+        // process's problem; the rdma process serving the plaintext
+        // rdma port still starts.
         let doc = r#"{ "ports": [
                { "addr": { "traddr": "127.0.0.1", "trsvcid": "4420", "trtype": "tcp",
-                           "treq": "required", "tsas": "tls1.3" },
+                           "treq": "required", "tsas": "none" },
                  "portid": 1, "subsystems": [ "nqn.a" ] },
                { "addr": { "traddr": "127.0.0.1", "trsvcid": "4420", "trtype": "rdma",
                            "treq": "not specified", "tsas": "connected" },

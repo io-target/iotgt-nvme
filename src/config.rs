@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::registry::CNTLID_MAX;
-use crate::subsystem::{HostTable, TransportType};
+use crate::subsystem::{HostTable, TlsMode, TransportType};
 use iotgt::control::config::BackendConfig;
 
 /// The NVMe-owned part of the target configuration, carried in
@@ -35,6 +35,11 @@ pub struct NvmeConfig {
     /// connection owns a provided-buffer ring of this size and recv draws from
     /// it (zero-copy receive); memory scales as (connections × this).
     pub recv_buf_bytes: usize,
+    /// What the port accepts on a new connection: plaintext, TLS 1.3,
+    /// or both (TCP; an RDMA port is always plain). From the config
+    /// file's `addr.treq` and `addr.tsas`; a target built from flags
+    /// alone is plain.
+    pub tls: TlsMode,
     /// Subsystems served on this port.
     pub subsystems: Vec<SubsystemConfig>,
     /// DH-HMAC-CHAP settings of every host entry, keyed or not, by
@@ -73,6 +78,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
             poll: false,
             io_queue_size: 128,
             recv_buf_bytes: 0,
+            tls: TlsMode::Plain,
             hosts: Arc::default(),
             subsystems: vec![SubsystemConfig {
                 nqn: nqn.into(),
@@ -110,8 +116,15 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
 pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) -> io::Result<()> {
     let targets = crate::nvmet::load(path, trtype).map_err(io::Error::other)?;
     let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
+    // Before any port process is forked: one port that cannot be served
+    // stops them all.
+    for target in &targets {
+        check_tls_build(target.tls)
+            .map_err(|e| io::Error::other(format!("port {}: {e}", target.portid)))?;
+    }
     let (index, mine) = iotgt::harness::fork_per_port(targets)?;
     cfg.listen = mine.listen;
+    cfg.proto.tls = mine.tls;
     cfg.proto.subsystems = mine.subsystems;
     cfg.proto.hosts = Arc::new(HostTable::new(mine.hosts));
     // Disjoint cntlid slice per port process: cntlids are unique
@@ -132,6 +145,21 @@ pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) ->
     {
         sock.as_mut_os_string()
             .push(format!(".port{}", mine.portid));
+    }
+    Ok(())
+}
+
+/// Startup check: a port that does TLS needs a build with the `tls`
+/// cargo feature. Without it the port is refused, since serving it in
+/// plaintext would be a silent downgrade. The error says what to fix.
+pub fn check_tls_build(mode: TlsMode) -> Result<(), String> {
+    if mode.is_tls() && !cfg!(feature = "tls") {
+        return Err(
+            "tsas 'tls1.3' asks for TLS, but this binary was built without the `tls` feature; \
+             rebuild with it (it is on by default: drop --no-default-features, \
+             or add --features tls), or set the port's tsas to 'none'"
+                .into(),
+        );
     }
     Ok(())
 }

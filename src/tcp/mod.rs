@@ -42,6 +42,7 @@ pub(in crate::tcp) const CONNECT_DISABLE_SQFLOW: u8 = 1 << 2;
 /// Start an NVMe/TCP target's control thread; returns the bound address (for
 /// ephemeral-port tests). Runs until the process exits.
 pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {
+    crate::config::check_tls_build(config.proto.tls).map_err(io::Error::other)?;
     if config.proto.send_zc {
         // Opt-in experiment: refuse to start rather than silently
         // fall back to the copying path.

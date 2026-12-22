@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::registry::Registry;
-use crate::subsystem::{PortConfig, TransportType};
+use crate::subsystem::{PortConfig, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, BackendError, LbaRange};
 use iotgt::engine::queue::QueueCore;
 use zerocopy::FromZeros;
@@ -55,6 +55,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         traddr: String::new(),
         trsvcid: String::new(),
         trtype,
+        tls: TlsMode::Plain,
         max_qid: 1,
         io_queue_size: 4,
         queue_buf_bytes: 16 * iotgt::engine::pool::PAGE,

@@ -68,6 +68,19 @@ impl Transport for TcpTransport {
         permit: ConnPermit,
     ) -> io::Result<(Route, Self::Conn)> {
         let (mut stream, _peer) = raw;
+        // Until the TLS handshake is served (issue #6), a TLS port
+        // serves nothing: answering in plaintext would be a silent
+        // downgrade. That holds for a port that takes plaintext too,
+        // since a host sent there for TLS could not get it. Dropping
+        // the stream closes the connection; the harness logs the error
+        // with the peer.
+        if port.tls_mode().is_tls() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this port asks for TLS (tsas 'tls1.3'), which is not served yet; \
+                 closing without a plaintext answer",
+            ));
+        }
         stream.set_nodelay(true)?;
         let negotiated = accept_handshake(
             &mut stream,

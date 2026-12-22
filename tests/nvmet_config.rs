@@ -16,25 +16,15 @@ const UUID_BYTES: [u8; 16] = [
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
 
-/// A config whose port requires TLS must stop the binary before it
-/// serves anything: iotgt has no TLS, and plaintext would be a silent
-/// downgrade. Without the check the target starts and serves forever,
-/// so the wait is bounded and a timeout fails the test.
-#[test]
-fn config_requiring_tls_refuses_to_start() {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let dir = tempfile::tempdir().unwrap();
-    // A real backing file and an ephemeral port: the config is
-    // otherwise servable, so only the TLS setting can stop the start.
-    let disk = backing_file(dir.path(), "ns1.img");
+/// Write a servable config (a real backing file, an ephemeral port)
+/// whose only tcp port has `tsas` = `tls1.3` and the given `treq`.
+fn tls_port_config(dir: &std::path::Path, treq: &str) -> std::path::PathBuf {
+    let disk = backing_file(dir, "ns1.img");
     let json = format!(
         r#"{{
           "ports": [
             {{ "addr": {{ "adrfam": "ipv4", "traddr": "127.0.0.1", "trsvcid": "0",
-                          "trtype": "tcp", "treq": "not required", "tsas": "tls1.3" }},
+                          "trtype": "tcp", "treq": "{treq}", "tsas": "tls1.3" }},
                "portid": 1, "subsystems": [ "{NQN}" ] }}
           ],
           "subsystems": [
@@ -45,39 +35,95 @@ fn config_requiring_tls_refuses_to_start() {
         }}"#,
         disk.display()
     );
-    let config = dir.path().join("config.json");
+    let config = dir.join("config.json");
     std::fs::write(&config, json).unwrap();
+    config
+}
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_iotgt-nvme"))
-        .args(["--transport", "tcp", "--config"])
-        .arg(&config)
-        .arg("--control-socket")
-        .arg(dir.path().join("ctl.sock"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
+/// A build without the `tls` feature cannot serve a TLS port, and
+/// plaintext would be a silent downgrade: the binary must stop before
+/// it serves anything, and say what to fix. Without the check the
+/// target starts and serves forever, so the wait is bounded and a
+/// timeout fails the test.
+#[cfg(not(feature = "tls"))]
+#[test]
+fn tls_port_refuses_to_start_without_the_tls_feature() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    for treq in ["required", "not required"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tls_port_config(dir.path(), treq);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_iotgt-nvme"))
+            .args(["--transport", "tcp", "--config"])
+            .arg(&config)
+            .arg("--control-socket")
+            .arg(dir.path().join("ctl.sock"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("treq {treq}: a build without TLS started serving a TLS port");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(!status.success(), "exit {status}, stderr: {stderr}");
+        assert!(stderr.contains("port 1"), "stderr: {stderr}");
+        assert!(stderr.contains("`tls` feature"), "stderr: {stderr}");
+    }
+}
+
+/// With the `tls` feature a TLS port loads and starts. Until the TLS
+/// handshake is served, no connection to it may be answered in
+/// plaintext, whether the port also takes plaintext or not: the host's
+/// ICReq gets a close, never an ICResp.
+#[cfg(feature = "tls")]
+#[test]
+fn tls_port_starts_and_never_answers_in_plaintext() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    for treq in ["required", "not specified", "not required"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tls_port_config(dir.path(), treq);
+        let mut config = iotgt_nvme::config::single_memory("nqn.overridden", 8);
+        config.pin_threads = false;
+        config.io_threads = 1;
+        iotgt_nvme::config::apply_file(&mut config, &path, TransportType::Tcp).unwrap();
+        let addr = iotgt_nvme::tcp::spawn_target(config).expect("a TLS port starts");
+
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut icreq = [0u8; 128];
+        let n = iotgt_nvme::pdu::encode_icreq(&mut icreq, false, false, 4);
+        stream.write_all(&icreq[..n]).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = [0u8; 128];
+        match stream.read(&mut buf) {
+            // Closed: a FIN, or a reset because the ICReq was not read.
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Ok(n) => panic!("treq {treq}: a TLS port answered with {n} plaintext bytes"),
+            Err(e) => panic!("treq {treq}: the connection was not closed: {e}"),
         }
-        if Instant::now() > deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("iotgt-nvme started serving a config that requires TLS");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    assert!(!status.success(), "exit {status}, stderr: {stderr}");
-    assert!(stderr.contains("tls1.3"), "stderr: {stderr}");
+    }
 }
 
 #[test]
