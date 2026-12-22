@@ -793,3 +793,38 @@ fn a_keyed_host_is_not_asked_to_authenticate_over_tls() {
     assert_eq!(admin.keep_alive(3), status::SUCCESS);
     write_read_verify(&mut io, 10, 0, 4096, 1);
 }
+
+/// An IO queue is TLS if and only if its controller's admin queue is
+/// (design 7; nvmet has no rule). The Connect fails with a status and
+/// the controller keeps serving queues of its own kind.
+#[test]
+fn an_io_queue_whose_tls_state_differs_from_the_admin_queues_is_refused() {
+    if !ktls("an_io_queue_whose_tls_state_differs_from_the_admin_queues_is_refused") {
+        return;
+    }
+    let addr = target(TlsMode::TlsOrPlain);
+    let id = identity_256();
+    let refused = status::CONNECT_INVALID_PARAM | status::DNR;
+
+    // A TLS controller, a plaintext IO queue.
+    let mut admin = tls_client(addr, psk_256(&id), POLICY);
+    let cntlid = cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    let mut io = Client::handshake(addr, false, false);
+    assert_eq!(io.connect_io(1, cntlid, 1).status.get() >> 1, refused);
+    let mut io = tls_client(addr, psk_256(&id), POLICY);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+
+    // A plaintext controller, a TLS IO queue.
+    let mut admin = Client::handshake(addr, false, false);
+    let cntlid = cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    let mut io = tls_client(addr, psk_256(&id), POLICY);
+    assert_eq!(io.connect_io(1, cntlid, 1).status.get() >> 1, refused);
+    let mut io = Client::handshake(addr, false, false);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+}

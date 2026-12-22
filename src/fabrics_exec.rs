@@ -35,6 +35,7 @@ fn queue_info<B: Backend>(ctx: &ConnCtx<B>) -> QueueInfo {
         tid: current_tid(),
         cpus: current_cpus(),
         peer: ctx.peer.clone(),
+        tls: ctx.tls_peer().is_some(),
     }
 }
 
@@ -186,7 +187,14 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             if let Some(liveness) = ctx.registry.liveness(cntlid) {
                 let _ = admin.liveness.set(liveness);
             }
-            info!(cntlid, subsysnqn, hostnqn, kato, "controller created");
+            info!(
+                cntlid,
+                subsysnqn,
+                hostnqn,
+                kato,
+                tls = ctx.tls_peer().is_some(),
+                "controller created"
+            );
             let mut result = u32::from(cntlid);
             if let Some(host_auth) = host_auth {
                 *admin.auth.borrow_mut() = Some(Box::new(Session::new(
@@ -465,5 +473,34 @@ mod tests {
         assert_ne!(outcome.cqe.result.get() & fabrics::CONNECT_ATR, 0, "ATR");
         assert!(admin.admin().unwrap().auth_pending());
         assert!(registry.snapshot()[0].auth_pending);
+    }
+
+    /// nvmet has no rule for an IO queue whose TLS state differs from its
+    /// admin queue's (`nvmet_execute_io_connect` and `nvmet_ctrl_find_get`
+    /// compare the NQNs and the cntlid only); the design refuses it. A
+    /// plaintext queue must not join a controller whose host proved
+    /// itself with a PSK, and the other way round.
+    #[test]
+    fn io_queue_whose_tls_state_differs_from_the_admin_queues_is_refused() {
+        let refused = status::CONNECT_INVALID_PARAM | status::DNR;
+        // A TLS controller, a plaintext IO queue.
+        let registry = Registry::new(1, 0xffef);
+        let (_admin, cntlid) = tls_controller(&registry);
+        let io = io_ctx_of(&registry, connect_data(SUBSYS, cntlid));
+        let (status, log) = connect_logged(&io);
+        assert_eq!(status, refused);
+        assert!(log.contains("TlsMismatch"), "{log}");
+        assert_eq!(registry.snapshot()[0].queues.len(), 1, "no queue installed");
+
+        // A plaintext controller, a TLS IO queue. The refusal comes
+        // before the one for a host that has yet to authenticate.
+        let registry = Registry::new(1, 0xffef);
+        let admin = keyed_admin(&registry);
+        let cntlid = cntlid_of(&execute(&admin, &connect_sqe(0)));
+        let io = tls_io(&registry, cntlid, HOST);
+        let (status, log) = connect_logged(&io);
+        assert_eq!(status, refused);
+        assert!(log.contains("TlsMismatch"), "{log}");
+        assert_eq!(registry.snapshot()[0].queues.len(), 1, "no queue installed");
     }
 }
