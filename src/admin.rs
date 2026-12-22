@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
-use crate::subsystem::TransportType;
+use crate::subsystem::{PortConfig, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
@@ -394,7 +394,7 @@ fn get_log_page<B: Backend>(
 
     match lid {
         log_page::DISCOVERY if admin.discovery.get() => {
-            let log = build_discovery_log(ctx);
+            let log = build_discovery_log(&ctx.port);
             let end = offset.saturating_add(len).min(log.len() as u64);
             let start = offset.min(end);
             let window = &log[usize::try_from(start).expect("log fits")
@@ -431,8 +431,8 @@ fn get_log_page<B: Backend>(
 }
 
 /// Discovery log: header + one entry per NVM subsystem on this port.
-fn build_discovery_log<B: Backend>(ctx: &Rc<ConnCtx<B>>) -> Vec<u8> {
-    let subsystems = &ctx.port.subsystems;
+fn build_discovery_log<B: Backend>(port: &PortConfig<B>) -> Vec<u8> {
+    let subsystems = &port.subsystems;
     let mut log = Vec::with_capacity(1024 * (1 + subsystems.len()));
 
     let header = DiscoveryLogHeader {
@@ -447,18 +447,33 @@ fn build_discovery_log<B: Backend>(ctx: &Rc<ConnCtx<B>>) -> Vec<u8> {
         let mut entry = DiscoveryLogEntry::zeroed();
         // The model's transport enum is protocol-neutral; the NVMe-oF
         // TRTYPE byte it maps to is this crate's concern.
-        entry.trtype = match ctx.port.trtype {
+        entry.trtype = match port.trtype {
             TransportType::Tcp => fabrics::trtype::TCP,
             TransportType::Rdma => fabrics::trtype::RDMA,
         };
         entry.adrfam = 1; // IPv4
         entry.subtype = fabrics::subtype::NVM;
-        entry.treq = 0;
+        // As nvmet formats them (`nvmet_format_discovery_entry` copies
+        // the port's `disc_addr.treq` and tsas, which configfs builds):
+        // a TCP entry says the secure channel is required on a
+        // TLS-only port and not required on one that takes plaintext
+        // too, with TLS 1.3 as the security type of both, and says
+        // nothing on a plain port. The SQ flow control bit goes with
+        // what Connect honors: the TCP transport does, RDMA does not.
+        if port.trtype == TransportType::Tcp {
+            let (secure_channel, sectype) = match port.tls {
+                TlsMode::Plain => (fabrics::treq::NOT_SPECIFIED, fabrics::tcp_sectype::NONE),
+                TlsMode::TlsOnly => (fabrics::treq::REQUIRED, fabrics::tcp_sectype::TLS13),
+                TlsMode::TlsOrPlain => (fabrics::treq::NOT_REQUIRED, fabrics::tcp_sectype::TLS13),
+            };
+            entry.treq = fabrics::treq::DISABLE_SQFLOW | secure_channel;
+            entry.tsas[0] = sectype;
+        }
         entry.portid.set(u16::try_from(index).unwrap_or(0));
         entry.cntlid.set(0xFFFF); // dynamic controllers
         entry.asqsz.set(32);
-        ascii_pad(&mut entry.trsvcid, &ctx.port.trsvcid);
-        ascii_pad(&mut entry.traddr, &ctx.port.traddr);
+        ascii_pad(&mut entry.trsvcid, &port.trsvcid);
+        ascii_pad(&mut entry.traddr, &port.traddr);
         entry.subnqn.fill(0);
         let n = nqn.len().min(255);
         entry.subnqn[..n].copy_from_slice(&nqn.as_bytes()[..n]);
@@ -469,12 +484,54 @@ fn build_discovery_log<B: Backend>(ctx: &Rc<ConnCtx<B>>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_id_ctrl, ns_limits};
+    use super::{build_discovery_log, build_id_ctrl, ns_limits};
     use crate::identify::{ctratt, nsfeat};
     use crate::registry::Registry;
-    use crate::subsystem::TransportType;
-    use crate::testutil::admin_ctx;
+    use crate::subsystem::{TlsMode, TransportType};
+    use crate::testutil::{admin_ctx, exporting_port};
     use iotgt::engine::backend::Topology;
+
+    /// The one entry of a discovery log for a port exporting one
+    /// subsystem.
+    fn discovery_entry(trtype: TransportType, tls: TlsMode) -> Vec<u8> {
+        let log = build_discovery_log(&exporting_port(trtype, tls));
+        assert_eq!(log.len(), 2048, "header and one entry");
+        log[1024..].to_vec()
+    }
+
+    /// The bytes kernel nvmet writes for each TCP port mode.
+    /// `nvmet_format_discovery_entry` (discovery.c) copies the port's
+    /// `disc_addr.treq` to byte 3 and its 256 tsas bytes to offset 768.
+    /// configfs.c builds them: `nvmet_ports_make` starts every port at
+    /// NVMF_TREQ_DISABLE_SQFLOW (1 << 2); `nvmet_addr_tsas_store` sets
+    /// `tsas.tcp.sectype` to NVMF_TCP_SECTYPE_TLS13 (2) and the
+    /// secure-channel bits to NVMF_TREQ_REQUIRED (1) unless they were
+    /// set already; `nvmet_addr_treq_store` sets NVMF_TREQ_NOT_REQUIRED
+    /// (2). The rest of tsas stays zero (`nvmet_addr_trtype_store`).
+    #[test]
+    fn tcp_discovery_entry_carries_the_port_tls_mode_as_nvmet() {
+        let cases = [
+            (TlsMode::Plain, 0x04, 0),
+            (TlsMode::TlsOnly, 0x05, 2),
+            (TlsMode::TlsOrPlain, 0x06, 2),
+        ];
+        for (mode, treq, sectype) in cases {
+            let entry = discovery_entry(TransportType::Tcp, mode);
+            assert_eq!(entry[3], treq, "{mode:?}: treq");
+            assert_eq!(entry[768], sectype, "{mode:?}: tsas.tcp.sectype");
+            assert!(entry[769..].iter().all(|&b| b == 0), "{mode:?}: tsas");
+        }
+    }
+
+    /// The RDMA transport does not honor a Connect that turns SQ flow
+    /// control off, so its entries must not claim the opt-out; and its
+    /// tsas is not a security type.
+    #[test]
+    fn rdma_discovery_entry_claims_no_sq_flow_opt_out() {
+        let entry = discovery_entry(TransportType::Rdma, TlsMode::Plain);
+        assert_eq!(entry[3], 0, "treq");
+        assert_eq!(entry[768], 0, "tsas byte 0 is not a TCP sectype");
+    }
 
     /// Every IO transport publishes its queues' traffic to the controller's
     /// liveness, so every NVM controller advertises TBKAS; a discovery

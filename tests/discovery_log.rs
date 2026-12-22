@@ -88,4 +88,10 @@ fn discovery_log_is_intact_with_sqflow_disabled() {
     assert_eq!(entry[2], fabrics::subtype::NVM, "subtype");
     let subnqn = &entry[256..256 + NQN.len()];
     assert_eq!(subnqn, NQN.as_bytes(), "entry subnqn");
+    // A plain port, as kernel nvmet lists it: treq is "not specified"
+    // plus NVMF_TREQ_DISABLE_SQFLOW (1 << 2), which nvmet_ports_make
+    // gives every port, and tsas.tcp.sectype is NVMF_TCP_SECTYPE_NONE
+    // (0) in an all-zero tsas (nvmet_format_discovery_entry).
+    assert_eq!(entry[3], 0x04, "treq");
+    assert!(entry[768..1024].iter().all(|&b| b == 0), "tsas");
 }

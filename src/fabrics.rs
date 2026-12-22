@@ -153,7 +153,8 @@ pub struct DiscoveryLogEntry {
     pub adrfam: u8,
     /// Subsystem type: 2 = NVM subsystem, 3 = current discovery subsystem.
     pub subtype: u8,
-    /// Transport requirements (secure channel): 0 = not specified.
+    /// Transport requirements: the secure channel in bits 1:0, and
+    /// SQ flow control disable in bit 2 ([`treq`]).
     pub treq: u8,
     pub portid: U16,
     /// 0xFFFF = dynamic controller model.
@@ -168,6 +169,8 @@ pub struct DiscoveryLogEntry {
     pub subnqn: [u8; 256],
     /// Transport address (IP as ASCII, space padded).
     pub traddr: [u8; 256],
+    /// Transport-specific address subtype. On TCP, byte 0 is the
+    /// security type ([`tcp_sectype`]).
     pub tsas: [u8; 256],
 }
 
@@ -183,6 +186,27 @@ pub mod trtype {
     pub const RDMA: u8 = 1;
     pub const FC: u8 = 2;
     pub const TCP: u8 = 3;
+}
+
+/// Bits of `DiscoveryLogEntry::treq` (kernel `NVMF_TREQ_*`).
+pub mod treq {
+    /// Secure channel: not specified (bits 1:0).
+    pub const NOT_SPECIFIED: u8 = 0;
+    /// Secure channel: required.
+    pub const REQUIRED: u8 = 1;
+    /// Secure channel: not required.
+    pub const NOT_REQUIRED: u8 = 2;
+    /// The controller lets a Connect turn SQ flow control off.
+    pub const DISABLE_SQFLOW: u8 = 1 << 2;
+}
+
+/// Security type of an NVMe/TCP port: byte 0 of `DiscoveryLogEntry::tsas`
+/// (kernel `NVMF_TCP_SECTYPE_*`).
+pub mod tcp_sectype {
+    /// No transport security.
+    pub const NONE: u8 = 0;
+    /// TLS 1.3.
+    pub const TLS13: u8 = 2;
 }
 
 /// Subsystem type constants.
