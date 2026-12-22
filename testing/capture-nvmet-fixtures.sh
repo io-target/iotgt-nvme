@@ -23,6 +23,11 @@
 # file backend is opened O_DIRECT. Produces
 # docs/fixtures/nvmet-session.pcap.
 # Requires: nvmet-tcp and nvme-tcp modules, nvme-cli, tcpdump.
+#
+# There is no TLS mode: a capture of a TLS session holds encrypted records,
+# which give no codec fixture, and iotgt derives no TLS key it could check
+# against one (PSKs come ready-made from the keyring). The TLS oracle is the
+# nvmet-against-iotgt comparison of testing/run_tls.sh.
 set -euo pipefail
 
 SIZE_MB=${SIZE_MB:-64}
