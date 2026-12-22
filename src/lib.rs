@@ -3,10 +3,11 @@
 //! transports, and the modules the `iotgt-nvme` binary is built from.
 //!
 //! The codec modules — [`spec`], [`pdu`], [`identify`], [`fabrics`],
-//! [`status`], [`digest`], [`auth`] — are NVMe wire structures as `repr(C)`
-//! zerocopy types, an incremental PDU decoder/encoder operating purely
-//! on byte slices, and CRC32C digest helpers. **They perform no IO and
-//! own no sockets**: the target data path, the control-thread handshake,
+//! [`status`], [`digest`], [`auth`], [`tls_psk`] — are NVMe wire structures
+//! as `repr(C)` zerocopy types, an incremental PDU decoder/encoder operating
+//! purely on byte slices, CRC32C digest helpers, and the parsers of what a
+//! TLS port reads before a handshake (the first bytes, the PSK identity).
+//! **They perform no IO and own no sockets**: the target data path, the control-thread handshake,
 //! the integration-test client, and the decoder fuzz test all share this
 //! one codec. All wire integers are little-endian per the NVMe base
 //! specification.
@@ -58,6 +59,7 @@ pub mod target;
 pub mod tcp;
 #[cfg(test)]
 mod testutil;
+pub mod tls_psk;
 
 /// Hooks for this package's integration tests; not part of the API.
 #[doc(hidden)]

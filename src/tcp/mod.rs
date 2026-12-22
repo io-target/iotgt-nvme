@@ -29,6 +29,8 @@ pub mod handshake;
 pub mod queue;
 pub mod recv;
 pub mod send;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod transport;
 
 use crate::TargetConfig;
