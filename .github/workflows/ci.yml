@@ -65,8 +65,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --no-default-features
-      # The TCP-only binary rejects `--transport rdma` with a clear error.
-      - run: cargo test --no-default-features --test cli
+      # The tests whose answer depends on the feature set, not the whole
+      # suite a second time: the TCP-only binary rejects `--transport rdma`
+      # (cli) and refuses to start on a TLS port (nvmet_config); the unit
+      # tests of what is compiled only without the features; and the codec
+      # with its scan and fuzz, which must not need a feature (codec,
+      # layering, decoder_fuzz, tls_psk).
+      - run: >-
+          cargo test --no-default-features --lib
+          --test cli --test nvmet_config
+          --test codec --test layering --test decoder_fuzz --test tls_psk
       # The tree goes into a variable first: a failing `cargo tree` then
       # fails the step, where `! cargo tree | grep` would pass on empty
       # output.
