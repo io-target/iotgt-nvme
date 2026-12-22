@@ -1092,7 +1092,7 @@ Questions the spike could not answer:
   14). Not looked at; every run used software kTLS.
 - **Whether an I/O queue whose TLS state differs from its admin
   queue's should be refused** (design 7). Not looked at; it stays with
-  issue #6.
+  issue #6. (Issue #6: nvmet has no rule, so iotgt refuses it.)
 
 Not run:
 
