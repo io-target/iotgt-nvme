@@ -31,6 +31,29 @@ use crate::TargetConfig;
 /// RDMA has no receive ring, so `recv_buf_bytes` is forced to 0 (a nonzero
 /// value would also flip file backends to O_DIRECT).
 pub fn spawn_target(mut config: TargetConfig) -> io::Result<SocketAddr> {
+    if config.proto.tls.is_tls() {
+        return Err(io::Error::other(
+            "TLS applies only to NVMe/TCP ports, not to RDMA",
+        ));
+    }
     config.proto.recv_buf_bytes = 0;
     iotgt::harness::spawn::<transport::RdmaTransport>(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::subsystem::TlsMode;
+
+    /// TLS is an NVMe/TCP setting. A config that asks for it must not
+    /// be served over RDMA as if nothing had been asked.
+    #[test]
+    fn a_tls_port_is_refused_on_rdma() {
+        for mode in [TlsMode::TlsOnly, TlsMode::TlsOrPlain] {
+            let mut config = crate::config::single_memory("nqn.2026-06.io.iotgt:test", 8);
+            config.listen = "127.0.0.1:0".parse().unwrap();
+            config.proto.tls = mode;
+            let err = super::spawn_target(config).expect_err("started");
+            assert!(err.to_string().contains("TLS"), "{err}");
+        }
+    }
 }

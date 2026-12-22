@@ -263,6 +263,30 @@ impl HostTable {
     }
 }
 
+/// What a port accepts on a new connection, set by the port's `treq`
+/// and `tsas` (`crate::nvmet`). Only a TCP port can be anything but
+/// [`TlsMode::Plain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsMode {
+    /// Plaintext NVMe/TCP only: `tsas` is `none`.
+    #[default]
+    Plain,
+    /// TLS 1.3 only, never plaintext: `tsas` is `tls1.3` and `treq` is
+    /// `required`.
+    TlsOnly,
+    /// TLS 1.3, or plaintext for a host that opens with an ICReq:
+    /// `tsas` is `tls1.3` and `treq` is `not required`.
+    TlsOrPlain,
+}
+
+impl TlsMode {
+    /// Whether the port does TLS at all: either mode but
+    /// [`TlsMode::Plain`].
+    pub fn is_tls(self) -> bool {
+        self != TlsMode::Plain
+    }
+}
+
 /// Everything a queue thread needs to serve one port: the subsystems
 /// reachable through it. Shared read-only across threads.
 pub struct PortConfig<B> {
@@ -272,6 +296,9 @@ pub struct PortConfig<B> {
     pub trsvcid: String,
     /// Transport serving this port (TRTYPE in discovery entries).
     pub trtype: TransportType,
+    /// What the port accepts on a new connection: plaintext, TLS 1.3,
+    /// or both.
+    pub tls: TlsMode,
     /// Highest IO queue id offered to controllers (= the port's
     /// IO-thread count; every subsystem on the port shares it).
     pub max_qid: u16,

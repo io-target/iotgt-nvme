@@ -1697,6 +1697,7 @@ mod tests {
             traddr: String::new(),
             trsvcid: String::new(),
             trtype: TransportType::Rdma,
+            tls: crate::subsystem::TlsMode::Plain,
             max_qid: 1,
             io_queue_size: 4,
             queue_buf_bytes: 16 * iotgt::engine::pool::PAGE,

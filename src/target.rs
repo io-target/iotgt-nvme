@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
-use crate::subsystem::{Namespace, PortConfig, Subsystem, TransportType};
+use crate::subsystem::{Namespace, PortConfig, Subsystem, TlsMode, TransportType};
 use iotgt::backend::AnyBackend;
 use iotgt::control::server::{CtlOps, build_backend};
 use iotgt::harness::Route;
@@ -27,6 +27,14 @@ pub struct NvmePort {
     /// The port's live controllers; cntlids come from the configured
     /// `cntlid_range`.
     pub registry: Arc<Registry>,
+}
+
+impl NvmePort {
+    /// What the port accepts on a new connection: plaintext, TLS 1.3,
+    /// or both. The TCP handshake reads it before the first byte.
+    pub fn tls_mode(&self) -> TlsMode {
+        self.port.tls
+    }
 }
 
 /// Build the port state from the configured subsystems. `bound` is the
@@ -78,6 +86,7 @@ pub fn build_port(
         traddr: bound.ip().to_string(),
         trsvcid: bound.port().to_string(),
         trtype,
+        tls: nvme.tls,
         max_qid: u16::try_from(cfg.io_threads.max(1)).unwrap_or(1),
         io_queue_size: nvme.io_queue_size,
         queue_buf_bytes: cfg.queue_buf_bytes,

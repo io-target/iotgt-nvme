@@ -86,7 +86,7 @@ vs module parameters).
 | Key | Meaning |
 |-----|---------|
 | `ports[].addr` | only ports whose `trtype` matches the binary (`tcp` / `rdma`) are used; `traddr` + `trsvcid` = listen address |
-| `ports[].addr.treq`, `ports[].addr.tsas` | a port that asks for a secure channel (`treq` = `required`, or `tsas` = `tls1.3` on TCP) is refused: iotgt has no TLS yet, and serving the port in plaintext would be a silent downgrade. Unrecognized values are refused too. On RDMA `tsas` is the QP type and is not checked. |
+| `ports[].addr.treq`, `ports[].addr.tsas` | what the port accepts; see [Port security](#port-security) |
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
@@ -102,9 +102,34 @@ DH-HMAC-CHAP settings), `param.*`, ANA groups, referrals, PI / cntlid
 tuning, `nguid`. Config namespaces are always device-backed (as in the
 kernel); for `memory` / `null` use `--backend` or `ADD_NAMESPACE`.
 
+### Port security
+
+On a TCP port, `addr.tsas` and `addr.treq` choose one of three modes,
+read as kernel nvmet reads them:
+
+| `tsas` | `treq` | The port accepts |
+|--------|--------|------------------|
+| `none`, empty or absent | `not specified`, `not required`, empty or absent | plaintext only |
+| `tls1.3` | `required`, `not specified`, empty or absent | TLS 1.3 only (nvmet turns `not specified` into `required` on such a port) |
+| `tls1.3` | `not required` | TLS 1.3 or plaintext |
+
+Anything else is refused at startup: `treq` = `required` without
+`tls1.3`, and any value kernel nvmet would not write. A security
+setting that cannot be read is not taken as "nothing asked". On RDMA
+`tsas` is the QP type and is not checked; an RDMA port is always
+plaintext, and `treq` = `required` is refused there.
+
+A TLS port needs a build with the `tls` cargo feature (on by default).
+A build without it refuses to start on such a port and says so.
+
+TLS itself is not served yet (issue #6). Until it is, a TLS port
+starts and closes every connection without answering: it never falls
+back to plaintext, also in the "TLS 1.3 or plaintext" mode.
+
 The file is checked before any thread starts. Errors name the item: no
 port for the fabric, duplicate portid, bad address, a port that requires
-a secure channel or has an unrecognized `treq` / `tsas`, a DH-HMAC-CHAP
+a secure channel it cannot get or has an unrecognized `treq` / `tsas`,
+a TLS port in a build without the `tls` feature, a DH-HMAC-CHAP
 setting iotgt cannot honor (see below), undefined exported subsystem, NQN not
 1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate, missing device path,
 bad UUID.
