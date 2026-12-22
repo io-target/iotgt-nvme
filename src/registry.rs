@@ -100,6 +100,10 @@ pub struct QueueInfo {
     /// Peer (remote) address "ip:port" of this queue's TCP connection,
     /// so the harness can steer the flow's NIC RX to this queue.
     pub peer: String,
+    /// The queue's connection is a TLS connection. The admin queue's
+    /// value is the controller's: every IO queue must have the same
+    /// ([`Registry::install_io_queue`]).
+    pub tls: bool,
 }
 
 /// A live controller's routing info, visible to all threads.
@@ -222,7 +226,7 @@ impl Registry {
     }
 
     /// Validate an IO-queue Connect: cntlid exists and is not gone, same
-    /// host, qid fresh.
+    /// host, TLS if and only if the admin queue is, qid fresh.
     ///
     /// A controller marked gone (its admin queue is closing, or was
     /// abandoned) stays in the map until it is removed; a Connect to it
@@ -242,6 +246,16 @@ impl Registry {
             .ok_or(IoConnectError::UnknownController)?;
         if entry.hostnqn != hostnqn {
             return Err(IoConnectError::HostMismatch);
+        }
+        // A plaintext queue must not join a controller whose host proved
+        // itself with a TLS PSK, nor a TLS queue a plaintext controller.
+        // nvmet has no rule here; design 7 refuses.
+        if entry
+            .queues
+            .iter()
+            .any(|q| q.qid == 0 && q.tls != queue.tls)
+        {
+            return Err(IoConnectError::TlsMismatch);
         }
         if entry.auth_pending {
             return Err(IoConnectError::AuthPending);
@@ -367,6 +381,9 @@ pub enum IoConnectError {
     QueueExists,
     InvalidQid,
     AuthPending,
+    /// The queue's connection is TLS and the admin queue's is not, or
+    /// the other way round.
+    TlsMismatch,
 }
 
 #[cfg(test)]
@@ -384,6 +401,38 @@ mod tests {
             tid: 42,
             cpus: "0-3".to_owned(),
             peer: "127.0.0.1:0".to_owned(),
+            tls: false,
+        }
+    }
+
+    /// The IO queues of a controller are TLS if and only if its admin
+    /// queue is.
+    #[test]
+    fn io_queue_must_share_the_admin_queues_tls_state() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        for admin_tls in [false, true] {
+            let admin = QueueInfo {
+                tls: admin_tls,
+                ..qi(0)
+            };
+            // Authentication pending: the TLS refusal comes first.
+            let cntlid = registry
+                .allocate("nqn.a", "nqn.host", 2, 0, admin, false, !admin_tls)
+                .unwrap();
+            let io = |qid, tls| QueueInfo { tls, ..qi(qid) };
+            assert_eq!(
+                registry
+                    .install_io_queue(cntlid, "nqn.host", io(1, !admin_tls))
+                    .unwrap_err(),
+                IoConnectError::TlsMismatch
+            );
+            registry.mark_authenticated(cntlid);
+            assert!(
+                registry
+                    .install_io_queue(cntlid, "nqn.host", io(1, admin_tls))
+                    .is_ok()
+            );
+            assert_eq!(registry.snapshot().last().unwrap().queues.len(), 2);
         }
     }
 

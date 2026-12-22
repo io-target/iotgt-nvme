@@ -364,6 +364,7 @@ mod tests {
             tid: 1,
             cpus: "*".to_owned(),
             peer: "test".to_owned(),
+            tls: false,
         }
     }
 
