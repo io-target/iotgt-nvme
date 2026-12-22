@@ -348,6 +348,28 @@ Not provoked: a non-data record in the middle of a direct tail. From
 the source, that `RECVMSG` passes no control buffer either, so -EIO is
 expected, possibly after a short count.
 
+**Do the session keys change during a connection?** Not with the Linux
+host. This was read from the kernel source at v7.4-rc6 after the
+spike, not run:
+
+| Question | Answer from the source |
+|---|---|
+| Does the Linux host send a KeyUpdate? | No. Nothing in `drivers/nvme/host/tcp.c` or `net/handshake/` sends one |
+| What does the Linux host do when it receives one? | It logs "TLS KeyUpdate is not supported" and fails the receive with -EKEYEXPIRED (`nvme_tcp_consume_tls_record()`) |
+| What does nvmet do when it receives one? | It has no code for it either: the record is logged as unhandled (`nvmet_tcp_tls_record_ok()`), and the kernel's kTLS then stops decrypting until new keys are set, which nvmet never does |
+| Can user space rekey a kTLS socket? | Yes, since Linux 6.14: after a KeyUpdate, reads fail with -EKEYEXPIRED until the new key is set with `TLS_RX`; `TLS_TX` takes a new send key the same way (`Documentation/networking/tls.rst`, "TLS 1.3 Key Updates") |
+| Does the kernel limit how many records one key protects? | No. It only aborts when the 64-bit record sequence number wraps (`net/tls/tls.h`) |
+
+So closing on a KeyUpdate matches what kernel nvmet and the Linux host
+do to each other, and with a Linux host the keys of a connection last
+until it ends. RFC 8446 section 5.5 advises a new AES-GCM key after
+about 24 million full-size records (roughly 380 GB in one direction);
+neither Linux side acts on that. Supporting KeyUpdate in the target
+would be possible on Linux 6.14 or later without s2n-tls (derive the
+next traffic secret, set it with `TLS_RX` or `TLS_TX`), but only a
+non-Linux host would use it. The host handling above is from v7.4-rc6;
+the spike's guest ran 7.3.7, where it was not checked.
+
 ### 3.5 Zero-copy
 
 | Path | On a kTLS socket | Cost |
