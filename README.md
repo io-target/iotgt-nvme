@@ -29,12 +29,15 @@ path:
 ## Requirements
 
 - Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era)
-- Rust ≥ 1.88 stable
+- Rust ≥ 1.91 stable
 - for the `rdma` feature (default-on; the NVMe/RDMA transport, which
   turns on `iotgt/rdma`): the rdma-core headers (`libibverbs-dev`,
   `librdmacm-dev`) and libclang (`libclang-dev`), since
-  `rdma-mummy-sys` runs bindgen at build time. `--no-default-features`
-  builds NVMe/TCP only and needs neither.
+  `rdma-mummy-sys` runs bindgen at build time.
+- for the `tls` feature (default-on; TLS on NVMe/TCP ports, through
+  s2n-tls): a C compiler, since s2n and AWS-LC are built from source.
+- `--no-default-features` builds plain NVMe/TCP only and needs none of
+  these.
 
 ## Quick start
 
@@ -55,7 +58,7 @@ For NVMe/RDMA, start the target with `--transport rdma --listen
 
 ```sh
 cargo build --release                          # ./target/release/iotgt-nvme
-cargo build --release --no-default-features    # NVMe/TCP only, no rdma-core
+cargo build --release --no-default-features    # NVMe/TCP only, no rdma-core, no TLS
 ```
 
 To install the binary without a checkout:
@@ -64,7 +67,7 @@ To install the binary without a checkout:
 cargo install --git https://github.com/io-target/iotgt-nvme
 ```
 
-(add `--no-default-features` for a TCP-only build). The package is not
+(add `--no-default-features` for a TCP-only build without TLS). The package is not
 published to crates.io. It depends on the `iotgt` library through a git
 commit (see `Cargo.toml`).
 
