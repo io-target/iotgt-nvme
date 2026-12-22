@@ -72,7 +72,6 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
     if cmd.recfmt.get() != 0 {
         return Outcome::status(ctx.cqe(0, cid, status::CONNECT_FORMAT | status::DNR));
     }
-
     match &ctx.role {
         Role::Admin(admin) => {
             // The queue is tearing down (`close`), or its controller was
@@ -121,8 +120,10 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                     ));
                 }
                 // nvmet_setup_auth: only a subsystem that checks the ACL
-                // asks a listed host with a key to authenticate.
-                if !subsys.allow_any_host {
+                // asks a listed host with a key to authenticate, and not
+                // on a TLS queue, where it loads no host key: the PSK has
+                // already authenticated the host (design 5.2).
+                if !subsys.allow_any_host && ctx.tls_peer().is_none() {
                     host_auth = ctx
                         .port
                         .hosts
@@ -296,7 +297,11 @@ mod tests {
     use crate::registry::Registry;
 
     use super::*;
-    use crate::testutil::{connect_sqe, discovery_admin};
+    use crate::dispatch::ConnCtx;
+    use crate::testutil::NoBackend;
+    use crate::testutil::{
+        HOST, SUBSYS, connect_data, connect_sqe, discovery_admin, io_ctx_of, keyed_admin, tls_peer,
+    };
 
     /// The combined status code of an outcome (SCT/SC, DNR, no phase bit).
     fn status_of(outcome: &Outcome) -> u16 {
@@ -338,5 +343,55 @@ mod tests {
         let outcome = execute(&ctx, &connect_sqe(0));
         assert_eq!(status_of(&outcome), status::INVALID_FIELD | status::DNR);
         assert!(registry.is_empty(), "no controller created");
+    }
+
+    /// The cntlid of a successful Connect.
+    fn cntlid_of(outcome: &Outcome) -> u16 {
+        assert_eq!(status_of(outcome), status::SUCCESS);
+        u16::try_from(outcome.cqe.result.get() & 0xFFFF).expect("cntlid")
+    }
+
+    /// An IO queue of the TLS controller `cntlid`, with the TLS session
+    /// of a PSK made for `psk_host`.
+    fn tls_io(registry: &Arc<Registry>, cntlid: u16, psk_host: &str) -> Rc<ConnCtx<NoBackend>> {
+        let io = io_ctx_of(registry, connect_data(SUBSYS, cntlid));
+        io.set_tls_peer(tls_peer(psk_host));
+        io
+    }
+
+    /// A TLS admin queue's controller on [`SUBSYS`].
+    fn tls_controller(registry: &Arc<Registry>) -> (Rc<ConnCtx<NoBackend>>, u16) {
+        let admin = keyed_admin(registry);
+        admin.set_tls_peer(tls_peer(HOST));
+        let cntlid = cntlid_of(&execute(&admin, &connect_sqe(0)));
+        (admin, cntlid)
+    }
+
+    /// nvmet asks no host to authenticate in-band on a TLS queue
+    /// (`nvmet_setup_auth` loads no host key when the admin queue has a
+    /// TLS key, so `nvmet_has_auth` is false): no ATR, no gate on the
+    /// admin queue, and IO queues may connect at once.
+    #[test]
+    fn keyed_host_on_a_tls_queue_is_not_asked_to_authenticate() {
+        let registry = Registry::new(1, 0xffef);
+        let (admin, cntlid) = tls_controller(&registry);
+        let state = admin.admin().unwrap();
+        assert!(state.auth.borrow().is_none(), "no session");
+        assert!(!state.auth_pending());
+        assert!(!registry.snapshot()[0].auth_pending);
+        let io = tls_io(&registry, cntlid, HOST);
+        assert_eq!(cntlid_of(&execute(&io, &connect_sqe(0))), cntlid);
+    }
+
+    /// The same host on a plaintext queue of the same port is asked.
+    #[test]
+    fn keyed_host_on_a_plaintext_queue_is_asked_to_authenticate() {
+        let registry = Registry::new(1, 0xffef);
+        let admin = keyed_admin(&registry);
+        let outcome = execute(&admin, &connect_sqe(0));
+        assert_eq!(status_of(&outcome), status::SUCCESS);
+        assert_ne!(outcome.cqe.result.get() & fabrics::CONNECT_ATR, 0, "ATR");
+        assert!(admin.admin().unwrap().auth_pending());
+        assert!(registry.snapshot()[0].auth_pending);
     }
 }

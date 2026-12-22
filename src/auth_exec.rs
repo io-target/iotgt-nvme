@@ -1125,7 +1125,7 @@ mod tests {
 
     use super::*;
     use crate::auth;
-    use crate::testutil::{connect_sqe, discovery_admin};
+    use crate::testutil::{connect_sqe, discovery_admin, logged};
 
     /// Polls `f` once with a waker that does nothing. A handler that never
     /// awaits (the NULL group, a refused command) is then ready.
@@ -1537,31 +1537,6 @@ mod tests {
             s.arm(later, timeout);
             assert_eq!(s.deadline, Some(t0), "{step:?}");
         }
-    }
-
-    /// What `f` logs on this thread, as the fmt subscriber prints it.
-    fn logged(f: impl FnOnce()) -> String {
-        /// A writer into a shared buffer.
-        #[derive(Clone, Default)]
-        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
     }
 
     /// A host Failure2 in transaction 7, reason FAILED.

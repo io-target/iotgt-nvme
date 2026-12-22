@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::dhchap::{HashId, HostAuth};
 use crate::registry::Registry;
-use crate::subsystem::{PortConfig, Subsystem, TlsMode, TransportType};
+use crate::subsystem::{HostTable, PortConfig, Subsystem, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, BackendError, LbaRange};
 use iotgt::engine::queue::QueueCore;
 use zerocopy::FromZeros;
 
-use crate::dispatch::ConnCtx;
+use crate::dispatch::{ConnCtx, TlsPeer};
 use crate::fabrics::{ConnectCommand, ConnectData, DISCOVERY_NQN, fctype};
 use crate::spec::Sqe;
 use crate::sqhd::SqHead;
@@ -66,18 +67,25 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
     })
 }
 
-/// A port on `trtype` in TLS mode `tls` that exports one subsystem with
-/// no namespaces, so its discovery log has one entry.
-pub fn exporting_port(trtype: TransportType, tls: TlsMode) -> PortConfig<NoBackend> {
-    let nqn = "nqn.2026-06.io.iotgt:test";
-    let subsystem = Subsystem::new(
-        nqn.to_owned(),
+/// The subsystem [`SUBSYS`] with no namespaces, which admits any host
+/// or only `allowed_hosts`.
+fn subsystem(allow_any_host: bool, allowed_hosts: Vec<String>) -> Subsystem<NoBackend> {
+    Subsystem::new(
+        SUBSYS.to_owned(),
         "SERIAL".to_owned(),
         "model".to_owned(),
-        true,
-        Vec::new(),
+        allow_any_host,
+        allowed_hosts,
         BTreeMap::new(),
-    );
+    )
+}
+
+/// A port on `trtype` in TLS mode `tls` that exports `subsystem`.
+fn port_exporting(
+    trtype: TransportType,
+    tls: TlsMode,
+    subsystem: Subsystem<NoBackend>,
+) -> PortConfig<NoBackend> {
     PortConfig {
         traddr: "127.0.0.1".to_owned(),
         trsvcid: "4420".to_owned(),
@@ -88,9 +96,16 @@ pub fn exporting_port(trtype: TransportType, tls: TlsMode) -> PortConfig<NoBacke
         queue_buf_bytes: 16 * iotgt::engine::pool::PAGE,
         recv_buf_bytes: 0,
         poll: false,
-        subsystems: BTreeMap::from([(nqn.to_owned(), Arc::new(subsystem))]),
+        subsystems: BTreeMap::from([(subsystem.nqn.clone(), Arc::new(subsystem))]),
         hosts: Arc::default(),
     }
+}
+
+/// A port on `trtype` in TLS mode `tls` that exports one subsystem,
+/// [`SUBSYS`], with no namespaces and open to any host, so its
+/// discovery log has one entry.
+pub fn exporting_port(trtype: TransportType, tls: TlsMode) -> PortConfig<NoBackend> {
+    port_exporting(trtype, tls, subsystem(true, Vec::new()))
 }
 
 /// An admin-queue context on `trtype`, not yet connected.
@@ -108,11 +123,7 @@ pub fn admin_ctx(registry: &Arc<Registry>, trtype: TransportType) -> Rc<ConnCtx<
 /// An admin queue whose Connect data asks the discovery controller for
 /// a new (dynamic) controller.
 pub fn discovery_admin(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
-    let mut data = ConnectData::new_zeroed();
-    data.cntlid.set(0xFFFF);
-    data.subsysnqn[..DISCOVERY_NQN.len()].copy_from_slice(DISCOVERY_NQN.as_bytes());
-    let host = b"nqn.2014-08.org.nvmexpress:uuid:test-host";
-    data.hostnqn[..host.len()].copy_from_slice(host);
+    let data = connect_data(DISCOVERY_NQN, 0xFFFF);
     ConnCtx::new_admin(
         QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, Sqe::zeroed()),
         SqHead::new(4, false),
@@ -137,14 +148,93 @@ pub fn connect_sqe(kato_ms: u32) -> Sqe {
 
 /// An IO-queue (qid 1) context, not yet connected.
 pub fn io_ctx(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
+    io_ctx_of(registry, ConnectData::new_zeroed())
+}
+
+/// An IO-queue (qid 1) context with the Connect data `data`, not yet
+/// connected.
+pub fn io_ctx_of(registry: &Arc<Registry>, data: ConnectData) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_io(
         QueueCore::new(1, 4, 16 * iotgt::engine::pool::PAGE, Sqe::zeroed()),
         SqHead::new(4, false),
         port(TransportType::Tcp),
         Arc::clone(registry),
-        Box::new(ConnectData::new_zeroed()),
+        Box::new(data),
         "test".to_owned(),
     )
+}
+
+/// The host NQN of the Connect data these contexts carry.
+pub const HOST: &str = "nqn.2014-08.org.nvmexpress:uuid:test-host";
+/// The subsystem of [`keyed_admin`].
+pub const SUBSYS: &str = "nqn.2026-06.io.iotgt:test";
+/// The DH-HMAC-CHAP key of [`HOST`] on [`keyed_admin`]'s port.
+pub const HOST_KEY: &str = "DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:";
+
+/// Connect data from [`HOST`] for `subsysnqn` and `cntlid`.
+pub fn connect_data(subsysnqn: &str, cntlid: u16) -> ConnectData {
+    let mut data = ConnectData::new_zeroed();
+    data.cntlid.set(cntlid);
+    data.subsysnqn[..subsysnqn.len()].copy_from_slice(subsysnqn.as_bytes());
+    data.hostnqn[..HOST.len()].copy_from_slice(HOST.as_bytes());
+    data
+}
+
+/// What a TLS handshake with a PSK made for `hostnqn` establishes.
+pub fn tls_peer(hostnqn: &str) -> TlsPeer {
+    TlsPeer {
+        hostnqn: hostnqn.to_owned(),
+    }
+}
+
+/// An admin queue, not yet connected, whose Connect data asks [`SUBSYS`]
+/// for a new controller. The subsystem admits only [`HOST`], which has
+/// the key [`HOST_KEY`]: on a plaintext queue it is asked to
+/// authenticate.
+pub fn keyed_admin(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
+    let auth = HostAuth::new(HOST_KEY, HashId::Sha256).expect("test key");
+    let mut port = port_exporting(
+        TransportType::Tcp,
+        TlsMode::TlsOrPlain,
+        subsystem(false, vec![HOST.to_owned()]),
+    );
+    port.hosts = Arc::new(HostTable::new(BTreeMap::from([(
+        HOST.to_owned(),
+        Arc::new(auth),
+    )])));
+    ConnCtx::new_admin(
+        QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, Sqe::zeroed()),
+        SqHead::new(4, false),
+        Arc::new(port),
+        Arc::clone(registry),
+        Box::new(connect_data(SUBSYS, 0xFFFF)),
+        "test".to_owned(),
+    )
+}
+
+/// What `f` logs on this thread, as the fmt subscriber prints it.
+pub fn logged(f: impl FnOnce()) -> String {
+    /// A writer into a shared buffer.
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }
 
 thread_local! {

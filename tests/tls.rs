@@ -657,3 +657,59 @@ fn a_tls_alert_from_the_host_closes_the_connection() {
         tls_client(addr, psk_256(&id), POLICY),
     );
 }
+
+// ---- TLS at Connect -----------------------------------------------------
+
+/// The cntlid of a successful admin Connect.
+fn cntlid_of(cqe: &spec::Cqe) -> u16 {
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    u16::try_from(cqe.result.get() & 0xFFFF).unwrap()
+}
+
+/// A TLS-or-plaintext port whose subsystem admits only [`HOSTNQN`],
+/// which has a DH-HMAC-CHAP key.
+fn keyed_target() -> SocketAddr {
+    target_with(TlsMode::TlsOrPlain, &store(), |c| {
+        let subsys = &mut c.proto.subsystems[0];
+        subsys.allow_any_host = false;
+        subsys.allowed_hosts = vec![HOSTNQN.to_owned()];
+        let auth =
+            iotgt_nvme::dhchap::HostAuth::new(common::KEY_XX00, iotgt_nvme::dhchap::HashId::Sha256)
+                .expect("test key");
+        c.proto.hosts = Arc::new(iotgt_nvme::subsystem::HostTable::new(
+            [(HOSTNQN.to_owned(), Arc::new(auth))].into(),
+        ));
+    })
+}
+
+/// nvmet asks no host to authenticate in-band on a TLS queue: no ATR,
+/// and the controller is usable at once. The same host is asked on a
+/// plaintext connection of the same port.
+#[test]
+fn a_keyed_host_is_not_asked_to_authenticate_over_tls() {
+    let addr = keyed_target();
+    let atr = iotgt_nvme::fabrics::CONNECT_ATR;
+    let mut plain = Client::handshake(addr, false, false);
+    let cqe = plain.connect_admin(NQN, 60_000, 1);
+    cntlid_of(&cqe);
+    assert_ne!(cqe.result.get() & atr, 0, "ATR on a plaintext queue");
+
+    if !ktls("a_keyed_host_is_not_asked_to_authenticate_over_tls") {
+        return;
+    }
+    let id = identity_256();
+    let mut admin = tls_client(addr, psk_256(&id), POLICY);
+    let cqe = admin.connect_admin(NQN, 60_000, 1);
+    let cntlid = cntlid_of(&cqe);
+    assert_eq!(cqe.result.get() & atr, 0, "no ATR on a TLS queue");
+    // Nothing waits for an authentication: an IO queue connects and
+    // the controller is enabled.
+    let mut io = tls_client(addr, psk_256(&id), POLICY);
+    assert_eq!(
+        io.connect_io(1, cntlid, 1).status.get() >> 1,
+        status::SUCCESS
+    );
+    admin.enable_controller(2);
+    assert_eq!(admin.keep_alive(3), status::SUCCESS);
+    write_read_verify(&mut io, 10, 0, 4096, 1);
+}
