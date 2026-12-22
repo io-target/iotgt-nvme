@@ -13,6 +13,9 @@ left out for TLS
 ([record §6](auth-tls-spike.md#6-what-the-design-got-wrong-or-left-out)).
 This design is not rewritten: where the spike corrects it, a line
 starting "Spike:" points at the record. Issue #6 is built from both.
+Where what issue #6 built differs from the text here, a line starting
+"As built (issue #6):" points at
+[`docs/architecture.md`](../architecture.md), the as-built spec.
 
 ## 1. Intent
 
@@ -77,6 +80,9 @@ Known limits, shared with kernel nvmet:
   fails on a KeyUpdate it receives (tls-12), so iotgt cannot rekey
   either. s2n-tls documents the same limit for its kTLS mode.
 - A TLS port needs the kernel `tls` module.
+  As built (issue #6): it needs the `nvme-keyring` module too, and a
+  non-root target needs root to have loaded both
+  ([`usage.md`](../usage.md#what-a-tls-port-needs)).
 
 ## 3. Constraints
 
@@ -219,11 +225,24 @@ difference, the row says so.
 | Stalled exchange (6.10) | the timer, armed after each AUTH_SEND, only rewinds the step to NEGOTIATE (auth-25) | before the first authentication, one limit from Connect, never extended, fails the controller; once authenticated, the timer only rewinds the step, as in nvmet | otherwise a half-authenticated controller lives forever, and a host could hold it by restarting the exchange |
 | DH key pair (6.11) | one per controller, reused | fresh per exchange | ephemeral as the spec intends, and no key pair state to keep; exchanges happen only at connect and re-auth |
 | Failure quirks (6.12) | Success1 build failure not fatal; reload failure reported late (auth-17, auth-35, auth-36) | same in-band Failure1/Failure2 reporting without the quirks | quirks are accidents of nvmet's code |
-| Plaintext detection on a "not required" port (6.13) | blocking 8-byte MSG_PEEK; a short peek or an error falls back to plaintext (tls-05) | wait for 8 bytes with a deadline; an error or timeout closes | a short first segment must not downgrade the port |
+| Plaintext detection on a "not required" port (6.13) | blocking 8-byte MSG_PEEK; a short peek or an error falls back to plaintext (tls-05). Two cases from a run (spike record 3.9): a ClientHello whose first 8 bytes arrive in two segments is taken as plaintext and fails, and a client that sends nothing holds up the port's other accepts | wait for 8 bytes with a deadline; an error or timeout closes. The slow ClientHello is served, and an idle client holds up nobody | a short first segment must not downgrade the port |
 | PSK identity NQN (6.14) | not checked (tls-35) | the hostnqn in the identity must equal the Connect's; otherwise the Connect fails with CONNECT_INVALID_HOST\|DNR. The subsysnqn is not compared | access lists are by host NQN, so without this a host holding any valid PSK can claim another host's NQN. One PSK reused for several subsystems or for discovery still works. A host that uses a PSK made for a different host NQN (`--tls-key`) is refused, where nvmet accepts it |
 | `dhchap_ctrl_key` without `dhchap_key` | silently unused | refused at startup, for a host this process would challenge | a key that silently does nothing looks like protection |
 | IO-queue Connect before authentication | accepted; IO commands then fail, because CC.EN cannot be set before authentication (auth-28) | refused with AUTH_REQUIRED\|DNR | iotgt's IO commands do not check CC.EN (`src/io.rs`), so the Connect is the only gate. The Linux host connects IO queues only after authenticating |
 | AUTH commands on IO queues (6.9) | accepted (`nvmet_parse_fabrics_io_cmd`), though no IO queue gets ATR | refused with INVALID_FIELD\|DNR, kept so by issue #4 | no authentication work runs on a queue thread. A host from Linux 6.16 sends none there. A host before 6.16 that re-authenticates logs one `qid N: authentication failed` warning per IO queue, and keeps working |
+
+As built (issue #6): four more differences, each a row in
+[`nvmet-comparison.md`](../nvmet-comparison.md). `treq` = `required` on
+a port that cannot do TLS is refused at startup, where nvmet serves
+plaintext (§7 there). An IO queue whose TLS state differs from its
+admin queue's is refused (§3 there; section 7 below). An
+authentication exchange that the host starts unasked on a TLS queue
+gets INVALID_FIELD|DNR, where nvmet runs it (§3 there). A TLS record
+that is not data ends the connection whatever it is, where nvmet goes
+on after a warning-level alert (§2 there). The plaintext-detection row
+also covers a TLS-only port, and first bytes that are neither an ICReq
+nor a ClientHello are closed at once
+([`architecture.md`](../architecture.md#42-tls-on-nvmetcp) §4.2).
 
 ## 6. Design
 
@@ -275,6 +294,9 @@ attribute names and value syntax (research §1.12):
 
 RDMA ports keep their current checks: their `tsas` is a QP type, and
 `treq = required` is still refused.
+As built (issue #6): `Addr::tls_mode` in `src/nvmet.rs` replaced
+`check_security`; the messages are in
+[`usage.md`](../usage.md#startup-refusals).
 
 **Options.**
 
@@ -311,6 +333,10 @@ so an admin can add hosts without restarting iotgt.
 Spike: checks 2 and 3 must also cover the kernel modules a non-root
 target cannot load itself, `tls` and `nvme-keyring`
 ([record 6.2](auth-tls-spike.md#62-left-out)).
+As built (issue #6): check 1 runs for every port before any port
+process is forked; checks 2 and 3 run in each TLS port's own process
+([`architecture.md`](../architecture.md#7-control-ops-and-configuration)
+§7, "Startup checks of a TLS port").
 
 ### 6.3 TLS accept path (control thread)
 
@@ -349,6 +375,12 @@ from nvmet
 ([record 3.7](auth-tls-spike.md#37-handshake-time-and-deadline),
 [4.4](auth-tls-spike.md#44-differences)).
 
+As built (issue #6): one 10 s deadline from the accept covers the
+first bytes and the handshake; first bytes that are neither an ICReq
+nor a ClientHello are closed at once and never reach s2n; and
+`QueueConn` carries a `TlsPeer` with the identity's host NQN
+([`architecture.md`](../architecture.md#42-tls-on-nvmetcp) §4.2).
+
 The identity check happens when the Connect runs
 (`fabrics_exec::connect`, on the admin and IO queues alike). A
 mismatch gets CONNECT_INVALID_HOST|DNR and a log line with both NQNs,
@@ -369,6 +401,8 @@ PSK lookup:
   and AES-256-GCM.
 - `G` identities are generated keys from secure concatenation and are
   looked up in iotgt's own table (6.6).
+  As built (issue #6): there is no such table yet, and a `G` identity
+  is refused; it comes with issue #7.
 - An unknown identity fails the handshake and closes the connection.
 - Behind a small trait, so unit tests run without root or keyrings.
 
@@ -391,6 +425,10 @@ the `TLS_RX_EXPECT_NO_PAD` socket option avoids most of the kernel's
 per-record copy when the host sends no padding; what it is worth was
 not measured ([record 3.5](auth-tls-spike.md#35-zero-copy)). For the -EIO,
 see [record 3.4](auth-tls-spike.md#34-non-data-records).
+As built (issue #6): all three are in, and `TLS_RX_EXPECT_NO_PAD` is
+set after the switch
+([`architecture.md`](../architecture.md#42-tls-on-nvmetcp) §4.2, rows
+"kTLS switch", "Zero-copy send" and "Queue thread").
 
 ### 6.5 Discovery log
 
@@ -544,7 +582,7 @@ does not exist on RDMA.
 | issue #3 | done: codec, hash-only host authentication (`null` group), ATR, gate, timer, failures, config `key` and `hash`. It refused `ctrl_key` and the FFDHE groups, which issue #4 then added |
 | issue #4 | done: FFDHE groups, `ctrl_key` and Success2, re-authentication, `SET_HOST_DHCHAP`. The exchange on IO queues was left out: hosts from 6.16 do not run it there, and older ones only log a warning per IO queue (5.3) |
 | issue #5 | done, see [auth-tls-spike.md](auth-tls-spike.md): s2n-tls stays. It was a spike, throwaway: s2n-tls server versus tlshd as client with a raw NVMe identity; PSK chosen per identity; kTLS switch via `s2n-tls-sys`; ICReq read over kTLS on Tokio, then IO on the io_uring queue thread; the GnuTLS key_share question (research open question 26); MSRV 1.91 builds. **Failure paths too:** unknown identity, wrong key, and a plaintext host on a TLS-only port, each run against kernel nvmet and against the spike, recording what the host sees (research open questions 23 and 24). Ends with a decision record: s2n-tls, or the openssl fallback. The fallback is chosen only if s2n-tls cannot complete the success path with tlshd, or cannot give the host the same outcome on a failure path (5.2) |
-| issue #6 | the `tls` feature, port modes, plaintext detection, keyring lookup, NQN check, discovery log, startup checks, tests |
+| issue #6 | done: the `tls` feature (s2n-tls, MSRV 1.91), the three port modes, the first-bytes check on both TLS modes, the keyring PSK store with a non-root path, the handshake on the control thread and the kTLS switch, the host NQN check at Connect, no ATR on a TLS queue, the refusal of an IO queue whose TLS state differs from its admin queue's, `treq` and `tsas` in the discovery log, the three startup checks, `tests/tls.rs` and the VM comparison with nvmet (`testing/run_tls.sh`). Not done: the TLS throughput measurement on real hardware. As built: [`architecture.md`](../architecture.md#42-tls-on-nvmetcp) §4.2 |
 | issue #7 | secure concatenation |
 
 The auth track (issue #3, issue #4) and the TLS track (issue #5,

@@ -20,7 +20,7 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 1 | No TLS, no secure concatenation | any deployment outside a lab needs TLS | L | partly done: DH-HMAC-CHAP is complete apart from secure concatenation (issues #3 and #4) |
+| 1 | No secure concatenation | a host needs a TLS PSK besides its DH-HMAC-CHAP secret | M | mostly closed: DH-HMAC-CHAP (issues #3 and #4) and TLS 1.3 PSK on NVMe/TCP (issue #6) are done; secure concatenation is issue #7 |
 | 2 | No ANA | multipath works, but no failover or preferred-path signalling | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
@@ -43,9 +43,19 @@ does not repeat that.
   controller authentication (R2, Success2), re-authentication with the
   host's current settings, `SET_HOST_DHCHAP` to change them at run
   time, the AUTH_REQUIRED gate, TCP and RDMA. AUTH commands on IO
-  queues stay refused: hosts from Linux 6.16 send none there. Not done:
-  TLS (issues #5, #6) and secure concatenation (issue #7). Connect also
-  checks the host ACL (`Subsystem::admits`, `N/fabrics_exec.rs`).
+  queues stay refused: hosts from Linux 6.16 send none there. Connect
+  also checks the host ACL (`Subsystem::admits`, `N/fabrics_exec.rs`).
+- **iotgt, TLS:** TLS 1.3 PSK on NVMe/TCP is done (issue #6, `T/tls/`):
+  TLS-only and TLS-or-plaintext ports from `addr.treq` and `addr.tsas`,
+  the first-bytes check for plaintext, PSKs from the kernel keyring
+  (`--tls-keyring`, default `.nvme`), SHA-256 and SHA-384 keys, kTLS for
+  the records, and `treq` / `tsas` in the discovery log. The handshake
+  runs in the target (s2n-tls), so no `tlshd` is needed on the target
+  side. Where it differs from nvmet on purpose is in
+  [`nvmet-comparison.md`](nvmet-comparison.md) §2, §3 and §7.
+- **Not done:** secure concatenation (issue #7). A KeyUpdate ends the
+  connection, as it does between nvmet and the Linux host. TLS
+  throughput against nvmet TLS has not been measured on real hardware.
 
 ### 2. ANA
 
@@ -141,6 +151,8 @@ does not repeat that.
 | bdev Write Zeroes did not reach the device | `__blkdev_issue_zeroout` | `31335fc`: `ZERO_RANGE` → `blkdev_issue_zeroout` |
 | LBA size hard-coded to 512 B (4Kn devices got `EINVAL`) | `bdev_logical_block_size()`, file `i_blkbits` | `60d4f33`: probed from the store; `iotgt_bdev_discard.sh --sector-size 4096` |
 | No IO topology in Identify Namespace | `nvmet_bdev_set_limits` | `d3e8027`: `Backend::topology`; `iotgt_bdev_topology.sh` |
+| No TLS: a port that asked for a secure channel was refused at startup | `nvmet_tcp_tls_handshake`, `nvmet_tcp_try_peek_pdu` | issue #6: TLS 1.3 PSK on NVMe/TCP (`T/tls/`), both port modes; `testing/run_tls.sh` compares it with nvmet |
+| No in-band authentication | `nvmet_execute_auth_send/receive` | issues #3 and #4: DH-HMAC-CHAP on the admin queue; `testing/run_dhchap.sh` |
 | Host ACL only a flag check | `nvmet_host_allowed` | `f4793da`: `Subsystem::admits`, deny unless listed |
 | Queue-depth overrun terminated the connection | nvmet *also* drops the connection when `nvmet_tcp_get_cmd` runs dry | `4a652e5`: TCP parks recv until a tag frees. RDMA parks up to the slot count, then drops |
 
