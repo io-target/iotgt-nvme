@@ -1,4 +1,5 @@
-//! A peer that stops sending before its Connect is complete is closed at
+//! A peer that stops sending before its Connect is complete, or whose
+//! Connect is refused, is closed at
 //! the setup deadline (`NvmeConfig::icreq_timeout` up to the ICReq,
 //! `TargetConfig::handshake_timeout` up to the Connect), and its
 //! connection slot is free again.
@@ -11,6 +12,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, Wire};
+use iotgt_nvme::pdu::PduKind;
+use iotgt_nvme::spec;
+use zerocopy::IntoBytes;
 
 /// A limit no test reaches.
 const NEVER: Duration = Duration::from_secs(600);
@@ -138,6 +142,114 @@ fn stalled_peers_lose_their_slots(addr: SocketAddr, deadline: Duration, stages: 
     }
 }
 
+/// What a peer does after its Connect was refused.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    /// Nothing, on an admin queue.
+    Admin,
+    /// Nothing, on an IO queue.
+    Io,
+    /// It sends more writes than the queue has tags and never sends their
+    /// data, so the receive loop waits for a tag that nothing will free.
+    OutOfTags,
+    /// Its first command is not a Connect, but a Property Get dressed as one.
+    NotAConnect,
+}
+
+/// A peer whose Connect is refused.
+fn refuse(addr: SocketAddr, then: Refused) -> Client {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    let mut client = Client::handshake_on(Wire::Plain(stream), false, false);
+    if let Refused::NotAConnect = then {
+        let (mut sqe, data) = common::connect_sqe(0, 32, 0xFFFF, 1);
+        sqe.as_mut_bytes()[4] = iotgt_nvme::fabrics::fctype::PROPERTY_GET;
+        client.send_capsule(&sqe, data.as_bytes());
+        client.recv_response();
+        return client;
+    }
+    let cqe = match then {
+        Refused::Admin => client.connect_admin("nqn.unknown", 0, 1),
+        Refused::Io => client.connect_io(1, 77, 1),
+        Refused::OutOfTags => {
+            // A queue of two entries, for no controller.
+            let (sqe, data) = common::connect_sqe(1, 2, 77, 1);
+            client.send_capsule(&sqe, data.as_bytes());
+            client.recv_response()
+        }
+        Refused::NotAConnect => unreachable!("returned above"),
+    };
+    assert_eq!(
+        cqe.status.get() >> 1,
+        iotgt_nvme::status::CONNECT_INVALID_PARAM | iotgt_nvme::status::DNR
+    );
+    if let Refused::OutOfTags = then {
+        for cid in 0..3 {
+            let sqe = common::rw_sqe(spec::io_opcode::WRITE, cid, 0, 7, 4096, true);
+            client.send_capsule(&sqe, &[]);
+        }
+        for _ in 0..2 {
+            let (pdu, _) = client.recv_pdu();
+            assert!(matches!(pdu.kind, PduKind::R2T { .. }), "{:?}", pdu.kind);
+        }
+    }
+    client
+}
+
+/// A peer whose Connect was refused gets the answer, and may keep its slot
+/// until the deadline only.
+fn refused_peers_lose_their_slots(then: &[Refused]) {
+    let _turn = my_turn();
+    let deadline = Duration::from_secs(4);
+    let addr = target(NEVER, deadline);
+    let start = Instant::now();
+    let refused: Vec<_> = then
+        .iter()
+        .cycle()
+        .take(SLOTS)
+        .map(|&then| (then, refuse(addr, then)))
+        .collect();
+    assert!(!served(addr), "the refused peers hold every slot");
+    assert!(start.elapsed() < deadline, "too slow to test the deadline");
+
+    for (i, (then, mut client)) in refused.into_iter().enumerate() {
+        match common::read_some(client.stream(), &mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("{then:?} {i}: not closed: {other:?}"),
+        }
+        let closed = start.elapsed();
+        assert!(closed >= deadline, "{then:?} {i}: closed after {closed:?}");
+    }
+    let closed = Instant::now();
+    while !served(addr) {
+        assert!(
+            closed.elapsed() < Duration::from_secs(10),
+            "no slot was freed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn refused_peers_are_closed_at_the_deadline_and_free_their_slots() {
+    refused_peers_lose_their_slots(&[Refused::Admin, Refused::Io]);
+}
+
+#[test]
+fn peers_that_send_no_connect_free_their_slots() {
+    refused_peers_lose_their_slots(&[Refused::NotAConnect]);
+}
+
+/// Closing the socket alone does not end a receive loop that waits for a tag.
+#[test]
+fn refused_peers_that_use_up_their_tags_free_their_slots() {
+    refused_peers_lose_their_slots(&[Refused::OutOfTags]);
+}
+
 /// The deadline ends no peer that is slow but done in time, and it does
 /// not follow the connection past its setup.
 #[test]
@@ -173,4 +285,12 @@ fn a_host_may_connect_a_queue_long_after_its_icreq() {
     let config = iotgt_nvme::config::single_memory(NQN, 8);
     assert_eq!(config.proto.icreq_timeout, Duration::from_secs(10));
     assert_eq!(config.handshake_timeout, Duration::from_secs(120));
+}
+
+/// `Duration::MAX` stands for no deadline.
+#[test]
+fn a_target_without_a_deadline_serves() {
+    let addr = target(Duration::MAX, Duration::MAX);
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
 }

@@ -50,6 +50,9 @@ pub struct ConnCtx<B> {
     /// Set by the transport before the Connect runs, on a TLS
     /// connection only; see [`ConnCtx::tls_peer`].
     tls: OnceCell<TlsPeer>,
+    /// The setup deadline: a queue without a controller is closed once this
+    /// has passed (see [`ConnCtx::liveness_tick`]).
+    pub(crate) connect_by: Instant,
     pub role: Role<B>,
 }
 
@@ -86,8 +89,8 @@ pub struct AdminState<B> {
     /// so traffic on any IO queue counts as being heard from
     /// (`CTRATT.TBKAS`).
     pub liveness: OnceCell<Arc<Liveness>>,
-    /// A Connect has run on this queue. With no `liveness` bound, it
-    /// failed: the liveness tick slows to its ceiling (see
+    /// A Connect has run on this queue. With no `liveness` bound, it was
+    /// refused: the liveness tick slows down (see
     /// [`ConnCtx::liveness_interval`]).
     pub(crate) connect_ran: Cell<bool>,
     /// Pending async events (result dwords).
@@ -157,6 +160,7 @@ impl<B: Backend> ConnCtx<B> {
     }
 
     /// Context for an admin queue: owns the controller registers.
+    /// `connect_by` is the connection's setup deadline.
     pub fn new_admin(
         queue: Rc<QueueCore<Sqe>>,
         sqhd: Rc<SqHead>,
@@ -164,6 +168,7 @@ impl<B: Backend> ConnCtx<B> {
         registry: Arc<Registry>,
         connect_data: Box<ConnectData>,
         peer: String,
+        connect_by: Instant,
     ) -> Rc<Self> {
         Rc::new(ConnCtx {
             queue,
@@ -173,6 +178,7 @@ impl<B: Backend> ConnCtx<B> {
             connect_data,
             peer,
             tls: OnceCell::new(),
+            connect_by,
             role: Role::Admin(AdminState {
                 regs: RefCell::new(RegisterState::new(iotgt::engine::MAX_QUEUE_ENTRIES)),
                 cntlid: Cell::new(0),
@@ -195,7 +201,8 @@ impl<B: Backend> ConnCtx<B> {
         })
     }
 
-    /// Context for an IO queue.
+    /// Context for an IO queue. `connect_by` as for
+    /// [`new_admin`](Self::new_admin).
     pub fn new_io(
         queue: Rc<QueueCore<Sqe>>,
         sqhd: Rc<SqHead>,
@@ -203,6 +210,7 @@ impl<B: Backend> ConnCtx<B> {
         registry: Arc<Registry>,
         connect_data: Box<ConnectData>,
         peer: String,
+        connect_by: Instant,
     ) -> Rc<Self> {
         Rc::new(ConnCtx {
             queue,
@@ -212,6 +220,7 @@ impl<B: Backend> ConnCtx<B> {
             connect_data,
             peer,
             tls: OnceCell::new(),
+            connect_by,
             role: Role::Io(IoState {
                 cntlid: Cell::new(0),
                 subsys: OnceCell::new(),
@@ -226,6 +235,15 @@ impl<B: Backend> ConnCtx<B> {
         match &self.role {
             Role::Admin(state) => Some(state),
             Role::Io(_) => None,
+        }
+    }
+
+    /// Whether a Connect on this queue has succeeded, which bound it to its
+    /// controller.
+    pub fn connected(&self) -> bool {
+        match &self.role {
+            Role::Admin(admin) => admin.liveness.get().is_some(),
+            Role::Io(io) => io.liveness.get().is_some(),
         }
     }
 

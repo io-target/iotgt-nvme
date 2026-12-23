@@ -59,6 +59,9 @@ pub struct QueueConn<B> {
     pub port: Arc<PortConfig<B>>,
     /// Cross-thread controller registry.
     pub registry: Arc<Registry>,
+    /// The setup deadline: a host still without a controller is closed once it
+    /// has passed.
+    pub connect_by: Instant,
     /// Active-connection accounting: returned when the queue is torn down
     /// cleanly, leaked with the queue when it is not.
     pub permit: ConnPermit,
@@ -125,6 +128,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
             Arc::clone(&conn.registry),
             conn.connect_data,
             peer,
+            conn.connect_by,
         )
     } else {
         ConnCtx::new_io(
@@ -134,6 +138,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
             Arc::clone(&conn.registry),
             conn.connect_data,
             peer,
+            conn.connect_by,
         )
     };
 
@@ -496,7 +501,8 @@ fn close_on_poison(queue: &QueueCore<Sqe>, fd: RawFd) {
 ///
 /// - admin queue: keep-alive expired (the controller is marked gone);
 /// - IO queue: its controller is gone (its admin queue closed or
-///   expired), so it follows it down.
+///   expired), so it follows it down;
+/// - either: it has no controller, and the setup deadline has passed.
 ///
 /// The interval is re-read before every sleep, so a KATO set by Set
 /// Features is followed from the next tick on. One relaxed store per tick
@@ -721,6 +727,7 @@ mod tests {
             connect_data: Box::new(ConnectData::new_zeroed()),
             port,
             registry: Registry::new(1, 0xffef),
+            connect_by: Instant::now() + Duration::from_secs(60),
             permit: ConnPermit::new(Arc::clone(&active)),
         };
         (conn, peer, active)

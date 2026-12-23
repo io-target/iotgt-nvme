@@ -33,6 +33,11 @@
 //!   leaves the registry ([`ConnCtx::retire`]). Every IO queue's next tick
 //!   then returns [`Verdict::ControllerGone`], as nvmet's controller
 //!   teardown takes all its queues down.
+//! - **No controller.** A queue whose Connect was refused, or whose host
+//!   sent something else first, has no controller, so none of the above
+//!   ends it. The tick closes it at the connection's setup deadline
+//!   ([`Verdict::NotConnected`]); until then the host may still try to
+//!   connect on it.
 //!
 //! **A KATO change is followed by a grace of one [`TICK_MAX`].** A tick
 //! sleeps for an interval derived from the KATO at the time it went to
@@ -67,8 +72,8 @@ pub const TICK_MIN: Duration = Duration::from_millis(250);
 
 /// Ceiling on the liveness interval, and the interval at KATO 0 (where a
 /// tick still publishes traffic and follows the controller, in case a
-/// KATO arrives later or the controller goes away). Also the interval of
-/// an admin queue whose Connect failed.
+/// KATO arrives later or the controller goes away). Also the longest wait
+/// of an admin queue whose Connect was refused.
 pub const TICK_MAX: Duration = Duration::from_secs(5);
 
 /// What one liveness tick found.
@@ -91,6 +96,9 @@ pub enum Verdict {
     },
     /// IO queue: the controller is gone; close the queue.
     ControllerGone,
+    /// No Connect on the queue succeeded before the setup deadline: close
+    /// the queue.
+    NotConnected,
 }
 
 /// Liveness interval for a controller with this KATO: half the timeout,
@@ -181,9 +189,9 @@ impl<B: Backend> ConnCtx<B> {
     /// [`TICK_MIN`]..=[`TICK_MAX`] ([`TICK_MAX`] at KATO 0). Re-read it
     /// before every wait: Set Features KATO changes it.
     ///
-    /// Without a controller after its Connect ran (the Connect failed), an
-    /// admin queue has nothing to check and ticks at [`TICK_MAX`] for as
-    /// long as the host keeps it open. An IO queue keeps [`TICK_MIN`]
+    /// Without a controller after its Connect ran (the Connect was refused),
+    /// an admin queue only has its setup deadline to check: it waits until
+    /// then, in steps of at most [`TICK_MAX`]. An IO queue keeps [`TICK_MIN`]
     /// until it has a controller: were a later Connect on it to succeed
     /// during a long sleep, the traffic it took would go unpublished past
     /// a short KATO, and the admin tick could expire a busy controller.
@@ -193,7 +201,10 @@ impl<B: Backend> ConnCtx<B> {
         match &self.role {
             Role::Admin(admin) => match admin.liveness.get() {
                 Some(liveness) => interval_for(liveness.kato_ms()),
-                None if admin.connect_ran.get() => TICK_MAX,
+                None if admin.connect_ran.get() => self
+                    .connect_by
+                    .saturating_duration_since(Instant::now())
+                    .clamp(TICK_MIN, TICK_MAX),
                 None => TICK_MIN,
             },
             Role::Io(io) => io
@@ -216,8 +227,14 @@ impl<B: Backend> ConnCtx<B> {
     /// - IO queue: publish `activity` to the controller, then report
     ///   [`Verdict::ControllerGone`] once the controller is gone.
     ///
-    /// Before Connect there is no controller: [`Verdict::Alive`].
+    /// Without a controller: [`Verdict::Alive`] until the setup deadline,
+    /// then [`Verdict::NotConnected`]. A Connect that is here in time is not
+    /// cut off: it is the queue's first command, and has run before the first
+    /// tick.
     pub fn liveness_tick(&self, activity: bool) -> Verdict {
+        if !self.connected() && Instant::now() >= self.connect_by {
+            return Verdict::NotConnected;
+        }
         match &self.role {
             Role::Admin(admin) => {
                 // Before the keep-alive check: a host that keeps sending
@@ -430,6 +447,37 @@ mod tests {
             liveness.set_kato_ms(kato_ms);
             assert_eq!(admin.liveness_interval(), interval, "admin, KATO {kato_ms}");
             assert_eq!(io.liveness_interval(), interval, "io, KATO {kato_ms}");
+        }
+    }
+
+    /// A queue without a controller is closed at the setup deadline, not
+    /// before, whether its Connect was refused or it never had one. An admin
+    /// queue wakes for it on time. One with a controller outlives it.
+    #[test]
+    fn queue_without_a_controller_is_closed_at_the_setup_deadline() {
+        let registry = Registry::new(1, 0xffef);
+        let due = |ctx: &mut Rc<ConnCtx<NoBackend>>, at: Instant| {
+            Rc::get_mut(ctx).expect("sole owner").connect_by = at;
+        };
+        for mut ctx in [admin_ctx(&registry, TransportType::Tcp), io_ctx(&registry)] {
+            assert_eq!(ctx.liveness_tick(false), Verdict::Alive);
+            due(&mut ctx, Instant::now());
+            assert_eq!(ctx.liveness_tick(false), Verdict::NotConnected);
+
+            let outcome = crate::fabrics_exec::execute(&ctx, &connect_sqe(0));
+            assert_ne!(outcome.cqe.status.get() >> 1, crate::status::SUCCESS);
+            assert_eq!(ctx.liveness_tick(true), Verdict::NotConnected);
+
+            due(&mut ctx, Instant::now() + Duration::from_secs(2));
+            assert_eq!(ctx.liveness_tick(false), Verdict::Alive);
+            assert!(ctx.liveness_interval() <= Duration::from_secs(2));
+        }
+
+        let mut admin = connected_admin(&registry, 0);
+        let mut io = connected_io(&registry, cntlid_of(&admin));
+        for ctx in [&mut admin, &mut io] {
+            due(ctx, Instant::now());
+            assert_eq!(ctx.liveness_tick(false), Verdict::Alive);
         }
     }
 

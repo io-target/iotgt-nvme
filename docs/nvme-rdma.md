@@ -315,6 +315,11 @@ queue thread's own deadline, as the harness's covers
 that never completes the CM exchange loses its slot too, but the listener
 keeps its handle ([library issue #7](https://github.com/io-target/iotgt/issues/7)).
 
+A host whose Connect was refused gets the answer and may stay until the
+same deadline. Then the liveness tick ends the reap loop, and `run_conn`
+disconnects the cm_id, for the same reason. Any other teardown sends no
+CM disconnect.
+
 An error before the CM accept, such as buffers that cannot be registered,
 rejects the request with status `NO_RSC`, as nvmet does. The listener
 keeps its handle in this case too (library issue #7).

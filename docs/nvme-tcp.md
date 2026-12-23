@@ -109,11 +109,16 @@ Plain Tokio, one task per accepted socket (`handshake.rs`,
   | Limit | Up to | Log |
   |-------|-------|-----|
   | 10 s (`NvmeConfig::icreq_timeout`) | a complete ICReq, the TLS handshake included | `no complete ICReq within 10s` |
-  | 120 s (`TargetConfig::handshake_timeout`) | the whole Connect | `handshake not finished within 120s` |
+  | 120 s (`TargetConfig::handshake_timeout`) | a successful Connect | `handshake not finished within 120s` |
 
   The second is longer because Linux sets up all its IO queues, one after
   another, before it sends the first IO Connect. The first queue waits
   through the TLS handshakes of all the others.
+- **A Connect that is refused on the queue thread** (unknown subsystem,
+  host not allowed) is answered, and the connection stays open until the
+  120 s limit. So does one whose first command is not a Connect. The
+  liveness tick then closes it, with
+  `verdict=NotConnected` in the log.
 - **Any failure just closes the socket.** No C2HTermReq, no Connect
   status. This is a known gap.
 - **On a TLS connection steps 2 to 6 are the same code.** The socket
