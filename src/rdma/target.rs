@@ -1341,7 +1341,25 @@ pub async fn run_conn(
     // attributed to (or ruled out as) one of our queues.
     tracing::info!(qid, qpn = qp_num, initiator_depth, "rdma queue accepted");
 
-    let (connect, connect_data) = rdma.bootstrap().await?;
+    // A host can leave before it sends its Connect. The CQ never reports that:
+    // the posted RECVs stay pending, as the QP is not bound to the cm_id.
+    // `stop` does, but the CM thread fires it without a CQE, which alone does
+    // not wake a sleeping queue thread, hence the timer.
+    let (connect, connect_data) = {
+        let mut bootstrap = std::pin::pin!(rdma.bootstrap());
+        loop {
+            tokio::select! {
+                r = bootstrap.as_mut() => break r?,
+                () = stop.notified() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the host disconnected before its Connect",
+                    ));
+                }
+                r = iotgt::uring::ops::sleep(BACKSTOP)? => r?,
+            }
+        }
+    };
 
     // Poll mode (`--poll`): while commands are in flight (any tag claimed),
     // the spin predicate keeps the reactor from sleeping — the CQ is
@@ -2185,6 +2203,75 @@ mod tests {
                 "a clean teardown returns the permit"
             );
             drop(host);
+            Ok(())
+        })
+    }
+
+    /// A host that leaves between the CM accept and its Connect gives its
+    /// connection slot back.
+    #[test]
+    fn rxe_host_gone_before_its_connect_frees_its_slot() -> io::Result<()> {
+        if iotgt::rdma::verbs::rdma_devices().is_empty() {
+            eprintln!("skip rxe_host_gone: no RDMA device");
+            return Ok(());
+        }
+        let Ok(ip) = std::env::var("IOTGT_RXE_IP") else {
+            eprintln!("skip rxe_host_gone: IOTGT_RXE_IP unset");
+            return Ok(());
+        };
+        let addr: std::net::SocketAddr = format!("{ip}:18517").parse().expect("addr");
+        let active = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (conn_tx, conn_rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel();
+        // As in the target, the listener has a thread of its own and fires
+        // `stop` from there. Both threads end with the test process.
+        std::thread::spawn({
+            let active = Arc::clone(&active);
+            move || {
+                let rt = QueueRuntime::new(RingConfig::default()).expect("ring");
+                rt.block_on(async move {
+                    let mut listener = RdmaListener::<NvmeAdmit>::bind(addr).await.expect("bind");
+                    ready_tx.send(()).expect("the test waits");
+                    while let Ok(raw) = listener.accept().await {
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let _ = conn_tx.send(RdmaConn {
+                            id: raw.id,
+                            qid: raw.req.qid,
+                            hsqsize: raw.req.hsqsize,
+                            port: discovery_port(),
+                            registry: Registry::new(1, 0xffef),
+                            permit: ConnPermit::new(Arc::clone(&active)),
+                            stop: raw.stop,
+                        });
+                    }
+                });
+            }
+        });
+        // The queue thread has nothing else to do, so nothing else wakes it.
+        std::thread::spawn(move || {
+            let conn = conn_rx.recv().expect("a connection");
+            let rt = QueueRuntime::new(RingConfig::default()).expect("ring");
+            let _ = end_tx.send(rt.block_on(run_conn(conn, |_| {})));
+        });
+        // `bind` retries for 30 s while the rxe GID is missing.
+        ready_rx
+            .recv_timeout(Duration::from_secs(40))
+            .expect("the listener is bound");
+        let rt = QueueRuntime::new(RingConfig::default())?;
+        rt.block_on(async move {
+            let host = RxeHost::connect(addr, 0, 0).await?;
+            assert_eq!(active.load(Ordering::Relaxed), 1);
+            // Let the queue thread go to sleep.
+            iotgt::uring::ops::sleep(Duration::from_millis(100))?.await?;
+            drop(host);
+            poll_until("the slot to be freed", || {
+                (active.load(Ordering::Relaxed) == 0).then_some(())
+            })
+            .await;
+            let end = end_rx.recv_timeout(Duration::from_secs(5));
+            let err = end.expect("the queue ended").expect_err("no Connect");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
             Ok(())
         })
     }
