@@ -644,7 +644,12 @@ fn auth_command_fields_are_checked() {
     let cmd = auth_cmd(fctype::AUTH_SEND, 4, 6);
     assert_eq!(st(&c.auth_send_cmd(&cmd, &negotiate[..4])), invalid, "tl 4");
     let big = vec![0u8; iotgt_nvme::ADMIN_DATA_MAX + 1];
-    assert_eq!(st(&c.auth_send(&big, 7)), invalid, "tl > ADMIN_DATA_MAX");
+    // More than the admin capsule holds: the transport refuses it.
+    assert_eq!(
+        st(&c.auth_send(&big, 7)),
+        status::SGL_INVALID_OFFSET | status::DNR,
+        "tl > ADMIN_DATA_MAX"
+    );
     let mut cmd = auth_cmd(fctype::AUTH_RECEIVE, 4096, 8);
     cmd.spsp1 = 0;
     let (cqe, data) = c.auth_receive_cmd(&cmd);

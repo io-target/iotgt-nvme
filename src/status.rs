@@ -18,6 +18,7 @@ pub const CMD_SEQ_ERROR: u16 = 0xC;
 pub const DATA_SGL_LEN_INVALID: u16 = 0xF;
 pub const SGL_INVALID_LAST: u16 = 0xD;
 pub const SGL_INVALID_TYPE: u16 = 0x11;
+pub const SGL_INVALID_OFFSET: u16 = 0x16;
 pub const INVALID_NS: u16 = 0xB;
 pub const LBA_RANGE: u16 = 0x80;
 pub const CAP_EXCEEDED: u16 = 0x81;

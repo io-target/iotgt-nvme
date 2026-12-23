@@ -106,6 +106,9 @@ enum RecvPhase {
     Data(DataPhase),
     /// Consuming the 4-byte data digest.
     Ddgst(DdgstPhase),
+    /// Dropping the payload of a command already refused: this many bytes
+    /// are still to come, the data digest included.
+    Discard(u32),
 }
 
 impl RecvPhase {
@@ -183,6 +186,16 @@ impl DataPhase {
             Ok(Some(RecvPhase::Header))
         }
     }
+}
+
+/// Drop up to `remaining` bytes of a refused command's payload from the
+/// recv window; the next phase once all of it has passed. The bytes are
+/// neither copied nor folded into a digest: no slot holds them.
+fn discard(remaining: &mut u32, slice: &mut &[u8]) -> Option<RecvPhase> {
+    let take = (*remaining as usize).min(slice.len());
+    *slice = &slice[take..];
+    *remaining -= u32::try_from(take).expect("take <= remaining: u32");
+    (*remaining == 0).then_some(RecvPhase::Header)
 }
 
 /// Consuming the 4-byte data digest that trails a payload.
@@ -318,6 +331,22 @@ fn finish_payload(queue: &Rc<NvmeTcpQueue>, tag: u16, kind: PayloadKind) -> Resu
 /// entirely (A/B measurement). Public so the threshold-edge tests pin
 /// their segmentation to the real gate value.
 pub const H2C_DIRECT_MIN: u32 = 16 * 1024;
+
+/// In-capsule data the admin queue's capsule holds: `NVME_TCP_ADMIN_CCSZ`
+/// (`include/linux/nvme-tcp.h`). The IO queues' limit is what IOCCSZ
+/// advertises, [`crate::INLINE_DATA_SIZE`].
+const ADMIN_INLINE_DATA_SIZE: u32 = 8 * 1024;
+// An admin slot's share of the pool holds a whole admin capsule.
+const _: () = assert!(ADMIN_INLINE_DATA_SIZE as usize <= crate::ADMIN_DATA_MAX);
+
+/// The most in-capsule data a command capsule on queue `qid` may carry.
+fn inline_data_max(qid: u16) -> u32 {
+    if qid == 0 {
+        ADMIN_INLINE_DATA_SIZE
+    } else {
+        crate::INLINE_DATA_SIZE
+    }
+}
 
 /// True when this command moves data host→controller (opcode bits 1:0
 /// = 01b, or a Fabrics AUTH_SEND) and the host kept it resident
@@ -463,6 +492,7 @@ async fn drive_recv(
                 }
                 RecvPhase::Data(data) => data.advance(queue, &mut slice)?,
                 RecvPhase::Ddgst(ddgst) => ddgst.advance(queue, &mut slice)?,
+                RecvPhase::Discard(remaining) => discard(remaining, &mut slice),
             };
             if let Some(next) = next {
                 phase = next;
@@ -705,6 +735,22 @@ async fn handle_capsule_cmd(
         // In-capsule payload follows the capsule on the wire.
         if data_len > crate::MDTS_BYTES {
             return Err(RecvEnd::term(pdu::fes::DATA_LIMIT_EXCEEDED));
+        }
+        // More than this queue's capsule holds: refuse the command with
+        // nvmet's status (`nvmet_tcp_map_data`) and drop its data, and its
+        // digest, as they arrive. No buffer is leased for it. nvmet does
+        // not skip that data: it parses it as the next PDU.
+        if data_len > inline_data_max(queue.qid()) {
+            let cqe = Cqe::new(
+                0,
+                queue.sqhd.advance(),
+                queue.qid(),
+                sqe.cid.get(),
+                status::SGL_INVALID_OFFSET | status::DNR,
+            );
+            queue.complete_receiving(tag, cqe);
+            let trailer = if ddgst { 4 } else { 0 };
+            return Ok(Some(RecvPhase::Discard(data_len + trailer)));
         }
         // In ring mode, try to retain the in-capsule payload in place
         // (zero-copy); otherwise lease the landing buffer for the copy path
