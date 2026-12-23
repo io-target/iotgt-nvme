@@ -119,11 +119,21 @@ fn unknown_hash_ids_are_refused() {
 }
 
 #[test]
-fn generated_identities_are_not_served() {
-    assert_eq!(
-        refused(&format!("NVMe1G01 {HOST} {SUBSYS} digest")),
-        IdentityError::Generated
-    );
+fn a_generated_identity_parses_and_says_so() {
+    // What the Linux host offers after `nvme connect --concat`.
+    let digest = "OldoKuTfKddMuyCznAZojkWD7P4D9/AtzDzLimtOxqI=";
+    let text = format!("NVMe1G01 {HOST} {SUBSYS} {digest}");
+    let id = PskIdentity::parse(text.as_bytes()).unwrap();
+    assert!(id.generated);
+    assert_eq!((id.version, id.hash), (1, PskHash::Sha256));
+    assert_eq!((id.hostnqn, id.subsysnqn), (HOST, SUBSYS));
+    assert_eq!(id.digest, Some(digest));
+    assert_eq!(id.to_string(), text);
+    // A retained identity is not one.
+    let text = format!("NVMe1R01 {HOST} {SUBSYS} {digest}");
+    let id = PskIdentity::parse(text.as_bytes()).unwrap();
+    assert!(!id.generated);
+    assert_eq!(id.to_string(), text);
 }
 
 #[test]

@@ -1778,6 +1778,7 @@ mod tests {
             poll: false,
             subsystems: BTreeMap::new(),
             hosts: Arc::default(),
+            generated_psks: Arc::default(),
         })
     }
 

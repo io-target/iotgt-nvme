@@ -41,7 +41,9 @@ impl fmt::Debug for Psk {
     }
 }
 
-/// A source of PSKs, asked once per TLS handshake.
+/// A source of retained PSKs, asked once per TLS handshake that offers
+/// an `R` identity. A generated PSK (`G`) is not asked for here: it is
+/// in the port's [`GeneratedPsks`](crate::concat::GeneratedPsks).
 pub trait PskStore: Send + Sync {
     /// The PSK stored under exactly this identity (the whole
     /// `NVMe<v>R<hh> <hostnqn> <subsysnqn>[ <digest>]` string), or

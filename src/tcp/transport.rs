@@ -34,7 +34,7 @@ async fn start_tls(stream: &tokio::net::TcpStream, port: &NvmePort) -> io::Resul
     // port one: a port without it is a plain port.
     debug_assert_eq!(port.tls.is_some(), port.tls_mode().is_tls());
     match &port.tls {
-        Some(acceptor) => acceptor.accept(stream).await,
+        Some(acceptor) => acceptor.accept(stream, &port.port.generated_psks).await,
         None => Ok(None),
     }
 }
