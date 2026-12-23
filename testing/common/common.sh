@@ -141,6 +141,8 @@ guard_no_sessions() {
 # local_tgt.sh never hits them (its backends default to /tmp files).
 start_one() {
     guard_no_sessions start "$1"
+    local _port nqn; read -r _port nqn < <(target_params "$1")
+    tls_prepare "$nqn"
     case "$1" in
         iotgt) iotgt_start "$IOTGT_NQN" "$IOTGT_PORT" "$TARGET_IP" \
                     "${IOTGT_BACKEND:?set IOTGT_BACKEND to the iotgt target backing file or block device}" ;;
@@ -265,8 +267,9 @@ wait_dev() {
 discover_one() {
     local port nqn; read -r port nqn < <(target_params "${1:-}") || exit 1
     modprobe "nvme-$TRANSPORT"
+    tls_prepare nqn.2014-08.org.nvmexpress.discovery   # a PSK is per subsystem
     ini_exec nvme discover -t "$TRANSPORT" -a "$TARGET_IP" -s "$port" \
-        --hostnqn "$HOSTNQN" --hostid "$HOSTID" "${CONNECT_DGST[@]}"
+        --hostnqn "$HOSTNQN" --hostid "$HOSTID" "${CONNECT_DGST[@]}" "${CONNECT_TLS[@]}"
 }
 
 connect_one() {
@@ -276,13 +279,17 @@ connect_one() {
     # under fabric congestion can't trip the keep-alive and wedge QID 0. Fixed
     # here on purpose — not an outside knob.
     local kato=20
+    # tls_prepare may drop the PSK that a live session needs to reconnect.
+    [ "$TLS" != 1 ] || guard_no_sessions connect "$1"
+    tls_prepare "$nqn"
     echo ">> connecting $1 -> $TARGET_IP:$port (request ${NR_QUEUES}q x $QUEUE_SIZE, keep-alive-tmo=${kato}s)"
     # -i/-q make the host REQUEST this many queues / this depth; the target
     # caps it, so the granted values are min(host request, target cap).
     ini_exec nvme connect -t "$TRANSPORT" -a "$TARGET_IP" -s "$port" \
         -n "$nqn" --hostnqn "$HOSTNQN" --hostid "$HOSTID" \
         --nr-io-queues "$NR_QUEUES" --queue-size "$QUEUE_SIZE" \
-        --keep-alive-tmo "$kato" "${CONNECT_DGST[@]}"
+        --keep-alive-tmo "$kato" "${CONNECT_DGST[@]}" "${CONNECT_TLS[@]}"
+    tls_report "$port"
     local dev
     if dev=$(wait_dev "$nqn"); then
         echo "   block device: $dev (controller $(find_ctrl "$nqn"), nqn $nqn)"
@@ -364,6 +371,7 @@ realwire_prove_wire() {
 # Deleting a netns also auto-returns its physical NICs, so the explicit moves
 # are belt-and-suspenders.
 realwire_netns_delete() {
+    tls_teardown || true     # its tlshds would keep the namespaces alive
     [ -n "${NIC_T:-}" ] && in_net "$NS_T" ip link set "$NIC_T" netns 1 2>/dev/null || true
     [ -n "${NIC_I:-}" ] && in_net "$NS_I" ip link set "$NIC_I" netns 1 2>/dev/null || true
     ip netns del "$NS_T" 2>/dev/null || true
@@ -375,6 +383,7 @@ realwire_netns_delete() {
 # files; source them last so their knob defaults can see the shared knobs
 # above.
 _common_dir="$(dirname "${BASH_SOURCE[0]}")"
+. "$_common_dir/tls.sh"
 . "$_common_dir/nvmet.sh"
 . "$_common_dir/iotgt.sh"
 . "$_common_dir/spdk.sh"
