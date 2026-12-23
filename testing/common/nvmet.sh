@@ -50,10 +50,15 @@ nvmet_setup() {
         # not create.
         pid=1; while [ -e \"\$cfg/ports/\$pid\" ]; do pid=\$((pid + 1)); done
         portdir=\$cfg/ports/\$pid; mkdir \"\$portdir\"
+        # nvmet_teardown finds a port by its symlink, which a failure below
+        # (a kernel without nvmet TLS, for one) leaves uncreated.
+        trap 'rmdir \"\$portdir\"' ERR
         echo ipv4 > \"\$portdir/addr_adrfam\"
         echo $ip   > \"\$portdir/addr_traddr\"
         echo $port > \"\$portdir/addr_trsvcid\"
         echo $TRANSPORT > \"\$portdir/addr_trtype\"
+        # After trtype, which clears it. Makes the port TLS-only.
+        [ $TLS != 1 ] || echo tls1.3 > \"\$portdir/addr_tsas\"
         # queue_size -> advertised per-queue depth (SQSIZE/MAXCMD); must be set
         # BEFORE the port is enabled (the symlink) or the kernel returns -EACCES.
         echo $QUEUE_SIZE > \"\$portdir/param_max_queue_size\"

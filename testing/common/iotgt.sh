@@ -30,16 +30,16 @@ iotgt_start() {
     local extra=()
     [ -n "$IOTGT_EXTRA" ] && read -ra extra <<<"$IOTGT_EXTRA"
     echo ">> starting iotgt on $ip:$port (backend $backend, ${NR_QUEUES}q x $QUEUE_SIZE$zclabel${IOTGT_EXTRA:+, $IOTGT_EXTRA})"
+    local what=(--listen "$ip:$port" --backend "$backend" --subsys-nqn "$nqn")
+    [ "$TLS" != 1 ] || what=(--config "$(tls_iotgt_config "$nqn" "$port" "$ip" "$backend")")
     "${IOTGT_NETNS[@]}" "$IOTGT_BIN" \
         --transport "$TRANSPORT" \
-        --listen "$ip:$port" \
-        --backend "$backend" \
+        "${what[@]}" \
         --io-threads "$NR_QUEUES" \
         --io-queue-size "$QUEUE_SIZE" \
         "${zc[@]}" \
         "${extra[@]}" \
         "${IOTGT_DGST[@]}" \
-        --subsys-nqn "$nqn" \
         --control-socket "$IOTGT_SOCK" \
         >"$IOTGT_LOG" 2>&1 &
     echo $! > "$IOTGT_PIDFILE"

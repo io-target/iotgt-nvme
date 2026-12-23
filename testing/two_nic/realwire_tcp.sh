@@ -51,6 +51,9 @@
 #   NR_QUEUES=4         IO queues   (iotgt --io-threads;    connect -i)
 #   QUEUE_SIZE=128      IO qdepth    (iotgt --io-queue-size; connect -q)
 #   IOTGT_SENDZC=0     iotgt zero-copy send (--send-zc); 1 to enable
+#   TLS=0               1 = TLS 1.3 PSK on both targets (common/tls.sh; needs
+#                       tlshd). TLS_HMAC=1 AES-128-GCM, 2 AES-256-GCM. Set it
+#                       for start AND connect; block-device or file backends
 #   HDGST=0 / DDGST=0   negotiate TCP header/data digest (CRC32C); 1 to enable
 #
 set -euo pipefail
@@ -87,6 +90,8 @@ ini_exec() { ip netns exec "$NS_I" "$@"; }
 # a stale TRANSPORT=rdma in the environment can't silently turn a tcp run into
 # rdma — whether invoked directly or via run_fio_perf.sh.
 export TRANSPORT=tcp
+# shellcheck disable=SC2034  # checked by common/tls.sh
+TLS_DRIVER=1                    # both targets of this driver can do TLS
 . "$(dirname "$0")/../common/common.sh"
 
 # Adopt the NR_QUEUES persisted by the last 'up' (nic.sh nrq_state_init),
@@ -151,7 +156,7 @@ Usage: $0 <subcommand> [nvmet|iotgt]
 Required env: NIC_T, NIC_I (two dedicated NICs cabled back-to-back) and the
 started target's backend (IOTGT_BACKEND / NVMET_BACKEND, a file or bdev).
 Knobs: BACKEND_GB=$BACKEND_GB NR_QUEUES=$NR_QUEUES QUEUE_SIZE=$QUEUE_SIZE IOTGT_SENDZC=$IOTGT_SENDZC
-  HDGST=$HDGST DDGST=$DDGST
+  HDGST=$HDGST DDGST=$DDGST TLS=$TLS TLS_HMAC=$TLS_HMAC
   NIC_TUNE=$NIC_TUNE   (0 = netns + addressing only; no offloads/channel/affinity tuning)
   IP_T=$IP_T IP_I=$IP_I PREFIX=$PREFIX MTU=$MTU  FIO_RW/BS/QD/JOBS/SECS
 
