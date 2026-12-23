@@ -33,6 +33,7 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 use super::psk::{Psk, PskStore};
+use crate::concat::GeneratedPsks;
 use crate::tls_psk::{self, PskHash, PskIdentity};
 
 /// TLS 1.3 only, with TLS_AES_128_GCM_SHA256 and
@@ -144,9 +145,31 @@ impl Drop for Config {
     }
 }
 
+/// Where the PSK of an offered identity is looked up.
+pub(super) struct Psks {
+    /// The retained PSKs (`R` identities): the keyring.
+    pub(super) store: Arc<dyn PskStore>,
+    /// The generated PSKs (`G` identities) of the port.
+    pub(super) generated: Arc<GeneratedPsks>,
+}
+
+impl Psks {
+    /// The PSK of `identity`, which parsed as `parsed`. A generated
+    /// identity is never looked up in the store: a key that something
+    /// else put into the keyring under one (the host's kernel does, on
+    /// a machine that is host and target) is not this target's.
+    fn lookup(&self, parsed: &PskIdentity<'_>, identity: &str) -> io::Result<Option<Psk>> {
+        if parsed.generated {
+            let key = self.generated.lookup(identity, std::time::Instant::now());
+            return Ok(key.map(Psk::from));
+        }
+        self.store.lookup(identity)
+    }
+}
+
 /// What the PSK selection callback works with, and what it found.
 struct Selection {
-    store: Arc<dyn PskStore>,
+    psks: Psks,
     /// Why the offered identity got no PSK, for the error text.
     refused: Option<String>,
 }
@@ -295,7 +318,7 @@ unsafe fn choose_offered(
         // error text is cut all the same.
         let text = String::from_utf8_lossy(identity);
         let shown = tls_psk::logged(identity);
-        let psk = match selection.store.lookup(&text) {
+        let psk = match selection.psks.lookup(&parsed, &text) {
             Ok(Some(psk)) => psk,
             Ok(None) => {
                 selection.refused = Some(format!("no PSK for identity '{shown}'"));
@@ -379,17 +402,13 @@ impl Drop for Connection<'_> {
 
 impl<'a> Connection<'a> {
     /// A server connection that reads and writes `stream`'s fd itself
-    /// and takes its PSK from `store`.
-    pub(super) fn new(
-        config: &'a Config,
-        store: Arc<dyn PskStore>,
-        stream: &'a TcpStream,
-    ) -> io::Result<Self> {
+    /// and takes its PSK from `psks`.
+    pub(super) fn new(config: &'a Config, psks: Psks, stream: &'a TcpStream) -> io::Result<Self> {
         // SAFETY: a plain constructor; the result is checked.
         let raw = NonNull::new(unsafe { sys::s2n_connection_new(sys::s2n_mode::SERVER) })
             .ok_or_else(|| io::Error::other(format!("s2n connection: {}", last_error())))?;
         let selection = NonNull::from(Box::leak(Box::new(Selection {
-            store,
+            psks,
             refused: None,
         })));
         // From here on `conn` frees both on every path.

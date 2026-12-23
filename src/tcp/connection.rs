@@ -713,6 +713,7 @@ mod tests {
             poll: false,
             subsystems: BTreeMap::new(),
             hosts: Arc::default(),
+            generated_psks: Arc::default(),
         });
         let conn = QueueConn {
             fd: OwnedFd::from(ours),
@@ -827,6 +828,7 @@ mod tests {
                 None,
                 Some(TlsPeer {
                     hostnqn: "nqn.2014-08.org.nvmexpress:uuid:tls-host".into(),
+                    generated_identity: None,
                 }),
             ] {
                 let (mut conn, mut peer, _active) = io_conn();

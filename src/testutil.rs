@@ -65,6 +65,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         poll: false,
         subsystems: BTreeMap::new(),
         hosts: Arc::default(),
+        generated_psks: Arc::default(),
     })
 }
 
@@ -99,6 +100,7 @@ fn port_exporting(
         poll: false,
         subsystems: BTreeMap::from([(subsystem.nqn.clone(), Arc::new(subsystem))]),
         hosts: Arc::default(),
+        generated_psks: Arc::default(),
     }
 }
 
@@ -193,6 +195,7 @@ pub fn connect_data(subsysnqn: &str, cntlid: u16) -> ConnectData {
 pub fn tls_peer(hostnqn: &str) -> TlsPeer {
     TlsPeer {
         hostnqn: hostnqn.to_owned(),
+        generated_identity: None,
     }
 }
 

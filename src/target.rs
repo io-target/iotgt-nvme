@@ -100,6 +100,7 @@ pub fn build_port(
         poll: nvme.poll,
         subsystems,
         hosts: Arc::clone(&nvme.hosts),
+        generated_psks: Arc::default(),
     });
     let registry = Registry::new(nvme.cntlid_range.0, nvme.cntlid_range.1);
     Ok(NvmePort {

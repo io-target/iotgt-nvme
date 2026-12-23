@@ -31,6 +31,11 @@ pub struct TlsPeer {
     /// The host NQN of the PSK identity the handshake used: the host
     /// that the key was made for.
     pub hostnqn: String,
+    /// The whole identity when the PSK is a generated one (secure
+    /// channel concatenation, `NVMe1G...`): the entry of this port's
+    /// [`GeneratedPsks`](crate::concat::GeneratedPsks) that a new
+    /// generated PSK of the connection replaces.
+    pub generated_identity: Option<String>,
 }
 
 /// Per-connection dispatch context (single-threaded, shared by the
@@ -110,8 +115,9 @@ pub struct AdminState<B> {
     /// The controller has been retired or abandoned (see
     /// [`ConnCtx::retire`]); neither may run twice.
     pub(crate) retired: Cell<bool>,
-    /// Host authentication state, set at Connect for a keyed host.
-    /// `None`: no authentication is required. Boxed: most controllers
+    /// Host authentication state, set at Connect for a keyed host, and
+    /// at the first Negotiate on a TLS queue of one, which Connect did
+    /// not ask. `None`: no authentication is required. Boxed: most controllers
     /// have none, and the IO queues' `Role` stays small.
     pub(crate) auth: RefCell<Option<Box<crate::auth_exec::Session>>>,
 }

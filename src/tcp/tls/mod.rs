@@ -4,8 +4,10 @@
 //!
 //! A connection on a TLS port is told apart by its first 8 bytes
 //! ([`first`]). A TLS ClientHello gets a handshake through s2n-tls
-//! ([`s2n`]) with the PSK of the identity the host offers, read from a
-//! [`PskStore`] ([`psk`]; the kernel keyring in [`keyring`]). The
+//! ([`s2n`]) with the PSK of the identity the host offers: a retained
+//! PSK (`R`) is read from a [`PskStore`] ([`psk`]; the kernel keyring in
+//! [`keyring`]), a generated one (`G`, secure channel concatenation)
+//! from the port's [`GeneratedPsks`] and nowhere else. The
 //! record layer then goes to the kernel ([`ktls`]), and the ICReq
 //! exchange, the Connect and the queue thread run on the socket as on
 //! plain TCP. The limit up to the ICReq (`NvmeConfig::icreq_timeout`)
@@ -28,6 +30,7 @@ use std::sync::Arc;
 
 use tokio::net::TcpStream;
 
+use crate::concat::GeneratedPsks;
 use crate::config::NvmeConfig;
 use crate::dispatch::TlsPeer;
 use crate::subsystem::TlsMode;
@@ -191,15 +194,20 @@ impl Acceptor {
         })
     }
 
-    /// Serve the start of a connection accepted on the port. Safe to
-    /// drop at any await point: the TLS state goes with the future.
+    /// Serve the start of a connection accepted on the port, whose
+    /// generated PSKs are `generated`. Safe to drop at any await point:
+    /// the TLS state goes with the future.
     ///
     /// `Ok(None)`: an ICReq on a port that also takes plaintext; the
     /// bytes are still in the socket. `Ok(Some(..))`: a TLS handshake
     /// completed and the socket now does kTLS in both directions.
     /// `Err`: the caller closes the connection by dropping the stream;
     /// nothing was sent beyond the TLS handshake itself.
-    pub(crate) async fn accept(&self, stream: &TcpStream) -> io::Result<Option<TlsPeer>> {
+    pub(crate) async fn accept(
+        &self,
+        stream: &TcpStream,
+        generated: &Arc<GeneratedPsks>,
+    ) -> io::Result<Option<TlsPeer>> {
         let conn = match first::peek(stream).await? {
             FirstBytes::Icreq if self.mode == TlsMode::TlsOrPlain => return Ok(None),
             // Left unread, so the close is a reset, as nvmet's is.
@@ -218,17 +226,26 @@ impl Acceptor {
                 ));
             }
             FirstBytes::ClientHello => {
-                let mut conn = s2n::Connection::new(&self.config, Arc::clone(&self.store), stream)?;
+                let psks = s2n::Psks {
+                    store: Arc::clone(&self.store),
+                    generated: Arc::clone(generated),
+                };
+                let mut conn = s2n::Connection::new(&self.config, psks, stream)?;
                 conn.negotiate(stream).await?;
                 conn
             }
         };
         let identity = conn.identity()?;
         // Only an identity that parsed was given a PSK.
-        let hostnqn = PskIdentity::parse(&identity)
-            .map_err(|e| io::Error::other(format!("negotiated PSK identity: {e}")))?
-            .hostnqn
-            .to_owned();
+        let parsed = PskIdentity::parse(&identity)
+            .map_err(|e| io::Error::other(format!("negotiated PSK identity: {e}")))?;
+        let peer = TlsPeer {
+            hostnqn: parsed.hostnqn.to_owned(),
+            // Parsed, so printable ASCII.
+            generated_identity: parsed
+                .generated
+                .then(|| String::from_utf8_lossy(&identity).into_owned()),
+        };
         let cipher = conn.cipher();
         conn.into_ktls()
             .map_err(|e| io::Error::other(format!("TLS handshake done, but no kTLS: {e}")))?;
@@ -242,6 +259,6 @@ impl Acceptor {
             %cipher,
             "TLS handshake complete; kTLS on for send and receive",
         );
-        Ok(Some(TlsPeer { hostnqn }))
+        Ok(Some(peer))
     }
 }

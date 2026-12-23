@@ -13,7 +13,7 @@
 //! specification.
 //!
 //! The execution modules — [`dispatch`], [`fabrics_exec`], [`admin`],
-//! [`io`], [`controller`], [`liveness`] — are the transport-independent
+//! [`io`], [`controller`], [`liveness`], [`concat`] — are the transport-independent
 //! NVMe target: admin/IO command handling, the CC/CSTS register machine
 //! and controller liveness (keep-alive, TBKAS, IO queues following their
 //! controller), layered on the engine (`iotgt::engine`) and the
@@ -32,6 +32,7 @@ pub mod admin;
 pub mod auth;
 pub(crate) mod auth_exec;
 pub mod client;
+pub mod concat;
 pub mod config;
 pub mod controller;
 mod ctl;
