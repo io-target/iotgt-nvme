@@ -74,6 +74,17 @@ pub mod reason {
     pub const INCORRECT_MESSAGE: u8 = 7;
 }
 
+/// Secure channel concatenation values of AUTH_Negotiate (`sc_c`).
+pub mod sc_c {
+    /// No secure channel concatenation.
+    pub const NOSC: u8 = 0;
+    /// Secure channel concatenation with a TLS PSK the host has yet to
+    /// get: the exchange generates one.
+    pub const NEWTLSPSK: u8 = 2;
+    /// The host holds a generated TLS PSK and asks for a new one.
+    pub const REPLACETLSPSK: u8 = 3;
+}
+
 /// The first six bytes shared by every message.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy, Debug)]
 #[repr(C)]
