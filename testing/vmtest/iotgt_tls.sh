@@ -73,7 +73,7 @@
 # and, different on purpose:
 #   short           a crafted client sends the first 4 bytes of an ICReq and
 #                   the rest 13 s later: nvmet waits and serves it in
-#                   plaintext, iotgt closes at its 10 s deadline
+#                   plaintext, iotgt closes at its 10 s limit for the ICReq
 # Other stages:
 #   discover        `nvme discover` against each port mode: the treq and
 #                   sectype the host prints must be the same for both targets

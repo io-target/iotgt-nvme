@@ -375,9 +375,9 @@ from nvmet
 ([record 3.7](auth-tls-spike.md#37-handshake-time-and-deadline),
 [4.4](auth-tls-spike.md#44-differences)).
 
-As built (issue #6): one 10 s deadline from the accept covers the
-first bytes and the handshake; first bytes that are neither an ICReq
-nor a ClientHello are closed at once and never reach s2n; and
+As built (issues #6 and #24): one limit of 10 s from the accept covers
+the first bytes, the handshake and the ICReq, and one of 120 s the
+Connect; first bytes that are neither an ICReq nor a ClientHello are closed at once and never reach s2n; and
 `QueueConn` carries a `TlsPeer` with the identity's host NQN
 ([`architecture.md`](../architecture.md#42-tls-on-nvmetcp) §4.2).
 

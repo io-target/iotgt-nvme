@@ -94,7 +94,8 @@ fn target_with(
     config.proto.tls = mode;
     config.proto.tls_hooks.psk_store = Some(Arc::clone(store) as _);
     config.proto.tls_hooks.ktls_probe = Some(|| Ok(()));
-    config.proto.tls_hooks.deadline = Some(LONG_DEADLINE);
+    config.handshake_timeout = LONG_DEADLINE;
+    config.proto.icreq_timeout = LONG_DEADLINE;
     tune(&mut config);
     iotgt_nvme::tcp::spawn_target(config).expect("target start")
 }
@@ -251,7 +252,7 @@ fn fewer_than_8_bytes_are_closed_at_the_deadline() {
     let deadline = Duration::from_millis(600);
     for mode in [TlsMode::TlsOnly, TlsMode::TlsOrPlain] {
         let addr = target_with(mode, &store(), |c| {
-            c.proto.tls_hooks.deadline = Some(deadline);
+            c.proto.icreq_timeout = deadline;
         });
         for sent in [&icreq()[..4], &[][..]] {
             // The accept cannot come before the connect, so neither can
@@ -265,13 +266,13 @@ fn fewer_than_8_bytes_are_closed_at_the_deadline() {
     }
 }
 
-/// The one deadline covers the handshake too: a host that starts a
+/// The deadline covers the handshake too: a host that starts a
 /// ClientHello and stalls is closed at the deadline.
 #[test]
 fn a_stalled_handshake_is_closed_at_the_deadline() {
     let deadline = Duration::from_millis(600);
     let addr = target_with(TlsMode::TlsOnly, &store(), |c| {
-        c.proto.tls_hooks.deadline = Some(deadline);
+        c.proto.icreq_timeout = deadline;
     });
     let start = Instant::now();
     let mut stream = TcpStream::connect(addr).unwrap();
@@ -283,6 +284,31 @@ fn a_stalled_handshake_is_closed_at_the_deadline() {
         .unwrap();
     let closed = closed_after(&mut stream, start);
     assert!(closed >= deadline, "closed after {closed:?}");
+}
+
+/// A host that sends nothing after the TLS handshake is closed at the limit
+/// for its ICReq, and one that stops after the ICResp at the limit for its
+/// Connect.
+#[test]
+fn a_host_that_stalls_after_the_tls_handshake_is_closed_at_the_deadline() {
+    if !ktls("a_host_that_stalls_after_the_tls_handshake_is_closed_at_the_deadline") {
+        return;
+    }
+    let (icreq, connect) = (Duration::from_secs(3), Duration::from_secs(5));
+    let addr = target_with(TlsMode::TlsOnly, &store(), |c| {
+        c.proto.icreq_timeout = icreq;
+        c.handshake_timeout = connect;
+    });
+    let id = identity_256();
+    let start = Instant::now();
+    let mut silent = TlsStream::connect(addr, psk_256(&id), POLICY).expect("TLS handshake");
+    let mut after_icresp = tls_client(addr, psk_256(&id), POLICY);
+    assert!(start.elapsed() < icreq, "too slow to test the deadline");
+    for (tls, limit) in [(&mut silent, icreq), (after_icresp.tls(), connect)] {
+        closed_without_a_record(tls);
+        let closed = start.elapsed();
+        assert!(closed >= limit, "closed after {closed:?}, limit {limit:?}");
+    }
 }
 
 /// A connection that sends nothing holds nothing up: others are

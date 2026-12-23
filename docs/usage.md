@@ -329,7 +329,7 @@ of step 2 in `.nvme` on both sides.
   without falling back to plaintext. That covers an identity the
   keyring has no key for, a key that differs from the host's, and a
   host that takes longer than 10 s from the TCP connect to the end of
-  the handshake. The Linux host reports error -110. A host without
+  its ICReq. The Linux host reports error -110. A host without
   `--tls` on a TLS-only port is closed too (error -104 on the host).
   The target logs the reason as a warning, `connection setup failed:
   ...`, with the identity but never a key.

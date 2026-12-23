@@ -101,6 +101,19 @@ Plain Tokio, one task per accepted socket (`handshake.rs`,
 | 5. Depth check | 2 ≤ sqsize + 1 ≤ cap. The cap is 256 for admin, `--io-queue-size` for IO |
 | 6. Route by qid | qid 0 → admin thread; qid n → IO thread `(n - 1) % N` |
 
+- **Two limits, both from the accept**, on plain and TLS ports. Each
+  connection is its own task, so one that waits does not hold up the
+  next. Past a limit the connection is closed, its slot is free again,
+  and the target logs `connection setup failed: ...`:
+
+  | Limit | Up to | Log |
+  |-------|-------|-----|
+  | 10 s (`NvmeConfig::icreq_timeout`) | a complete ICReq, the TLS handshake included | `no complete ICReq within 10s` |
+  | 120 s (`TargetConfig::handshake_timeout`) | the whole Connect | `handshake not finished within 120s` |
+
+  The second is longer because Linux sets up all its IO queues, one after
+  another, before it sends the first IO Connect. The first queue waits
+  through the TLS handshakes of all the others.
 - **Any failure just closes the socket.** No C2HTermReq, no Connect
   status. This is a known gap.
 - **On a TLS connection steps 2 to 6 are the same code.** The socket
@@ -167,10 +180,9 @@ sequenceDiagram
 | 5. kTLS switch | the keys of the finished handshake go to the kernel for send and for receive, and the s2n connection is freed. `TLS_RX_EXPECT_NO_PAD` is then set, which lets the kernel decrypt a record straight into the reader's buffer |
 | 6. Plain handshake | [steps 2 to 6 above](#handshake-control-thread), unchanged. The host NQN of the PSK identity travels with the socket to the queue thread (`QueueConn.tls`) |
 
-One deadline covers steps 1 to 5: 10 s from the accept
-(`tls::HANDSHAKE_DEADLINE`, the default of nvmet's
-`tls_handshake_timeout`). Each connection is its own task, so one that
-waits does not hold up the next.
+The [10 s limit](#handshake-control-thread) covers all of these
+steps up to the ICReq. nvmet's `tls_handshake_timeout`, also 10 s, covers the TLS
+handshake only.
 
 ### What closes a connection before the ICReq
 
@@ -184,7 +196,7 @@ target's log, as a warning that starts `connection setup failed:`.
 | An ICReq, from a host that does no TLS | TLS only | `a plaintext ICReq on a TLS-only port (treq 'required')`. The ICReq is left unread, so the close is a TCP reset |
 | First bytes that are neither an ICReq nor a ClientHello | both TLS modes | `the first bytes are neither a TLS ClientHello nor an ICReq` |
 | The host closes before 8 bytes | both TLS modes | `the peer closed after <n> bytes` |
-| Fewer than 8 bytes, or an unfinished handshake, at the deadline | both TLS modes | `no TLS handshake within 10s of the accept` |
+| Fewer than 8 bytes, or an unfinished handshake, at the deadline | both TLS modes | `no complete ICReq within 10s` |
 | An identity the store has no key for | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
 | An identity that is not served: an unknown version or hash, a generated PSK (`G` in place of `R`), not printable ASCII, longer than 521 bytes | both TLS modes | `TLS handshake failed: PSK identity '<identity>': <reason>`. In every text of this table `<identity>` is at most 256 characters, bytes that are not printable escaped; a longer one ends in `... (<n> bytes)` |
 | The keyring cannot be read | both TLS modes | `TLS handshake failed: PSK lookup for identity '<identity>': <error>` |
