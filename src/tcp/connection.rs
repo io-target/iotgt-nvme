@@ -491,8 +491,8 @@ fn close_on_poison(queue: &QueueCore<Sqe>, fd: RawFd) {
 
 /// The queue's liveness task (`crate::liveness`): every
 /// `liveness_interval`, hand the queue's activity since the last tick to
-/// `liveness_tick`, and shut the socket down on any verdict but `Alive`,
-/// which unwinds the whole connection:
+/// `liveness_tick`, and on any verdict but `Alive` shut the socket down and
+/// end the receive loop, which unwinds the whole connection:
 ///
 /// - admin queue: keep-alive expired (the controller is marked gone);
 /// - IO queue: its controller is gone (its admin queue closed or
@@ -526,6 +526,7 @@ fn spawn_liveness_task<B: Backend>(
                 // aborted this task (or never: `ConnResources` leaks it if
                 // `run_queue` is dropped first); shutdown only signals.
                 unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+                queue.end_recv();
                 return;
             }
         }

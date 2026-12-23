@@ -416,7 +416,17 @@ async fn drive_recv(
         // `fill_with_bid` bundles the sub-buffer id with the window so a
         // zero-copy consumer records the in-place borrow against the right
         // buffer without a second `&reader` query racing the window's borrow.
-        let (window, window_bid) = reader.fill_with_bid().await?;
+        let (window, window_bid) = if ring.is_some() {
+            // This can also wait for a ring buffer, which a shut down socket
+            // does not end. Dropping it is fine: the reader keeps the armed
+            // receive.
+            match queue.until_ended(reader.fill_with_bid()).await {
+                Some(filled) => filled?,
+                None => return Err(RecvEnd::Closed),
+            }
+        } else {
+            reader.fill_with_bid().await?
+        };
         // A poison raised while parked on the socket is acted on before the
         // window is claimed or dispatched.
         if let Some(v) = queue.slots().violation() {
@@ -677,12 +687,14 @@ async fn handle_capsule_cmd(
     // frees SQ slots and submits new commands faster than we release the
     // batched tags, briefly emptying the freelist while the host is still
     // within the negotiated depth (max outstanding <= sqsize < tag count).
-    // await_tag cannot deadlock (release never depends on the recv path);
-    // even a genuinely over-submitting host is correctly flow-controlled,
-    // not killed. Kernel nvmet differs: out of commands, nvmet_tcp_get_cmd
-    // fails and the receive path errors out with -ENOMEM.
-    let Some(tag) = queue.slots().await_tag().await else {
-        // Poisoned while parked; `violation()` is set.
+    // A host within its depth cannot deadlock this. One over it can: its
+    // tags may all wait for write data behind this capsule. It stalls only
+    // itself, and only until the liveness tick closes the connection
+    // (`end_recv`). Kernel nvmet differs: out of commands,
+    // nvmet_tcp_get_cmd fails and the receive path errors out with -ENOMEM.
+    let Some(tag) = queue.await_tag().await else {
+        // Poisoned while parked (`violation()` is set), or the connection
+        // is closed.
         return Err(match queue.slots().violation() {
             Some(v) => RecvEnd::Poisoned(v),
             None => RecvEnd::Closed,
