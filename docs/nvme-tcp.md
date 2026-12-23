@@ -303,6 +303,13 @@ response batch is sent. The host may send the next command before that.
 So the recv loop waits in `await_tag`. nvmet does not wait: it allocates
 2 × sqsize commands, and if it still runs dry the connection errors out.
 
+A host over its depth can make this wait endless: if every tag waits for
+write data that the host sends behind the parked capsule, or never, no tag
+gets free. Such a host stalls only itself. When the liveness tick closes
+the connection, it ends the wait too (`NvmeTcpQueue::end_recv`), as
+shutting the socket down does not. The same goes for a wait for a buffer
+of the receive ring (`--recv-buf-mb`).
+
 ## Recv: PDU phase machine
 
 `recv.rs` drives a `StreamReader`. In classic mode that is one 64 KiB

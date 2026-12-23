@@ -7,7 +7,11 @@
 //! no R2T; an NBD transport has no CQE — the work type is transport
 //! property).
 
+use std::cell::{Cell, RefCell};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::{Poll, Waker};
 
 use crate::spec::{Cqe, Sqe};
 use crate::sqhd::SqHead;
@@ -53,6 +57,11 @@ pub struct NvmeTcpQueue {
     /// SQ-head counter stamped into this queue's CQEs; shared with the
     /// dispatch context.
     pub sqhd: Rc<SqHead>,
+    /// The liveness tick has closed the connection; see [`Self::end_recv`].
+    recv_ended: Cell<bool>,
+    /// The receive loop's waker, for [`Self::end_recv`]. Kept once set: a full
+    /// queue waits for tags all the time, and this need not cost it a clone.
+    recv_waker: RefCell<Option<Waker>>,
 }
 
 impl std::ops::Deref for NvmeTcpQueue {
@@ -71,7 +80,53 @@ impl NvmeTcpQueue {
         send: Rc<SendList<SendWork>>,
         sqhd: Rc<SqHead>,
     ) -> Rc<NvmeTcpQueue> {
-        Rc::new(NvmeTcpQueue { nvme, send, sqhd })
+        Rc::new(NvmeTcpQueue {
+            nvme,
+            send,
+            sqhd,
+            recv_ended: Cell::new(false),
+            recv_waker: RefCell::new(None),
+        })
+    }
+
+    /// End a receive loop that waits for a free tag or ring buffer, now or
+    /// later. Shutting the socket down ends one that waits for the host, but
+    /// not this one: what it waits for can depend on the host, which will not
+    /// act now.
+    pub fn end_recv(&self) {
+        self.recv_ended.set(true);
+        if let Some(waker) = self.recv_waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Claim a tag, waiting until one is free. `None` once the slot array is
+    /// poisoned, or [`end_recv`](Self::end_recv) was called and no tag is
+    /// free.
+    pub async fn await_tag(&self) -> Option<u16> {
+        self.until_ended(self.nvme.slots().await_tag())
+            .await
+            .flatten()
+    }
+
+    /// Run `wait`, a wait of the receive loop, to its end; `None` if it is
+    /// not done once [`end_recv`](Self::end_recv) was called.
+    pub async fn until_ended<T>(&self, wait: impl Future<Output = T>) -> Option<T> {
+        let mut wait = pin!(wait);
+        poll_fn(|cx| {
+            if let Poll::Ready(out) = wait.as_mut().poll(cx) {
+                return Poll::Ready(Some(out));
+            }
+            if self.recv_ended.get() {
+                return Poll::Ready(None);
+            }
+            let mut waker = self.recv_waker.borrow_mut();
+            if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// Fail a command still in the receive phase (payload/digest)
