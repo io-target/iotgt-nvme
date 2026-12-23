@@ -40,6 +40,7 @@ iotgt-nvme --config /etc/nvmet/config.json --io-threads 4
 | `--io-queue-size <n>` | `128` | IO queue depth ceiling (MAXCMD), 2..=256; host uses min(its size, this) |
 | `--queue-buf-mb <n>` | `8` | data-buffer pool per IO queue (MiB); slots lease from it. Locked memory: without root it counts against `RLIMIT_MEMLOCK`. Kernels that limit one io_uring buffer to 1 GiB refuse every queue above 1024 |
 | `--idle-teardown-secs <n>` | `30` | stop the queue-thread pool after n idle seconds, restart on next connect; `0` = never |
+| `--connect-timeout-secs <n>` | `120` | close a connection whose Connect has not succeeded n seconds after the accept (at least 1). A Linux host sets up all its IO queues before it connects the first one: raise this if a slow host with many TLS queues is cut off (`handshake not finished within 120s` in the target's log) |
 | `--no-pin` | pin on | do not pin IO threads (default: first online CPU of each `spread_cpus` group) |
 | `--control-socket <path>` | see table above | control socket, mode 0600; refuses a path a live instance serves |
 | `--no-hdgst` / `--no-ddgst` | allowed | TCP only: refuse header / data digest |

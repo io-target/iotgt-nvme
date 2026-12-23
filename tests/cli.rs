@@ -74,6 +74,15 @@ fn tls_keyring_takes_a_name() {
     assert!(!err.contains("Usage:"), "{err}");
 }
 
+/// Zero would refuse every host that has to wait.
+#[test]
+fn connect_timeout_must_not_be_zero() {
+    let out = run(&["--connect-timeout-secs", "0"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("--connect-timeout-secs"), "{err}");
+}
+
 #[cfg(not(feature = "rdma"))]
 #[test]
 fn rdma_without_feature_is_a_clear_error() {
