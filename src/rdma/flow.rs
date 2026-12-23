@@ -266,7 +266,7 @@ impl CommandFlow {
         responses: Rc<SendList<RdmaResp>>,
         io_queue: bool,
     ) -> Self {
-        let nslots = usize::from(core.sqsize);
+        let nslots = usize::from(core.sqsize());
         CommandFlow {
             core,
             sqhd,
@@ -328,12 +328,12 @@ impl CommandFlow {
         let held = (host_data_in(self.io_queue, &sqe)
             && sqe.as_bytes()[SGL_TYPE_OFFSET] >> 4 != KEYED_SGL_TYPE_HI)
             .then_some(idx);
-        let state = match self.core.claim_tag() {
+        let state = match self.core.slots().claim_tag() {
             Some(tag) => self.route(capsules, tag, sqe, held)?,
             None => {
                 // Every tag is held: park, don't kill (see `parked`). Only a
                 // host past the negotiated depth overruns the lot.
-                if self.parked.len() >= usize::from(self.core.sqsize) {
+                if self.parked.len() >= usize::from(self.core.sqsize()) {
                     return Err(FlowError::DepthExceeded);
                 }
                 self.parked.push_back((sqe, held));
@@ -359,15 +359,15 @@ impl CommandFlow {
         let tag = self.tag(tag)?;
         let i = usize::from(tag);
         if !self.read_posted[i] {
-            self.core.slots.poison(Violation {
+            self.core.slots().poison(Violation {
                 tag,
                 op: "rdma read completion",
-                found: self.core.slots.slot(tag).state(),
+                found: self.core.slots().slot(tag).state(),
             });
             return Err(FlowError::NoPendingRead(tag));
         }
         self.read_posted[i] = false;
-        self.core.submit(tag, self.pending_read[i]);
+        self.core.slots().submit(tag, self.pending_read[i]);
         self.live()
     }
 
@@ -404,7 +404,7 @@ impl CommandFlow {
         // Tags freed by this poll's response completions: un-park the oldest
         // commands, after the deferred stages took the freed pages.
         while let Some(&(sqe, held)) = self.parked.front() {
-            let Some(tag) = self.core.claim_tag() else {
+            let Some(tag) = self.core.slots().claim_tag() else {
                 break;
             };
             self.parked.pop_front();
@@ -446,9 +446,9 @@ impl CommandFlow {
             let v = Violation {
                 tag,
                 op: "rdma response post",
-                found: self.core.slots.slot(tag).state(),
+                found: self.core.slots().slot(tag).state(),
             };
-            self.core.slots.poison(v);
+            self.core.slots().poison(v);
             return Err(FlowError::Poisoned(v));
         }
         let write = (resp.outcome.data_len > 0).then(|| {
@@ -482,16 +482,16 @@ impl CommandFlow {
         let tag = self.tag(tag)?;
         let n = &mut self.inflight[usize::from(tag)];
         if *n == 0 {
-            self.core.slots.poison(Violation {
+            self.core.slots().poison(Violation {
                 tag,
                 op: "rdma response completion",
-                found: self.core.slots.slot(tag).state(),
+                found: self.core.slots().slot(tag).state(),
             });
             return Err(FlowError::SpuriousCompletion(tag));
         }
         *n -= 1;
         if *n == 0 {
-            self.core.slots.release_tag(tag);
+            self.core.slots().release_tag(tag);
             // A refused release (the slot was not `Responding`) poisoned the
             // queue: report it now, so the batch goes no further.
             self.live()?;
@@ -502,7 +502,7 @@ impl CommandFlow {
     /// `Err(Poisoned)` once the queue is poisoned: a poisoned flow makes no
     /// further slot transition. One `Cell` read.
     fn live(&self) -> Result<(), FlowError> {
-        match self.core.slots.violation() {
+        match self.core.slots().violation() {
             None => Ok(()),
             Some(v) => Err(FlowError::Poisoned(v)),
         }
@@ -512,7 +512,7 @@ impl CommandFlow {
     fn tag(&self, raw: u32) -> Result<u16, FlowError> {
         u16::try_from(raw)
             .ok()
-            .filter(|&t| t < self.core.sqsize)
+            .filter(|&t| t < self.core.sqsize())
             .ok_or(FlowError::BadTag(raw))
     }
 
@@ -528,7 +528,7 @@ impl CommandFlow {
         held: Option<u32>,
     ) -> Result<Capsule, FlowError> {
         if !host_data_in(self.io_queue, &sqe) {
-            self.core.submit(tag, sqe);
+            self.core.slots().submit(tag, sqe);
             return Ok(Capsule::Repost);
         }
         if let Some(idx) = held {
@@ -588,16 +588,16 @@ impl CommandFlow {
             .zip(inline_payload(&sqe))
             .and_then(|(buf, range)| buf.get(range))
             .ok_or(FlowError::BadIndex(idx))?;
-        if !self.core.slots.try_lease(tag, payload.len()) {
+        if !self.core.slots().try_lease(tag, payload.len()) {
             return Ok(false);
         }
-        let slot = self.core.slots.slot(tag);
+        let slot = self.core.slots().slot(tag);
         // At most ICD_LEN (one page).
         slot.set_data_len(u32::try_from(payload.len()).unwrap_or(u32::MAX));
         // ~100 ns for a 4k page: three orders cheaper than the RDMA READ
         // round trip it replaces.
         slot.data().write_at(0, payload);
-        self.core.submit(tag, sqe);
+        self.core.slots().submit(tag, sqe);
         Ok(true)
     }
 
@@ -607,14 +607,14 @@ impl CommandFlow {
     /// ([`Self::on_read_done`]). `false` (nothing staged) when the pool
     /// cannot satisfy the lease right now.
     fn try_stage_write(&mut self, tag: u16, sqe: Sqe, len: usize) -> bool {
-        if !self.core.slots.try_lease(tag, len) {
+        if !self.core.slots().try_lease(tag, len) {
             return false;
         }
         // At most MDTS (`staged_len`).
         let len = u32::try_from(len).unwrap_or(u32::MAX);
         // io::write/dsm check `data_len()` (the *received* length), so set it
         // to the SGL-advertised length the RDMA READ will fill.
-        self.core.slots.slot(tag).set_data_len(len);
+        self.core.slots().slot(tag).set_data_len(len);
         let sgl = parse_keyed_sgl(&sqe);
         let i = usize::from(tag);
         self.pending_read[i] = sqe;
@@ -635,10 +635,16 @@ impl CommandFlow {
     /// built as dispatch builds its CQEs (this queue's id, the next SQ head).
     /// A refused step poisons the queue and queues nothing.
     fn fail(&self, tag: u16, sqe: &Sqe, status: u16) {
-        if !self.core.slots.respond_receiving(tag) {
+        if !self.core.slots().respond_receiving(tag) {
             return;
         }
-        let cqe = Cqe::new(0, self.sqhd.advance(), self.core.qid, sqe.cid.get(), status);
+        let cqe = Cqe::new(
+            0,
+            self.sqhd.advance(),
+            self.core.qid(),
+            sqe.cid.get(),
+            status,
+        );
         self.responses.push(RdmaResp {
             tag,
             cmd: *sqe,
@@ -714,17 +720,20 @@ mod tests {
     /// Claim a tag and step it to `Responding`, where a slot task leaves it
     /// once its response is queued.
     fn responding(flow: &CommandFlow) -> u16 {
-        let tag = flow.core.claim_tag().expect("a free tag");
-        assert!(flow.core.respond_receiving(tag));
+        let tag = flow.core.slots().claim_tag().expect("a free tag");
+        assert!(flow.core.slots().respond_receiving(tag));
         tag
     }
 
     /// Claim a tag holding a `len`-byte pool lease, stepped to `Responding`:
     /// pool pages that come back when the tag is [`release`]d.
     fn hog(flow: &CommandFlow, len: usize) -> u16 {
-        let tag = flow.core.claim_tag().expect("a free tag");
-        assert!(flow.core.slots.try_lease(tag, len), "the pool has {len} B");
-        assert!(flow.core.respond_receiving(tag));
+        let tag = flow.core.slots().claim_tag().expect("a free tag");
+        assert!(
+            flow.core.slots().try_lease(tag, len),
+            "the pool has {len} B"
+        );
+        assert!(flow.core.slots().respond_receiving(tag));
         tag
     }
 
@@ -777,7 +786,7 @@ mod tests {
 
     /// Claim every free tag, asserting they are all distinct.
     fn claim_all(flow: &CommandFlow) -> Vec<u16> {
-        let tags: Vec<u16> = std::iter::from_fn(|| flow.core.claim_tag()).collect();
+        let tags: Vec<u16> = std::iter::from_fn(|| flow.core.slots().claim_tag()).collect();
         let distinct: BTreeSet<u16> = tags.iter().copied().collect();
         assert_eq!(distinct.len(), tags.len(), "duplicate tags: {tags:?}");
         tags
@@ -786,7 +795,7 @@ mod tests {
     /// The tags whose slots are in `state`.
     fn tags_in(flow: &CommandFlow, state: SlotState) -> Vec<u16> {
         (0..NSLOTS)
-            .filter(|&t| flow.core.slot(t).state() == state)
+            .filter(|&t| flow.core.slots().slot(t).state() == state)
             .collect()
     }
 
@@ -801,6 +810,7 @@ mod tests {
     fn data(flow: &CommandFlow, tag: u16, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         flow.core
+            .slots()
             .slot(tag)
             .data()
             .for_each_seg(0, len, |s| out.extend_from_slice(s));
@@ -821,11 +831,11 @@ mod tests {
     /// Run `tag`'s slot task up to its response, as `iotgt::queue` does:
     /// take the command (Ready → Executing) and step to Responding.
     fn execute(flow: &CommandFlow, tag: u16) -> Sqe {
-        let mut fut = std::pin::pin!(flow.core.await_command(tag));
+        let mut fut = std::pin::pin!(flow.core.slots().await_command(tag));
         let Poll::Ready(cmd) = fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("tag {tag} is not Ready");
         };
-        assert!(flow.core.begin_respond(tag));
+        assert!(flow.core.slots().begin_respond(tag));
         cmd
     }
 
@@ -833,8 +843,8 @@ mod tests {
     /// left it), plan the response and complete its SEND, which releases the
     /// tag and its lease.
     fn release(flow: &mut CommandFlow, tag: u16) {
-        match flow.core.slot(tag).state() {
-            SlotState::Receiving => assert!(flow.core.respond_receiving(tag)),
+        match flow.core.slots().slot(tag).state() {
+            SlotState::Receiving => assert!(flow.core.slots().respond_receiving(tag)),
             SlotState::Ready => {
                 execute(flow, tag);
             }
@@ -844,7 +854,7 @@ mod tests {
         flow.plan_response(&resp(tag, Sqe::zeroed(), 0))
             .expect("planned");
         assert_eq!(flow.on_response_done(u32::from(tag)), Ok(()));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Free);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Free);
     }
 
     /// The capacities of the flow's growable buffers.
@@ -878,7 +888,7 @@ mod tests {
         assert_eq!(wrs.invalidate, None);
         assert_eq!(wrs.cqe.as_bytes(), r.outcome.cqe.as_bytes());
         assert_eq!(inflight(&flow, tag), 1, "the SEND alone");
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -951,7 +961,11 @@ mod tests {
         // completion would release the slot under the other.
         let second = resp(tag, Sqe::zeroed(), 0);
         let err = flow.plan_response(&second).expect_err("no WRs");
-        let v = flow.core.violation().expect("the queue is poisoned");
+        let v = flow
+            .core
+            .slots()
+            .violation()
+            .expect("the queue is poisoned");
         assert_eq!(err, FlowError::Poisoned(v));
         assert_eq!((v.tag, v.found), (tag, SlotState::Responding));
         assert_eq!(inflight(&flow, tag), 2, "the count is not overwritten");
@@ -963,22 +977,22 @@ mod tests {
         let tag = responding(&flow);
         let r = resp(tag, keyed_cmd(KEYED, 1, 0x1000, 4096), 4096);
         assert!(flow.plan_response(&r).is_ok());
-        let free = flow.core.free_tags();
+        let free = flow.core.slots().free_tags();
 
         // The WRITE completes: the SEND still reads the slot.
         assert_eq!(flow.on_response_done(u32::from(tag)), Ok(()));
         assert_eq!(inflight(&flow, tag), 1);
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Responding);
-        assert_eq!(flow.core.free_tags(), free);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Responding);
+        assert_eq!(flow.core.slots().free_tags(), free);
 
         // The SEND completes: the slot is free, its tag on the freelist once.
         assert_eq!(flow.on_response_done(u32::from(tag)), Ok(()));
         assert_eq!(inflight(&flow, tag), 0);
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Free);
-        assert_eq!(flow.core.free_tags(), free + 1);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Free);
+        assert_eq!(flow.core.slots().free_tags(), free + 1);
         let claimed = claim_all(&flow);
         assert_eq!(claimed.iter().filter(|&&t| t == tag).count(), 1);
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -987,20 +1001,24 @@ mod tests {
         let tag = responding(&flow);
         assert!(flow.plan_response(&resp(tag, Sqe::zeroed(), 0)).is_ok());
         assert_eq!(flow.on_response_done(u32::from(tag)), Ok(()));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Free);
-        let free = flow.core.free_tags();
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Free);
+        let free = flow.core.slots().free_tags();
 
         // A second completion for the released tag must not release it again.
         assert_eq!(
             flow.on_response_done(u32::from(tag)),
             Err(FlowError::SpuriousCompletion(tag))
         );
-        assert_eq!(flow.core.free_tags(), free, "nothing released");
-        let v = flow.core.violation().expect("the queue is poisoned");
+        assert_eq!(flow.core.slots().free_tags(), free, "nothing released");
+        let v = flow
+            .core
+            .slots()
+            .violation()
+            .expect("the queue is poisoned");
         assert_eq!((v.tag, v.found), (tag, SlotState::Free));
         // The tag is on the freelist once: the next NSLOTS claims are distinct.
         let claimed: Vec<u16> = (0..NSLOTS)
-            .map(|_| flow.core.claim_tag().expect("a free tag"))
+            .map(|_| flow.core.slots().claim_tag().expect("a free tag"))
             .collect();
         let distinct: BTreeSet<u16> = claimed.iter().copied().collect();
         assert_eq!(distinct.len(), usize::from(NSLOTS), "claims: {claimed:?}");
@@ -1027,8 +1045,8 @@ mod tests {
                 .map(|w| w.tag),
             Err(FlowError::BadTag(u32::from(NSLOTS)))
         );
-        assert_eq!(flow.core.free_tags(), usize::from(NSLOTS));
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().free_tags(), usize::from(NSLOTS));
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     /// A release the slot engine refuses (the slot is not `Responding`) is
@@ -1037,16 +1055,16 @@ mod tests {
     fn refused_release_is_reported_as_poisoned() {
         let mut flow = flow();
         // Planned while still Receiving: no slot task responded.
-        let tag = flow.core.claim_tag().expect("a free tag");
+        let tag = flow.core.slots().claim_tag().expect("a free tag");
         assert!(flow.plan_response(&resp(tag, Sqe::zeroed(), 0)).is_ok());
         let got = flow.on_response_done(u32::from(tag));
-        let v = flow.core.violation().expect("release_tag refused");
+        let v = flow.core.slots().violation().expect("release_tag refused");
         assert_eq!(
             (v.tag, v.op, v.found),
             (tag, "release_tag", SlotState::Receiving)
         );
         assert_eq!(got, Err(FlowError::Poisoned(v)));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Receiving);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Receiving);
     }
 
     // ---- intake ----
@@ -1059,14 +1077,14 @@ mod tests {
         put(&mut caps, 2, &cmd);
         assert_eq!(flow.on_recv(&caps, 2), Ok(Capsule::Repost));
         let tag = the_tag(&flow, SlotState::Ready);
-        assert_eq!(flow.core.slot(tag).cmd().as_bytes(), cmd.as_bytes());
+        assert_eq!(flow.core.slots().slot(tag).cmd().as_bytes(), cmd.as_bytes());
         assert!(
-            flow.core.slot(tag).data().is_empty(),
+            flow.core.slots().slot(tag).data().is_empty(),
             "no data in: no lease"
         );
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]));
         assert!(flow.responses.try_next().is_none());
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -1081,8 +1099,8 @@ mod tests {
             "keyed data is not in the capsule"
         );
         let tag = the_tag(&flow, SlotState::Receiving);
-        assert_eq!(flow.core.slot(tag).data_len(), 8192);
-        assert!(flow.core.slot(tag).data().len() >= 8192, "leased");
+        assert_eq!(flow.core.slots().slot(tag).data_len(), 8192);
+        assert!(flow.core.slots().slot(tag).data().len() >= 8192, "leased");
 
         let (reposts, reads) = flushed(&mut flow, &caps);
         assert!(reposts.is_empty());
@@ -1098,16 +1116,16 @@ mod tests {
             }]
         );
         assert_eq!(
-            flow.core.slot(tag).state(),
+            flow.core.slots().slot(tag).state(),
             SlotState::Receiving,
             "not submitted before the data is in"
         );
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "staged once");
 
         assert_eq!(flow.on_read_done(u32::from(tag)), Ok(()));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Ready);
-        assert_eq!(flow.core.slot(tag).cmd().as_bytes(), cmd.as_bytes());
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Ready);
+        assert_eq!(flow.core.slots().slot(tag).cmd().as_bytes(), cmd.as_bytes());
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -1117,8 +1135,8 @@ mod tests {
         put(&mut caps, 0, &keyed_write(0x55, 0xBEEF, 0x2000, 0));
         assert_eq!(flow.on_recv(&caps, 0), Ok(Capsule::Repost));
         let tag = the_tag(&flow, SlotState::Responding);
-        assert_eq!(flow.core.executing(), 0, "never dispatched");
-        assert!(flow.core.slot(tag).data().is_empty(), "no lease");
+        assert_eq!(flow.core.slots().executing(), 0, "never dispatched");
+        assert!(flow.core.slots().slot(tag).data().is_empty(), "no lease");
         let r = flow.responses.try_next().expect("an error response");
         assert_eq!(r.tag, tag);
         assert_eq!(status_of(&r), status::DATA_SGL_LEN_INVALID | status::DNR);
@@ -1134,7 +1152,7 @@ mod tests {
         put(&mut caps, 0, &keyed_write(1, 7, 0x4000, 0xFF_FFFF));
         assert_eq!(flow.on_recv(&caps, 0), Ok(Capsule::Repost));
         let tag = the_tag(&flow, SlotState::Receiving);
-        assert_eq!(flow.core.slot(tag).data_len(), MDTS_BYTES);
+        assert_eq!(flow.core.slots().slot(tag).data_len(), MDTS_BYTES);
         let (_, reads) = flushed(&mut flow, &caps);
         assert_eq!(
             reads,
@@ -1163,8 +1181,8 @@ mod tests {
             "the payload is copied out"
         );
         let tag = the_tag(&flow, SlotState::Ready);
-        assert_eq!(flow.core.slot(tag).cmd().as_bytes(), cmd.as_bytes());
-        assert_eq!(flow.core.slot(tag).data_len(), 1000);
+        assert_eq!(flow.core.slots().slot(tag).cmd().as_bytes(), cmd.as_bytes());
+        assert_eq!(flow.core.slots().slot(tag).data_len(), 1000);
         assert_eq!(data(&flow, tag, 1000), payload);
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "no READ");
 
@@ -1199,8 +1217,8 @@ mod tests {
                 "{ty:#x}"
             );
             assert_eq!(r.outcome.cqe.cid.get(), cid);
-            assert_eq!(flow.core.slot(r.tag).state(), SlotState::Responding);
-            assert!(flow.core.slot(r.tag).data().is_empty(), "no lease");
+            assert_eq!(flow.core.slots().slot(r.tag).state(), SlotState::Responding);
+            assert!(flow.core.slots().slot(r.tag).data().is_empty(), "no lease");
         }
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]));
     }
@@ -1232,8 +1250,8 @@ mod tests {
                 status::DATA_SGL_LEN_INVALID | status::DNR,
                 "off {off} len {len}"
             );
-            assert_eq!(flow.core.slot(r.tag).state(), SlotState::Responding);
-            assert!(flow.core.slot(r.tag).data().is_empty(), "no lease");
+            assert_eq!(flow.core.slots().slot(r.tag).state(), SlotState::Responding);
+            assert!(flow.core.slots().slot(r.tag).data().is_empty(), "no lease");
         }
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]));
     }
@@ -1255,7 +1273,7 @@ mod tests {
         }
         assert_eq!(tags_in(&flow, SlotState::Ready).len(), cmds.len());
         for tag in 0..NSLOTS {
-            assert!(flow.core.slot(tag).data().is_empty(), "no lease");
+            assert!(flow.core.slots().slot(tag).data().is_empty(), "no lease");
         }
         assert!(flow.responses.try_next().is_none(), "nothing failed");
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "no READ");
@@ -1274,7 +1292,7 @@ mod tests {
         put(&mut caps, 0, &cmd);
         assert_eq!(flow.on_recv(&caps, 0), Ok(Capsule::Repost));
         let tag = the_tag(&flow, SlotState::Receiving);
-        assert_eq!(flow.core.slot(tag).data_len(), 72);
+        assert_eq!(flow.core.slots().slot(tag).data_len(), 72);
         let (reposts, reads) = flushed(&mut flow, &caps);
         assert!(reposts.is_empty());
         assert_eq!(
@@ -1289,8 +1307,8 @@ mod tests {
             }]
         );
         assert_eq!(flow.on_read_done(u32::from(tag)), Ok(()));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Ready);
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Ready);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -1316,7 +1334,7 @@ mod tests {
             resp.outcome.cqe.status.get() >> 1,
             status::INVALID_FIELD | status::DNR
         );
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -1344,7 +1362,7 @@ mod tests {
             assert_eq!(execute(&flow, tag).cid.get(), cid);
         }
         assert!(flow.parked.is_empty());
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
@@ -1375,8 +1393,8 @@ mod tests {
         release(&mut flow, busy[1]);
         assert_eq!(flushed(&mut flow, &caps), (vec![3], vec![]));
         let tag = the_tag(&flow, SlotState::Ready);
-        assert_eq!(flow.core.slot(tag).cmd().cid.get(), 21);
-        assert_eq!(flow.core.slot(tag).data_len(), 512);
+        assert_eq!(flow.core.slots().slot(tag).cmd().cid.get(), 21);
+        assert_eq!(flow.core.slots().slot(tag).data_len(), 512);
         assert_eq!(data(&flow, tag, 512), payload);
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "reposted once");
     }
@@ -1492,7 +1510,7 @@ mod tests {
             }]
         );
         let itag = the_tag(&flow, SlotState::Ready);
-        assert_eq!(flow.core.slot(itag).cmd().cid.get(), 41);
+        assert_eq!(flow.core.slots().slot(itag).cmd().cid.get(), 41);
         assert_eq!(data(&flow, itag, 256), payload);
         assert!(flow.pool_wait.is_empty());
     }
@@ -1555,10 +1573,14 @@ mod tests {
         // A READ completion for a tag that was never claimed.
         let mut fresh = flow();
         assert_eq!(fresh.on_read_done(2), Err(FlowError::NoPendingRead(2)));
-        let v = fresh.core.violation().expect("the queue is poisoned");
+        let v = fresh
+            .core
+            .slots()
+            .violation()
+            .expect("the queue is poisoned");
         assert_eq!((v.tag, v.found), (2, SlotState::Free));
         assert_eq!(
-            fresh.core.free_tags(),
+            fresh.core.slots().free_tags(),
             usize::from(NSLOTS),
             "nothing claimed"
         );
@@ -1577,9 +1599,13 @@ mod tests {
             flow.on_read_done(u32::from(tag)),
             Err(FlowError::NoPendingRead(tag))
         );
-        let v = flow.core.violation().expect("the queue is poisoned");
+        let v = flow
+            .core
+            .slots()
+            .violation()
+            .expect("the queue is poisoned");
         assert_eq!((v.tag, v.found), (tag, SlotState::Responding));
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Responding);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Responding);
     }
 
     #[test]
@@ -1622,11 +1648,11 @@ mod tests {
             Err(FlowError::BadIndex(1))
         );
         assert_eq!(
-            flow.core.free_tags(),
+            flow.core.slots().free_tags(),
             usize::from(NSLOTS),
             "nothing claimed"
         );
-        assert_eq!(flow.core.violation(), None, "no slot involved");
+        assert_eq!(flow.core.slots().violation(), None, "no slot involved");
     }
 
     #[test]
@@ -1674,14 +1700,14 @@ mod tests {
         assert_eq!(flow.pool_wait.len(), usize::from(NSLOTS));
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]));
         assert_eq!(capacities(&flow), before);
-        assert_eq!(flow.core.violation(), None);
+        assert_eq!(flow.core.slots().violation(), None);
     }
 
     #[test]
     fn flush_reports_poisoned_queue() {
         let mut flow = flow();
         let caps = capsules();
-        flow.core.poison(test_violation());
+        flow.core.slots().poison(test_violation());
         assert!(matches!(
             flow.flush(&caps),
             Err(FlowError::Poisoned(v)) if v == test_violation()
@@ -1697,7 +1723,7 @@ mod tests {
         let tag = responding(&flow);
         assert!(flow.plan_response(&resp(tag, Sqe::zeroed(), 0)).is_ok());
         let v = test_violation();
-        flow.core.poison(v);
+        flow.core.slots().poison(v);
 
         put(&mut caps, 0, &io_read(1));
         assert_eq!(flow.on_recv(&caps, 0), Err(FlowError::Poisoned(v)));
@@ -1709,17 +1735,17 @@ mod tests {
             flow.on_response_done(u32::from(tag)),
             Err(FlowError::Poisoned(v))
         );
-        let other = flow.core.claim_tag().expect("a free tag");
-        assert!(flow.core.respond_receiving(other));
+        let other = flow.core.slots().claim_tag().expect("a free tag");
+        assert!(flow.core.slots().respond_receiving(other));
         assert_eq!(
             flow.plan_response(&resp(other, Sqe::zeroed(), 0))
                 .map(|w| w.tag),
             Err(FlowError::Poisoned(v))
         );
         assert_eq!(inflight(&flow, other), 0, "nothing planned");
-        assert_eq!(flow.core.slot(tag).state(), SlotState::Responding);
+        assert_eq!(flow.core.slots().slot(tag).state(), SlotState::Responding);
         assert_eq!(
-            flow.core.free_tags(),
+            flow.core.slots().free_tags(),
             usize::from(NSLOTS) - 2,
             "nothing claimed or released"
         );

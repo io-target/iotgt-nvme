@@ -234,20 +234,26 @@ impl Verbs {
         }; MAX_SEGS];
         for pr in reads {
             let n = fill_sges(
-                &core.slots.slot(pr.tag).data(),
+                &core.slots().slot(pr.tag).data(),
                 pr.src.len as usize,
                 pool_lkey,
                 &mut sges,
             );
-            wrs += post_sge_runs(
-                &mut g,
-                WrId::new(WrKind::Read, u32::from(pr.tag)).encode(),
-                SgeOp::Read,
-                pr.src.rkey,
-                pr.src.addr,
-                pool_lkey,
-                &sges[..n],
-            );
+            // SAFETY: the SGEs are the slot's pool lease, inside the region
+            // registered under `pool_lkey`. The slot is `Receiving` and keeps
+            // the lease until the READ completes (`on_read_done`); nothing
+            // refers to those bytes before that.
+            wrs += unsafe {
+                post_sge_runs(
+                    &mut g,
+                    WrId::new(WrKind::Read, u32::from(pr.tag)).encode(),
+                    SgeOp::Read,
+                    pr.src.rkey,
+                    pr.src.addr,
+                    pool_lkey,
+                    &sges[..n],
+                )
+            };
         }
         // One atomic ibv_post_send for the batch (extended guard's
         // ibv_wr_complete); a post error is fatal and tears the queue down.
@@ -307,10 +313,10 @@ impl RdmaQueue {
         sqhd: Rc<SqHead>,
     ) -> io::Result<RdmaQueue> {
         let core = Rc::clone(q.core());
-        let sqsize = core.sqsize;
+        let sqsize = core.sqsize();
         // Register the data pool arena as one MR: the local source of the RDMA
         // WRITEs of read data and the landing zone of the write-data READs.
-        let (ptr, len) = core.slots.pool().arena();
+        let (ptr, len) = core.slots().pool().arena();
         // SAFETY: the arena belongs to `core`, which the returned struct holds
         // in a field declared after `verbs` (and so after `_pool_mr`), so the
         // memory outlives the MR whichever of this struct and the `Queue` is
@@ -355,7 +361,7 @@ impl RdmaQueue {
         let wr = Rc::new(RdmaWrStats::default());
         // Report the RDMA WR counters under "wr" in GET_STATS; snapshotted on
         // this queue thread (via the mailbox), same as the core QueueStats.
-        core.stats.set_transport(wr.clone());
+        core.stats().set_transport(wr.clone());
 
         Ok(RdmaQueue {
             verbs: Verbs {
@@ -373,7 +379,7 @@ impl RdmaQueue {
             },
             // `run_conn` gives qid 0 the admin role and every other qid the
             // IO role.
-            flow: CommandFlow::new(Rc::clone(&core), sqhd, Rc::clone(q.send()), core.qid != 0),
+            flow: CommandFlow::new(Rc::clone(&core), sqhd, Rc::clone(q.send()), core.qid() != 0),
             core,
             wr,
             probe: Rc::new(ProbeShared::default()),
@@ -439,7 +445,7 @@ impl RdmaQueue {
             .map(|s| (s.rkey, s.addr, s.len))
             .unwrap_or_default();
         tracing::warn!(
-            qid = self.core.qid,
+            qid = self.core.qid(),
             qpn = self.verbs.qp.qp_number(),
             kind,
             tag,
@@ -564,13 +570,13 @@ impl RdmaQueue {
             return false;
         }
         self.last_liveness = std::time::Instant::now();
-        let verdict = ctx.liveness_tick(self.core.slots.take_activity());
+        let verdict = ctx.liveness_tick(self.core.slots().take_activity());
         if verdict == Verdict::Alive {
             return false;
         }
         tracing::info!(
-            qid = self.core.qid,
-            cntlid = self.core.stats.owner.get(),
+            qid = self.core.qid(),
+            cntlid = self.core.stats().owner.get(),
             ?verdict,
             "nvme-rdma: closing queue"
         );
@@ -661,22 +667,28 @@ impl RdmaQueue {
             let tag = plan.tag;
             if let Some(dst) = plan.write {
                 let n = fill_sges(
-                    &core.slots.slot(tag).data(),
+                    &core.slots().slot(tag).data(),
                     dst.len as usize,
                     pool_lkey,
                     &mut sges,
                 );
                 // One single-SGE WRITE per contiguous pool run (the rxe
                 // multi-SGE-length workaround; see `post_sge_runs`).
-                writes += post_sge_runs(
-                    &mut g,
-                    WrId::new(WrKind::Write, u32::from(tag)).encode(),
-                    SgeOp::Write,
-                    dst.rkey,
-                    dst.addr,
-                    pool_lkey,
-                    &sges[..n],
-                );
+                // SAFETY: the SGEs are the slot's pool lease, inside the
+                // region registered under `pool_lkey`; the tag, and with it
+                // the lease, is released only once the response's work
+                // requests have completed (`on_response_done`).
+                writes += unsafe {
+                    post_sge_runs(
+                        &mut g,
+                        WrId::new(WrKind::Write, u32::from(tag)).encode(),
+                        SgeOp::Write,
+                        dst.rkey,
+                        dst.addr,
+                        pool_lkey,
+                        &sges[..n],
+                    )
+                };
             }
             let off = usize::from(tag) * CQE_LEN;
             resp_buf[off..off + CQE_LEN].copy_from_slice(plan.cqe.as_bytes());
@@ -785,7 +797,7 @@ impl RdmaQueue {
         let rc = unsafe { ibv_modify_qp(self.verbs.qp.qp().as_ptr(), &mut attr, STATE_MASK) };
         if rc != 0 {
             tracing::warn!(
-                qid = self.core.qid,
+                qid = self.core.qid(),
                 rc,
                 "nvme-rdma: moving the QP to the error state failed"
             );
@@ -797,7 +809,7 @@ impl RdmaQueue {
     /// may send the instant the connection establishes, is never dropped — the
     /// kernel `nvmet-rdma` posts its RECVs before accepting too).
     pub fn prime(&mut self) -> io::Result<()> {
-        for idx in 0..u32::from(self.core.sqsize) {
+        for idx in 0..u32::from(self.core.sqsize()) {
             self.verbs.post_recv(idx, &self.wr)?;
         }
         iotgt::rdma::cq::arm(&self.verbs.cq)
@@ -821,7 +833,7 @@ impl RdmaQueue {
         let spin_core = Rc::clone(&self.core);
         let spin_last = Rc::clone(&last_active);
         let spin = poll.then(|| {
-            Box::new(move || !spin_core.slots.idle() || spin_last.get().elapsed() < SPIN_GRACE)
+            Box::new(move || !spin_core.slots().idle() || spin_last.get().elapsed() < SPIN_GRACE)
                 as Box<dyn Fn() -> bool>
         });
         let probe_core = Rc::clone(&self.core);
@@ -850,7 +862,7 @@ impl RdmaQueue {
                 // predicate sleeps closes the race; the cost is at most one
                 // spurious comp event per idle transition while grace-
                 // spinning, which the fd poll simply drains.
-                if staged.is_empty() && (!poll || probe_core.slots.idle()) {
+                if staged.is_empty() && (!poll || probe_core.slots().idle()) {
                     // Nothing pending: arm so a completion during the coming
                     // sleep raises an event for the multishot poll, then
                     // re-check the race window.
@@ -922,12 +934,12 @@ impl RdmaQueue {
         // Reused across iterations: the steady IO path allocates nothing.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(64);
         // Drained-response batch, posted on one doorbell; reused, so no steady alloc.
-        let mut resp_batch: Vec<RdmaResp> = Vec::with_capacity(usize::from(self.core.sqsize));
+        let mut resp_batch: Vec<RdmaResp> = Vec::with_capacity(usize::from(self.core.sqsize()));
         // Persistent multishot poll on the comp-channel fd: one SQE, a CQE per
         // readiness edge (IORING_POLL_ADD_MULTI). Registered once, so the reap arm
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
         let mut comp_poll = iotgt::uring::ops::poll_add_multi(
-            std::os::fd::AsRawFd::as_raw_fd(&self.verbs.channel),
+            &iotgt::rdma::cq::channel_fd(&self.verbs.channel)?,
             iotgt::rdma::cq::pollin(),
         )?;
         // Persistent backstop timer. A completion whose comp-channel notification
@@ -1009,9 +1021,9 @@ impl RdmaQueue {
         };
         // A violation is logged once, here. Its exit is `Ok`, so the transport
         // does not log it again as a queue error.
-        if let Some(v) = self.core.slots.violation() {
+        if let Some(v) = self.core.slots().violation() {
             tracing::error!(
-                qid = self.core.qid,
+                qid = self.core.qid(),
                 ?v,
                 "slot lifecycle violation; closing connection"
             );
@@ -1378,8 +1390,12 @@ pub async fn run_conn(
     start_queue(&mut q, &ctx);
     // The Connect runs through the slot pipeline as this queue's first
     // command, and the reap loop posts its response like any other.
-    let tag = q.core().claim_tag().expect("fresh queue has free tags");
-    q.core().submit(tag, connect);
+    let tag = q
+        .core()
+        .slots()
+        .claim_tag()
+        .expect("fresh queue has free tags");
+    q.core().slots().submit(tag, connect);
 
     let result = resources.rdma().reap(&ctx, &stop, poll).await;
     // The reap loop was the QP's only user. Stop it now, so the NIC stops
@@ -1435,7 +1451,7 @@ async fn close_queue<R>(
     ctx: &ConnCtx<AnyBackend>,
     resources: impl FnOnce() -> R,
 ) -> Teardown {
-    tracing::debug!(qid = ctx.queue.qid, "nvme-rdma: queue teardown");
+    tracing::debug!(qid = ctx.queue.qid(), "nvme-rdma: queue teardown");
     // Stop intake: resolve parked AERs (their slots count as executing), so
     // the drain terminates promptly, and mark an admin queue's controller
     // gone.
@@ -1727,11 +1743,11 @@ mod tests {
     /// claim, submit, take the slot task's response off the send list, and
     /// release the tag (as the SEND completion would).
     async fn run_cmd(q: &Queue<Sqe, RdmaResp>, sqe: Sqe) -> RdmaResp {
-        let tag = q.core().claim_tag().expect("free tag");
-        q.core().submit(tag, sqe);
+        let tag = q.core().slots().claim_tag().expect("free tag");
+        q.core().slots().submit(tag, sqe);
         let resp = poll_until("a response", || q.send().try_next()).await;
         assert_eq!(resp.tag, tag);
-        q.core().release_tag(tag);
+        q.core().slots().release_tag(tag);
         resp
     }
 
@@ -1789,10 +1805,10 @@ mod tests {
             let mut aer = Sqe::zeroed();
             aer.opcode = admin_opcode::ASYNC_EVENT;
             aer.cid.set(3);
-            let aer_tag = q.core().claim_tag().expect("free tag");
-            q.core().submit(aer_tag, aer);
+            let aer_tag = q.core().slots().claim_tag().expect("free tag");
+            q.core().slots().submit(aer_tag, aer);
             poll_until("the AER to park", || {
-                (q.core().executing() == 1).then_some(())
+                (q.core().slots().executing() == 1).then_some(())
             })
             .await;
 
@@ -1857,14 +1873,14 @@ mod tests {
 
                 // The reap loop received the Connect and ended before the
                 // slot task ran it.
-                let tag = q.core().claim_tag().expect("free tag");
-                q.core().submit(tag, connect);
+                let tag = q.core().slots().claim_tag().expect("free tag");
+                q.core().slots().submit(tag, connect);
                 let permit = ConnPermit::new(Arc::clone(&active));
                 let teardown = close_queue(q, &ctx, || permit).await;
 
                 assert_eq!(teardown, Teardown::Clean, "drain_waits={drain_waits}");
                 assert_eq!(
-                    ctx.queue.stats.other_cmds.get() != 0,
+                    ctx.queue.stats().other_cmds.get() != 0,
                     drain_waits,
                     "the Connect ran during the drain exactly when the drain waited"
                 );

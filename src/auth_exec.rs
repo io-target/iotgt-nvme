@@ -800,7 +800,7 @@ pub(crate) async fn send<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) 
     let code = match take_host_message(ctx, tag, cmd).await {
         Ok(()) => status::SUCCESS,
         Err(code) => {
-            warn!(qid = ctx.queue.qid, status = code, "AUTH_SEND refused");
+            warn!(qid = ctx.queue.qid(), status = code, "AUTH_SEND refused");
             code
         }
     };
@@ -815,7 +815,7 @@ async fn take_host_message<B: Backend>(
     cmd: &AuthCommand,
 ) -> Result<(), u16> {
     let admin = admin_queue(ctx, cmd)?;
-    let slot = ctx.queue.slot(tag);
+    let slot = ctx.queue.slots().slot(tag);
     let tl = cmd.tl.get();
     if tl == 0 {
         return Err(INVALID);
@@ -888,7 +888,7 @@ pub(crate) async fn receive<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sq
             Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), len)
         }
         Err(code) => {
-            warn!(qid = ctx.queue.qid, status = code, "AUTH_RECEIVE refused");
+            warn!(qid = ctx.queue.qid(), status = code, "AUTH_RECEIVE refused");
             Outcome::status(ctx.cqe(0, cid, code))
         }
     }
@@ -983,7 +983,7 @@ pub(crate) fn refuse_on_io_queue<B: Backend>(ctx: &ConnCtx<B>, sqe: &Sqe) -> Out
         "AUTH_RECEIVE"
     };
     warn!(
-        qid = ctx.queue.qid,
+        qid = ctx.queue.qid(),
         status = INVALID,
         "{what} refused on an IO queue"
     );

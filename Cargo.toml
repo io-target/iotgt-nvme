@@ -30,11 +30,13 @@ path = "src/main.rs"
 # lifetime, backends, and the queue-thread pool / control API both transports
 # plug into as `Transport` impls. Its `rdma` layer comes in through our `rdma`
 # feature only, so a TCP-only build needs no rdma-core.
+# `rev` is a commit of the library's `main` branch, until it has a release
+# with the fix of issue #25; the dev-dependency names the same one.
 # To work on both at once, point this at a local checkout from an
 # uncommitted `.cargo/config.toml`:
 #   [patch."https://github.com/io-target/iotgt"]
 #   iotgt = { path = "../iotgt" }
-iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", version = "0.1.0", default-features = false, features = ["control", "harness"] }
+iotgt = { git = "https://github.com/io-target/iotgt", rev = "175535739713dc009739afdf625093181709bfaa", version = "0.1.0", default-features = false, features = ["control", "harness"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.23"
 # FFDHE modular exponentiation (`ffdhe`); constant-time `BoxedMontyForm`.
@@ -65,7 +67,7 @@ sideway = { version = "=0.4.3", optional = true }
 rdma-mummy-sys = { version = "0.2.6", optional = true }
 
 [dev-dependencies]
-iotgt = { git = "https://github.com/io-target/iotgt", tag = "v0.1.0", default-features = false, features = ["test-helpers"] }
+iotgt = { git = "https://github.com/io-target/iotgt", rev = "175535739713dc009739afdf625093181709bfaa", default-features = false, features = ["test-helpers"] }
 # The nvmetcli-config test spawns a target from a written config file.
 tempfile = "3"
 # Independent cross-check of the FFDHE arithmetic (`ffdhe` tests) only.

@@ -70,8 +70,8 @@ pub async fn execute<B: Backend>(
 /// data limit (the admin pool is sized so this lease never blocks).
 pub(crate) fn fill_slot<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, data: &[u8]) -> u32 {
     let n = data.len().min(crate::ADMIN_DATA_MAX);
-    ctx.queue.lease_or_owned(tag, n.max(1));
-    let slot = ctx.queue.slot(tag);
+    ctx.queue.slots().lease_or_owned(tag, n.max(1));
+    let slot = ctx.queue.slots().slot(tag);
     slot.data().write_at(0, &data[..n]);
     u32::try_from(n).expect("slot buffers < 4G")
 }
@@ -421,8 +421,8 @@ fn get_log_page<B: Backend>(
             // Zero-filled pages: nothing to report yet.
             let n = len.min(4096);
             let take = usize::try_from(n).expect("<=4096");
-            ctx.queue.lease_or_owned(tag, take.max(1));
-            ctx.queue.slot(tag).data().as_mut_slice()[..take].fill(0);
+            ctx.queue.slots().lease_or_owned(tag, take.max(1));
+            ctx.queue.slots().slot(tag).data().as_mut_slice()[..take].fill(0);
             #[allow(clippy::cast_possible_truncation)]
             Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n as u32)
         }

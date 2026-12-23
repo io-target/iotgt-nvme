@@ -30,8 +30,8 @@ pub fn nqn_str(raw: &[u8]) -> &str {
 /// this queue.
 fn queue_info<B: Backend>(ctx: &ConnCtx<B>) -> QueueInfo {
     QueueInfo {
-        qid: ctx.queue.qid,
-        sqsize: ctx.queue.sqsize,
+        qid: ctx.queue.qid(),
+        sqsize: ctx.queue.sqsize(),
         tid: current_tid(),
         cpus: current_cpus(),
         peer: ctx.peer.clone(),
@@ -48,7 +48,7 @@ pub fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
         fctype::PROPERTY_GET | fctype::PROPERTY_SET => property(ctx, sqe, fct),
         _ => {
             warn!(
-                qid = ctx.queue.qid,
+                qid = ctx.queue.qid(),
                 fctype = fct,
                 "unsupported fabrics command"
             );
@@ -161,7 +161,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                 return Outcome::status(ctx.cqe(0, cid, status::CONNECT_CTRL_BUSY | status::DNR));
             };
             admin.cntlid.set(cntlid);
-            ctx.queue.stats.owner.set(u32::from(cntlid));
+            ctx.queue.stats().owner.set(u32::from(cntlid));
             // The controller's shared liveness: its KATO (seeded with the
             // value granted here) and the traffic mark its IO queues
             // publish into.
@@ -196,7 +196,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             {
                 Ok(entry) => {
                     io.cntlid.set(cntlid);
-                    ctx.queue.stats.owner.set(u32::from(cntlid));
+                    ctx.queue.stats().owner.set(u32::from(cntlid));
                     // Always hold the controller's liveness, even at KATO
                     // 0: a later Set Features KATO arms traffic-based
                     // keep-alive on this queue too, and the KATO is read
@@ -207,19 +207,19 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                     {
                         let _ = io.subsys.set(Arc::clone(subsys));
                     }
-                    debug!(cntlid, qid = ctx.queue.qid, "io queue connected");
+                    debug!(cntlid, qid = ctx.queue.qid(), "io queue connected");
                     Outcome::status(ctx.cqe(u32::from(cntlid), cid, status::SUCCESS))
                 }
                 Err(IoConnectError::AuthPending) => {
                     warn!(
                         cntlid,
-                        qid = ctx.queue.qid,
+                        qid = ctx.queue.qid(),
                         "io connect before authentication"
                     );
                     Outcome::status(ctx.cqe(0, cid, status::AUTH_REQUIRED | status::DNR))
                 }
                 Err(err) => {
-                    warn!(cntlid, qid = ctx.queue.qid, ?err, "io connect rejected");
+                    warn!(cntlid, qid = ctx.queue.qid(), ?err, "io connect rejected");
                     Outcome::status(ctx.cqe(
                         status::connect_invalid_param_result(true, 16),
                         cid,
