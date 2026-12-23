@@ -15,7 +15,6 @@ use iotgt::stream::StreamReader;
 use iotgt::uring::bufring::BufRing;
 use iotgt::uring::ops::{self, SharedFd};
 use tracing::{debug, error, warn};
-use zerocopy::IntoBytes;
 
 /// Transport-side [`RingProvider`]: the bridge that lets a core
 /// [`SlotData::ring`] lease carry the recv-ring sub-buffer's fixed-buffer
@@ -348,13 +347,32 @@ fn inline_data_max(qid: u16) -> u32 {
     }
 }
 
-/// True when this command moves data host→controller (opcode bits 1:0
-/// = 01b, or a Fabrics AUTH_SEND) and the host kept it resident
-/// (transport SGL): solicit it.
-fn needs_r2t(sqe: &Sqe) -> bool {
-    let host_to_controller = sqe.opcode & 0x3 == 0x1
-        || (sqe.opcode == crate::spec::admin_opcode::FABRICS
-            && sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND);
+/// True for a Fabrics AUTH_SEND. The Fabrics command type is byte 4 of the
+/// SQE, the first of `nsid`.
+const fn is_auth_send(sqe: &Sqe) -> bool {
+    sqe.opcode == crate::spec::admin_opcode::FABRICS
+        && sqe.nsid.to_bytes()[0] == crate::fabrics::fctype::AUTH_SEND
+}
+
+/// True when the transport must solicit this command's data: the host
+/// kept it resident (transport SGL) and the queue takes host data for the
+/// command.
+///
+/// - IO queue: any command that moves data host→controller (opcode bits
+///   1:0 = 01b, or a Fabrics AUTH_SEND).
+/// - Admin queue: a Fabrics AUTH_SEND only, the one admin command executed
+///   with host data, as on RDMA (`rdma::sgl::host_data_in`). Any other
+///   admin command goes to dispatch without its data, so the target
+///   leases no buffer and waits for no transfer that no handler reads
+///   (kernel nvmet fails an unsupported opcode before it maps data,
+///   `nvmet_tcp_handle_req_failure`). In-capsule data is not decided
+///   here: the host has sent it already.
+///
+/// A `const fn`: it runs for every command capsule, IO queues included,
+/// and the compiler then refuses an allocation, a lock or an atomic
+/// operation here.
+const fn needs_r2t(io_queue: bool, sqe: &Sqe) -> bool {
+    let host_to_controller = is_auth_send(sqe) || (io_queue && sqe.opcode & 0x3 == 0x1);
     host_to_controller
         && sqe.dptr.sgl_type == sgl::TYPE_TRANSPORT_DATA_BLOCK
         && sqe.dptr.length.get() > 0
@@ -701,7 +719,8 @@ async fn handle_pdu(
 }
 
 /// A new command capsule: claim a slot, then route by payload
-/// residency — in-capsule data, host-resident via R2T, or no data.
+/// residency — in-capsule data, host-resident via R2T, or no data. The
+/// admin queue (qid 0) solicits only an AUTH_SEND; see [`needs_r2t`].
 async fn handle_capsule_cmd(
     queue: &Rc<NvmeTcpQueue>,
     sqe: Sqe,
@@ -774,7 +793,7 @@ async fn handle_capsule_cmd(
             kind: PayloadKind::InCapsule,
             retained,
         })))
-    } else if needs_r2t(&sqe) {
+    } else if needs_r2t(queue.qid() != 0, &sqe) {
         let length = sqe.dptr.length.get();
         if length > crate::MDTS_BYTES {
             return Err(RecvEnd::term(pdu::fes::DATA_LIMIT_EXCEEDED));
@@ -782,10 +801,7 @@ async fn handle_capsule_cmd(
         // The admin pool holds `depth x ADMIN_DATA_MAX`, and `auth_exec`
         // refuses a longer AUTH_SEND once its data is here. Refuse it
         // now: no lease, no R2T, no data to wait for.
-        if sqe.opcode == crate::spec::admin_opcode::FABRICS
-            && length as usize > crate::ADMIN_DATA_MAX
-            && sqe.as_bytes()[4] == crate::fabrics::fctype::AUTH_SEND
-        {
+        if length as usize > crate::ADMIN_DATA_MAX && is_auth_send(&sqe) {
             let cqe = Cqe::new(
                 0,
                 queue.sqhd.advance(),
@@ -844,6 +860,77 @@ fn validate_h2c(
         }));
     }
     Ok(ttag)
+}
+
+#[cfg(test)]
+mod needs_r2t_tests {
+    use super::*;
+    use crate::spec::{admin_opcode, io_opcode};
+    use zerocopy::IntoBytes;
+
+    const SECURITY_SEND: u8 = 0x81;
+
+    /// `opcode` with 4096 bytes of host-resident data (a transport SGL).
+    fn resident(opcode: u8) -> Sqe {
+        let mut sqe = Sqe::zeroed();
+        sqe.opcode = opcode;
+        sqe.dptr.sgl_type = sgl::TYPE_TRANSPORT_DATA_BLOCK;
+        sqe.dptr.length.set(4096);
+        sqe
+    }
+
+    fn auth_send() -> Sqe {
+        let mut sqe = resident(admin_opcode::FABRICS);
+        sqe.as_mut_bytes()[4] = crate::fabrics::fctype::AUTH_SEND;
+        sqe
+    }
+
+    #[test]
+    fn admin_queue_solicits_only_auth_send() {
+        assert!(needs_r2t(false, &auth_send()));
+        // Opcode bits 01b (host to controller), executed or not.
+        for opcode in [
+            admin_opcode::SET_FEATURES,
+            SECURITY_SEND,
+            0x11,
+            0x15,
+            0x19,
+            0x1D,
+        ] {
+            assert!(!needs_r2t(false, &resident(opcode)), "opcode {opcode:#x}");
+        }
+        // Another Fabrics command type, and commands that carry no host data.
+        assert!(!needs_r2t(false, &resident(admin_opcode::FABRICS)));
+        assert!(!needs_r2t(false, &resident(admin_opcode::IDENTIFY)));
+    }
+
+    #[test]
+    fn io_queue_solicits_host_to_controller_data() {
+        assert!(needs_r2t(true, &resident(io_opcode::WRITE)));
+        assert!(needs_r2t(true, &resident(io_opcode::DSM)));
+        // Kept as it was (issue #12 leaves IO queues alone): dispatch then
+        // refuses an AUTH_SEND on an IO queue. RDMA does not fetch this one.
+        assert!(needs_r2t(true, &auth_send()));
+        assert!(!needs_r2t(true, &resident(io_opcode::READ)));
+        assert!(!needs_r2t(true, &resident(io_opcode::FLUSH)));
+        assert!(!needs_r2t(true, &resident(io_opcode::WRITE_ZEROES)));
+    }
+
+    #[test]
+    fn only_resident_data_is_solicited() {
+        for io_queue in [false, true] {
+            // In-capsule data, and a transport SGL of length 0.
+            let mut sqe = auth_send();
+            sqe.dptr.sgl_type = sgl::TYPE_DATA_BLOCK_OFFSET;
+            assert!(!needs_r2t(io_queue, &sqe));
+            let mut sqe = auth_send();
+            sqe.dptr.length.set(0);
+            assert!(!needs_r2t(io_queue, &sqe));
+        }
+        let mut sqe = resident(io_opcode::WRITE);
+        sqe.dptr.length.set(0);
+        assert!(!needs_r2t(true, &sqe));
+    }
 }
 
 #[cfg(test)]
