@@ -511,6 +511,87 @@ fn kato_expiry_closes_connection() {
     assert_target_alive(addr);
 }
 
+/// An admin command that keeps `len` bytes of host data resident: a
+/// transport SGL and no in-capsule data.
+fn admin_host_data_sqe(opcode: u8, cid: u16, cdw10: u32, len: u32) -> spec::Sqe {
+    let mut sqe = spec::Sqe::zeroed();
+    sqe.opcode = opcode;
+    sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
+    sqe.cid.set(cid);
+    sqe.cdw10.set(cdw10);
+    sqe.dptr.length.set(len);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    sqe
+}
+
+/// The next PDU must be the response to `cid`: no R2T comes first.
+fn expect_response_without_r2t(admin: &mut Client, cid: u16, what: &str) -> u16 {
+    let (decoded, _) = admin.recv_pdu();
+    let PduKind::CapsuleResp(cqe) = decoded.kind else {
+        panic!("{what}: expected the response, got {:?}", decoded.kind);
+    };
+    assert_eq!(cqe.cid.get(), cid, "{what}");
+    cqe.status.get() >> 1
+}
+
+/// An admin queue of an enabled controller.
+fn enabled_admin(addr: std::net::SocketAddr) -> Client {
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(2);
+    admin
+}
+
+/// The admin queue still serves, so no slot was left waiting for data.
+fn assert_admin_serves(admin: &mut Client, cid: u16) {
+    assert_eq!(
+        admin.get_features(spec::feat::NUM_QUEUES, cid).status.get() >> 1,
+        status::SUCCESS
+    );
+}
+
+// The admin queue executes one command with host data, AUTH_SEND. Any
+// other admin command that announces resident host data is dispatched at
+// once: no buffer is leased for it and no R2T is sent. The two tests below
+// are the unsupported opcode and the supported one that reads no data.
+
+#[test]
+fn admin_queue_solicits_no_data_unsupported_opcode() {
+    const SECURITY_SEND: u8 = 0x81;
+    let addr = start_target();
+    let mut admin = enabled_admin(addr);
+    // Within the admin pool's slot, within MDTS, and beyond MDTS.
+    for (cid, len) in [(3, 4096), (4, 131_072), (5, 16 << 20)] {
+        admin.send_capsule(&admin_host_data_sqe(SECURITY_SEND, cid, 0, len), &[]);
+        assert_eq!(
+            expect_response_without_r2t(&mut admin, cid, "Security Send"),
+            status::INVALID_OPCODE | status::DNR,
+            "Security Send of {len} bytes"
+        );
+    }
+    assert_admin_serves(&mut admin, 6);
+    assert_target_alive(addr);
+}
+
+#[test]
+fn admin_queue_solicits_no_data_set_features() {
+    let addr = start_target();
+    let mut admin = enabled_admin(addr);
+    // Set Features never reads host data: Host Identifier is answered
+    // without it.
+    let host_id = u32::from(spec::feat::HOST_ID);
+    admin.send_capsule(
+        &admin_host_data_sqe(spec::admin_opcode::SET_FEATURES, 3, host_id, 16),
+        &[],
+    );
+    assert_eq!(
+        expect_response_without_r2t(&mut admin, 3, "Set Features"),
+        status::SUCCESS
+    );
+    assert_admin_serves(&mut admin, 4);
+    assert_target_alive(addr);
+}
+
 #[test]
 fn io_queue_dsm_by_r2t() {
     // IO queues still solicit resident host data: a Dataset Management

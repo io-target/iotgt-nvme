@@ -343,6 +343,7 @@ routes it:
 |-----|--------|------------|
 | CapsuleCmd, no data | `await_tag`, `submit` | Header |
 | CapsuleCmd, write with a transport SGL | `await_tag`, lease a buffer, send **one** R2T for the whole transfer (TTAG = tag) | Header |
+| CapsuleCmd on the admin queue, transport SGL, not AUTH_SEND | `await_tag`, `submit`: no buffer and no R2T, dispatch answers it without the data (`needs_r2t`) | Header |
 | CapsuleCmd, in-capsule data | `await_tag`, lease a buffer | Data |
 | CapsuleCmd, more in-capsule data than the queue's capsule holds (IO: 16 KiB, `INLINE_DATA_SIZE`; admin: 8 KiB) | `await_tag`, complete with `SGL_INVALID_OFFSET \| DNR`; no buffer | Discard |
 | H2CData | validate | Data |
