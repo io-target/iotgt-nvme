@@ -510,3 +510,45 @@ fn kato_expiry_closes_connection() {
     // and the target is healthy.
     assert_target_alive(addr);
 }
+
+#[test]
+fn io_queue_dsm_by_r2t() {
+    // IO queues still solicit resident host data: a Dataset Management
+    // range list behind a transport SGL arrives by R2T.
+    let addr = start_target();
+    let mut admin = Client::handshake(addr, false, false);
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    let mut io = Client::handshake(addr, false, false);
+    io.connect(1, 32, cntlid, 1);
+
+    let data = pattern(4096, 0x33);
+    io.send_capsule(&rw_sqe(spec::io_opcode::WRITE, 2, 0, 7, 4096, false), &data);
+    assert_eq!(io.recv_response().status.get() >> 1, status::SUCCESS);
+
+    // One range, deallocate: 8 blocks at LBA 0.
+    let mut sqe = spec::Sqe::zeroed();
+    sqe.opcode = spec::io_opcode::DSM;
+    sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
+    sqe.cid.set(3);
+    sqe.nsid.set(1);
+    sqe.cdw11.set(1 << 2);
+    sqe.dptr.length.set(16);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    io.send_capsule(&sqe, &[]);
+    let (decoded, _) = io.recv_pdu();
+    let PduKind::R2T {
+        cid,
+        ttag,
+        offset,
+        length,
+    } = decoded.kind
+    else {
+        panic!("expected an R2T, got {:?}", decoded.kind);
+    };
+    assert_eq!((cid, offset, length), (3, 0, 16));
+    let mut range = [0u8; 16];
+    range[4..8].copy_from_slice(&8u32.to_le_bytes());
+    io.send_h2c_data(3, ttag, 0, &range, true);
+    assert_eq!(io.recv_response().status.get() >> 1, status::SUCCESS, "DSM");
+    assert_target_alive(addr);
+}
