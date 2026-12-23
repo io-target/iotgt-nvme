@@ -38,6 +38,7 @@ fi
 PORT="${IOTGT_PORT:-14420}"
 LOG="$TOP/target/iotgt-interop.log"
 
+iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
 # IOTGT_BACKEND=memory (default) | null | file

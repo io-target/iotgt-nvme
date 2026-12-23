@@ -71,10 +71,12 @@ jobs:
       # tests of what is compiled only without the features; and the codec
       # with its scan and fuzz, which must not need a feature (codec,
       # layering, decoder_fuzz, tls_psk).
-      - run: >-
-          cargo test --no-default-features --lib
-          --test cli --test nvmet_config
-          --test codec --test layering --test decoder_fuzz --test tls_psk
+      # prlimit: see the `test` job.
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          cargo test --no-default-features --lib \
+            --test cli --test nvmet_config \
+            --test codec --test layering --test decoder_fuzz --test tls_psk
       # The tree goes into a variable first: a failing `cargo tree` then
       # fails the step, where `! cargo tree | grep` would pass on empty
       # output.
@@ -90,10 +92,10 @@ jobs:
   test:
     name: tests
     # The suite's io_uring floor includes incremental provided-buffer rings
-    # (IOU_PBUF_RING_INC, kernel >= 6.12); the 24.04 runner image tops out at
-    # kernel 6.11, so ride the newest image for its kernel. If this label ever
-    # disappears, move to the newest available Ubuntu image with a >= 6.12
-    # kernel.
+    # (IOU_PBUF_RING_INC, kernel >= 6.12) and vectored fixed buffers (>= 6.15);
+    # the 24.04 runner image tops out at kernel 6.11, so ride the newest image
+    # for its kernel. If this label ever disappears, move to the newest
+    # available Ubuntu image with a >= 6.15 kernel.
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
@@ -116,4 +118,8 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
+      # A queue whose buffers io_uring cannot register is refused, and the
+      # runner's default RLIMIT_MEMLOCK is smaller than the tests' pools.
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          cargo test

@@ -2,7 +2,9 @@
 
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)
 (`vng`) on `PATH`; everything else ships with this checkout, so a fresh
-clone runs the acceptance matrix with nothing else to install or set up.
+clone runs the acceptance matrix with nothing else to install. The scripts
+that run the target on the host (`run_interop.sh`, `run_vmtest.sh`) need
+`ulimit -l` raised, or root; they say how when it is too low.
 The commands below run from the repository root; the scripts find it
 (`Cargo.toml`, `target/`) themselves, from their own location, through
 `common/root.sh`.

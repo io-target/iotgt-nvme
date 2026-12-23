@@ -7,7 +7,10 @@
 #                     `[package] name = "iotgt-nvme"`, at most 3 levels up;
 #                     an error on stderr and status 1 when there is none
 #
-# Both resolve from this file's own location, never from the caller's cwd
+#   iotgt_need_memlock -> status 1, with what to do on stderr, when a target
+#                     started from this shell could not lock its IO buffers
+#
+# The first two resolve from this file's own location, never from the caller's cwd
 # or from git, so they give the same answer inside the VM guest, which sees
 # the checkout over 9p at its host path. Safe to source more than once.
 
@@ -46,5 +49,18 @@ iotgt_top() {
         [ "$dir" = / ] && break
     done
     echo "iotgt_top: no Cargo.toml of package iotgt-nvme within 3 levels above $_IOTGT_TESTING" >&2
+    return 1
+}
+
+# A target without CAP_IPC_LOCK locks its IO buffers against RLIMIT_MEMLOCK
+# and refuses a queue that does not fit: 8 MiB for each IO queue by default,
+# and a guest opens one per CPU. 1 GiB is ample for either.
+iotgt_need_memlock() {
+    local kib
+    kib="$(ulimit -l)"
+    [ "$(id -u)" = 0 ] || [ "$kib" = unlimited ] || [ "$kib" -ge 1048576 ] && return 0
+    echo "RLIMIT_MEMLOCK is $kib KiB: too low for a target that is not root (its IO" >&2
+    echo "queues would be refused). Raise it in this shell, then run this again:" >&2
+    echo "  sudo prlimit --pid \$\$ --memlock=unlimited:unlimited" >&2
     return 1
 }

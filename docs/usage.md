@@ -38,7 +38,7 @@ iotgt-nvme --config /etc/nvmet/config.json --io-threads 4
 | `--backend <kind>` | `memory` | `memory`, `null`, or a file / block device path (O_DIRECT, buffered fallback) |
 | `--mem-size-mb <n>` | `64` | namespace size for `memory` / `null` |
 | `--io-queue-size <n>` | `128` | IO queue depth ceiling (MAXCMD), 2..=256; host uses min(its size, this) |
-| `--queue-buf-mb <n>` | `8` | data-buffer pool per IO queue (MiB); slots lease from it |
+| `--queue-buf-mb <n>` | `8` | data-buffer pool per IO queue (MiB); slots lease from it. Locked memory: without root it counts against `RLIMIT_MEMLOCK`. Kernels that limit one io_uring buffer to 1 GiB refuse every queue above 1024 |
 | `--idle-teardown-secs <n>` | `30` | stop the queue-thread pool after n idle seconds, restart on next connect; `0` = never |
 | `--no-pin` | pin on | do not pin IO threads (default: first online CPU of each `spread_cpus` group) |
 | `--control-socket <path>` | see table above | control socket, mode 0600; refuses a path a live instance serves |
@@ -420,7 +420,7 @@ What else differs for a target that is not root:
 | The port | 4420 binds: it is not a privileged port | nothing |
 | The control socket | the default is in `$XDG_RUNTIME_DIR`, else `/tmp`; it must be a place the user may write | `--control-socket <path>` if the default is not the user's |
 | A block device as backend | usually owned by root | give the user access to it; a file the user owns needs nothing |
-| `RLIMIT_MEMLOCK` | io_uring charges registered buffers to it. With a low limit the buffer registration is refused and backend IO falls back to plain `readv`/`writev`; it still works | raise the limit to get fixed-buffer IO back |
+| `RLIMIT_MEMLOCK` | io_uring charges the data buffers of every connection to it, and the limit counts all processes of the user. A queue whose buffers do not fit is refused: the host's connect fails and the target logs a warning that ends in `raise RLIMIT_MEMLOCK (ulimit -l)`. The usual 8 MiB is too small for one IO queue with the default `--queue-buf-mb 8` | raise the limit (`ulimit -l`, or `LimitMEMLOCK=` in a systemd unit) |
 | How many keys | a user's keys are limited by `/proc/sys/kernel/keys/maxkeys` and `maxbytes` (200 and 20000 by default) | raise them for more hosts |
 
 Keys in a keyring do not survive a reboot, for root or a user: insert

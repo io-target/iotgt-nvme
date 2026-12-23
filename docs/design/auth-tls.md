@@ -90,7 +90,7 @@ Known limits, shared with kernel nvmet:
   Change `rust-version` in `Cargo.toml`, the CI job "MSRV (1.88)
   check" (`.github/workflows/ci.yml:37-49`) and the MSRV line in
   `CLAUDE.md`.
-- **Linux stays at 6.11 or later.** TLS 1.3 rekey would need 6.14
+- **Linux stays at 6.11 or later** (6.15 since, for the library). TLS 1.3 rekey would need 6.14
   (s2n-tls `ktls.h`), but this design does not rekey.
 - **TLS is a cargo feature, `tls`, on by default**, like `rdma`.
   s2n-tls builds C code (s2n and AWS-LC), and

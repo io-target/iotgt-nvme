@@ -17,6 +17,19 @@ pub const HOSTNQN: &str = "nqn.2014-08.org.nvmexpress:uuid:0a0a0a0a-1111-2222-33
 #[cfg(feature = "tls")]
 pub mod tls;
 
+/// One `read`, retried when interrupted. Starting a target probes io_uring
+/// on the calling thread, and the kernel's cleanup of that ring can interrupt
+/// the thread's next blocking read. A test that takes an error for a closed
+/// connection would then pass on one that is open.
+pub fn read_some(stream: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match stream.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            done => return done,
+        }
+    }
+}
+
 /// What a [`Client`] talks over: the TCP socket itself, or a TLS
 /// session on it.
 pub enum Wire {
@@ -321,7 +334,7 @@ impl Client {
                 return false;
             }
             self.stream.socket().set_read_timeout(Some(left)).unwrap();
-            match self.stream.read(&mut buf) {
+            match read_some(&mut self.stream, &mut buf) {
                 Ok(0) => return true,
                 Ok(_) => {}
                 Err(e)

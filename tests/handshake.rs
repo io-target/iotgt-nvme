@@ -2,6 +2,8 @@
 //! against an in-process target, sends a Connect capsule, and receives a
 //! response capsule produced by the queue-thread slot pipeline.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -130,6 +132,6 @@ fn malformed_icreq_rejected() {
     stream.write_all(&buf).unwrap();
     // Server must close the connection (read returns 0).
     let mut resp = [0u8; 16];
-    let n = stream.read(&mut resp).unwrap_or(0);
+    let n = common::read_some(&mut stream, &mut resp).unwrap_or(0);
     assert_eq!(n, 0, "server should close on bad PFV");
 }

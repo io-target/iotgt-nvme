@@ -271,7 +271,7 @@ fn plain_port_starts_without_ktls_or_a_keyring() {
 #[cfg(feature = "tls")]
 #[test]
 fn tls_port_starts_without_any_psk_and_takes_plaintext_only_when_treq_allows() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::time::Duration;
 
     for (treq, plaintext) in [
@@ -291,7 +291,7 @@ fn tls_port_starts_without_any_psk_and_takes_plaintext_only_when_treq_allows() {
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut buf = [0u8; 128];
-        match (stream.read(&mut buf), plaintext) {
+        match (common::read_some(&mut stream, &mut buf), plaintext) {
             // Closed: a FIN, or a reset because the ICReq was not read.
             (Ok(0), false) => {}
             (Err(e), false) if e.kind() == std::io::ErrorKind::ConnectionReset => {}

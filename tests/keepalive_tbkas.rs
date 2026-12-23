@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use common::{Client, NQN, rw_sqe};
@@ -58,7 +58,7 @@ fn await_closed(client: &mut Client, what: &str, limit: Duration) -> Duration {
     let start = Instant::now();
     client.stream().set_read_timeout(Some(limit)).unwrap();
     let mut buf = [0u8; 64];
-    match client.stream().read(&mut buf) {
+    match common::read_some(client.stream(), &mut buf) {
         Ok(0) => {}
         Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
         Ok(n) => panic!("{what}: unexpected {n} bytes instead of EOF"),
@@ -137,7 +137,7 @@ fn idle_io_queue_does_not_keep_controller_alive() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     let mut buf = [0u8; 64];
-    let n = admin.stream().read(&mut buf).unwrap_or(0);
+    let n = common::read_some(admin.stream(), &mut buf).unwrap_or(0);
     assert_eq!(n, 0, "server should close the silent connection");
     assert!(
         start.elapsed() < Duration::from_secs(15),

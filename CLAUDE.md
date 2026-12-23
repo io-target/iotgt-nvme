@@ -6,7 +6,7 @@ with code in this repository.
 ## Project
 
 `iotgt-nvme` is a userspace NVMe target on io_uring, in Rust (edition
-2024, MSRV 1.91, Linux ≥ 6.11), built on the
+2024, MSRV 1.91, Linux ≥ 6.15), built on the
 [`iotgt`](https://github.com/io-target/iotgt) library: one package with
 `src/lib.rs` and one binary, `iotgt-nvme --transport tcp|rdma`.
 `docs/architecture.md` is the authoritative as-built spec for this side
@@ -28,7 +28,7 @@ Run from the repository root.
 ```sh
 cargo build --release                  # the target binary
 cargo build --no-default-features      # NVMe/TCP only, no rdma-core, no TLS
-cargo test                             # codec, fuzz, integration suites
+cargo test                             # codec, fuzz, integration suites; needs `ulimit -l unlimited` or root
 cargo test --test io_verify            # one integration test file
 cargo test --test layering             # the sans-IO codec scan
 cargo clippy --all-targets
@@ -74,7 +74,8 @@ testing/run_tls.sh                     # TLS 1.3 PSK: stock host vs nvmet and io
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
-`PATH`. `testing/common/runner.sh` boots the VM, `testing/common/vt.sh`
+`PATH`, and a raised `ulimit -l` where the target runs on the host
+(`run_interop.sh`, `run_vmtest.sh`). `testing/common/runner.sh` boots the VM, `testing/common/vt.sh`
 is the in-guest helper library every guest test sources, and
 `testing/common/vmtest.sh` is this project's config (`VMTEST_KERNEL`,
 `VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to share an extra directory into the

@@ -349,7 +349,7 @@ sequenceDiagram
 | Host write | keyed SGL → RDMA READ into the slot's pool lease → `submit` on completion. Small writes are in-capsule. No tag or no pool pages: the command parks |
 | Host read | dispatch fills the slot → RDMA WRITE, then SEND with the completion (the QP keeps the order) |
 | Release | after both signaled response completions are reaped |
-| Memory | the pool is registered as an io_uring fixed buffer by `Queue::install` and as a memory region by `RdmaQueue::new`. An early exit before the queue starts releases both. After that only a clean `Queue::shutdown` does; a teardown timeout leaks them on purpose |
+| Memory | the pool is registered as an io_uring fixed buffer by `Queue::install`, which fails without it, and as a memory region by `RdmaQueue::new`. An early exit before the queue starts releases both. After that only a clean `Queue::shutdown` does; a teardown timeout leaks them on purpose |
 | Wakeup | a persistent multishot poll on the completion channel's fd, plus the reactor park-probe |
 
 ### 4.2 TLS on NVMe/TCP

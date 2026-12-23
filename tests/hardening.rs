@@ -42,7 +42,7 @@ fn expect_term_then_close(stream: &mut TcpStream, expect_fes: Option<u16>) {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut buf = [0u8; 256];
-    let n = stream.read(&mut buf).unwrap_or(0);
+    let n = common::read_some(stream, &mut buf).unwrap_or(0);
     if n == 0 {
         assert!(expect_fes.is_none(), "expected term PDU, got bare close");
         return;
@@ -58,7 +58,7 @@ fn expect_term_then_close(stream: &mut TcpStream, expect_fes: Option<u16>) {
         assert_eq!(fes, expect, "term FES");
     }
     // Then EOF.
-    let n = stream.read(&mut buf).unwrap_or(0);
+    let n = common::read_some(stream, &mut buf).unwrap_or(0);
     assert_eq!(n, 0, "connection should close after term");
 }
 
@@ -100,7 +100,7 @@ fn term_close_is_a_fin_not_a_reset() {
     // Past the teardown and its 1 s abort grace, so any reset the target
     // was going to send has arrived by now.
     std::thread::sleep(Duration::from_millis(1500));
-    let end = stream.read(&mut buf);
+    let end = common::read_some(stream, &mut buf);
     assert!(matches!(end, Ok(0)), "expected FIN, got {end:?}");
     assert_target_alive(addr);
 }
@@ -306,7 +306,7 @@ fn kato_expiry_closes_connection() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     let mut buf = [0u8; 64];
-    let n = admin.stream().read(&mut buf).unwrap_or(0);
+    let n = common::read_some(admin.stream(), &mut buf).unwrap_or(0);
     assert_eq!(n, 0, "server should close the silent connection");
     let elapsed = start.elapsed();
     assert!(

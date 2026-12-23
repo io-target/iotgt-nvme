@@ -81,6 +81,7 @@ CTL_SOCK="$TOP/target/iotgt-vmtest.sock"
 PID_FILE="$TOP/target/iotgt-vmtest.pid"
 MARKER_DIR="$VMTEST_DATA_DIR/tmp"
 
+iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
 BACKEND_ARGS=()

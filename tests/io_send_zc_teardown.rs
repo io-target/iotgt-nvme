@@ -110,11 +110,8 @@ fn unacked_zc_teardown(queue_buf_bytes: usize) {
     drop(io);
 }
 
-/// Both zero-copy send shapes. The default 8 MiB pool does not fit a
-/// default 8 MiB `RLIMIT_MEMLOCK` next to the admin pool, so its
-/// registration fails and the IO queue sends plain `SENDMSG_ZC`; a 6 MiB
-/// pool registers, and the IO queue sends vectored fixed-buffer ZC. (With
-/// a larger limit both register; the test still holds.) 6 MiB also keeps
+/// The default pool and a smaller one, both registered: the IO queue sends
+/// vectored fixed-buffer ZC. Even 6 MiB keeps
 /// the 4 MiB of reads clear of pool pressure; reads parked on a full pool
 /// at teardown are `io_pool_wait_teardown.rs`'s case.
 #[test]

@@ -1,18 +1,17 @@
 #![allow(clippy::cast_possible_truncation)] // test sizes bounded by constants
 
-//! Mixed ZC-then-fallback within a single batch: with RLIMIT_MEMLOCK
-//! capped *above* one op's worth of pages but *below* a full-depth
-//! batch, the first SENDMSG_ZC of a batch pins up to the budget and
-//! short-succeeds (a real, skb-lifetime notification), and the
-//! re-issue of the remainder fails its first pin with ENOMEM and
-//! falls back to the copying path (an immediately-resolving
-//! notification). Both kinds then coexist in the batch's
-//! `pending_notifs` — the subtlest accounting path in the send loop:
-//! reaping, tag release, and teardown must treat them uniformly.
+//! `--send-zc` under a `RLIMIT_MEMLOCK` that holds one slot buffer but not
+//! a full-depth batch, lowered after the queue is up: bursts, each followed
+//! by an idle gap and one more read, which checks that the batch's
+//! notifications are reaped and every tag is released with no further work.
 //!
-//! Separate file from `io_send_zc_memlock.rs` deliberately: the
-//! rlimit is process-wide, and that test caps below a single slot
-//! buffer (all-fallback), while this one needs partial-pin headroom.
+//! The limit no longer makes a batch part zero-copy and part copy, which
+//! this test was written for: the queue's buffers are registered, and a
+//! fixed-buffer send pins no pages. See `io_send_zc_memlock.rs`, and
+//! io-target/iotgt issue 11 for the test of the mixed batch.
+//!
+//! A file of its own, as the rlimit is process-wide and the two tests use
+//! different limits.
 
 mod common;
 
@@ -39,7 +38,7 @@ fn cap_memlock() {
 }
 
 #[test]
-fn zc_mixed_batch_real_and_fallback_notifs() {
+fn zc_batches_over_the_memlock_limit_release_every_tag() {
     let mut config = iotgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
@@ -80,10 +79,9 @@ fn zc_mixed_batch_real_and_fallback_notifs() {
     let cqe = io.recv_response();
     assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
 
-    // Full-depth bursts force ~1 MiB batches against the 256 KiB pin
-    // budget: ZC short-success then ENOMEM fallback within the same
-    // batch. The idle gap + probe per round additionally checks that
-    // reaping a mixed batch releases every tag with no further work.
+    // Full-depth bursts make ~1 MiB batches, over the 256 KiB limit. The
+    // idle gap + probe per round checks that reaping a batch releases
+    // every tag with no further work.
     for round in 0..20 {
         for cid in 0..DEPTH {
             let mut sqe = rw_sqe(spec::io_opcode::READ, 100 + cid, 0, nlb0, BIG, true);
@@ -105,7 +103,7 @@ fn zc_mixed_batch_real_and_fallback_notifs() {
             }
         }
 
-        // Idle: the mixed batch's notifs must be reaped without new
+        // Idle: the batch's notifs must be reaped without new
         // send work before the probe can claim a tag.
         std::thread::sleep(Duration::from_millis(10));
         let mut sqe = rw_sqe(spec::io_opcode::READ, 400, 0, nlb0, BIG, true);
