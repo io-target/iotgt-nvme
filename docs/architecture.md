@@ -295,7 +295,7 @@ More on these steps:
   | Limit | Up to | Enforced by |
   |-------|-------|-------------|
   | 10 s, `NvmeConfig::icreq_timeout` (TCP only) | a complete ICReq, the TLS handshake included | `TcpTransport::handshake` |
-  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | a successful Connect | TCP: the harness, by dropping `TcpTransport::handshake`. RDMA: `run_conn` (`RdmaConn::connect_by`), as the Connect arrives in `run_queue`; it also disconnects the host. After the first command, on both: the liveness tick (§5) |
+  | 120 s, `TargetConfig::handshake_timeout`, `--connect-timeout-secs` (the setup deadline) | a successful Connect | TCP: the harness, by dropping `TcpTransport::handshake`. RDMA: `run_conn` (`RdmaConn::connect_by`), as the Connect arrives in `run_queue`; it also disconnects the host. After the first command, on both: the liveness tick (§5) |
 
   Without them, 256 silent peers (the connection limit) would lock out
   every host; no login is needed for that. The second is long because

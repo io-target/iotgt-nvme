@@ -90,6 +90,14 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     idle_teardown_secs: u64,
 
+    /// Close a connection whose Connect has not succeeded this many seconds
+    /// after the accept. A Linux host sets up all its IO queues before it
+    /// connects the first one, so with TLS and many queues on a slow host it
+    /// can need more.
+    #[arg(long, default_value_t = iotgt_nvme::config::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+          value_parser = clap::value_parser!(u64).range(1..))]
+    connect_timeout_secs: u64,
+
     /// NVM subsystem NQN.
     #[arg(long, default_value = "nqn.2026-06.io.iotgt:test")]
     subsys_nqn: String,
@@ -249,6 +257,7 @@ fn main() -> std::io::Result<()> {
     cfg.queue_buf_bytes = args.queue_buf_mb.saturating_mul(1024 * 1024);
     cfg.idle_teardown = (args.idle_teardown_secs != 0)
         .then(|| std::time::Duration::from_secs(args.idle_teardown_secs));
+    cfg.handshake_timeout = std::time::Duration::from_secs(args.connect_timeout_secs);
     cfg.control_socket = Some(
         args.control_socket
             .unwrap_or_else(|| default_control_socket(args.transport)),
