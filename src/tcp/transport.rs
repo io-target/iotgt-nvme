@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use crate::TargetConfig;
-use crate::config::NvmeConfig;
+use crate::config::{NvmeConfig, setup_deadline};
 use crate::dispatch::TlsPeer;
 use crate::event::CtrlEvent;
 use crate::subsystem::TransportType;
@@ -123,6 +123,9 @@ impl Transport for TcpTransport {
         // handshake and the ICReq, below, and `cfg.handshake_timeout` for the
         // Connect too, where the harness drops this future. The
         // stream and the permit stay owned here, so both go with it.
+        // Whether the Connect succeeds is known only on the queue thread,
+        // which gets the same deadline for that.
+        let connect_by = setup_deadline(cfg.handshake_timeout);
         let (mut stream, _peer) = raw;
         stream.set_nodelay(true)?;
         let limit = cfg.proto.icreq_timeout;
@@ -182,6 +185,7 @@ impl Transport for TcpTransport {
             connect_data: first.data,
             port: Arc::clone(&port.port),
             registry: Arc::clone(&port.registry),
+            connect_by,
             permit,
         };
         Ok((target::route_of(qid), conn))

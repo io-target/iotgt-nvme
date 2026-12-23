@@ -564,7 +564,8 @@ impl RdmaQueue {
     /// queue must tear down:
     ///  - admin queue: keep-alive expired (the controller is marked gone);
     ///  - IO queue: its controller is gone (its admin queue closed or
-    ///    expired), so it follows it down.
+    ///    expired), so it follows it down;
+    ///  - either: it has no controller, and the setup deadline has passed.
     fn liveness(&mut self, ctx: &Rc<ConnCtx<AnyBackend>>) -> bool {
         if self.last_liveness.elapsed() < ctx.liveness_interval() && !ctx.controller_gone() {
             return false;
@@ -1230,8 +1231,9 @@ pub struct RdmaConn {
     /// manually-built QP isn't cm_id-associated, so `rdma_disconnect` doesn't
     /// flush it — this is how a graceful host disconnect tears the queue down).
     pub stop: Arc<Notify>,
-    /// When the host's Connect must have arrived; past it the connection is
-    /// closed, so a silent host does not keep its slot.
+    /// When the host's Connect must have arrived and succeeded; past it the
+    /// connection is closed, so a host without a controller does not keep its
+    /// slot.
     pub connect_by: std::time::Instant,
 }
 
@@ -1428,6 +1430,7 @@ pub async fn run_conn(
             registry,
             connect_data,
             peer,
+            connect_by,
         )
     } else {
         ConnCtx::new_io(
@@ -1437,6 +1440,7 @@ pub async fn run_conn(
             registry,
             connect_data,
             peer,
+            connect_by,
         )
     };
     on_ctx(&ctx);
@@ -1465,6 +1469,12 @@ pub async fn run_conn(
     // using the queue's buffers and the host sees the queue end, whether the
     // drain below frees them or leaks them.
     resources.rdma().halt();
+    if !ctx.connected() {
+        // As above for a host without a Connect: nothing else tells one
+        // whose Connect was refused, and that has nothing to send, that its
+        // connection is gone.
+        let _ = id.disconnect();
+    }
     let teardown = close_queue(q, &ctx, || resources.hand_over()).await;
     resources.settle(teardown);
     if let Teardown::Leaked { executing, .. } = teardown {
@@ -1846,6 +1856,7 @@ mod tests {
                 Arc::clone(&registry),
                 data,
                 "rdma:qid0".into(),
+                Instant::now() + Duration::from_secs(60),
             );
             start_queue(&mut q, &ctx);
 
@@ -1926,6 +1937,7 @@ mod tests {
                     Arc::clone(&registry),
                     data,
                     "rdma:qid0".into(),
+                    Instant::now() + Duration::from_secs(60),
                 );
                 start_queue(&mut q, &ctx);
                 if drain_waits {
@@ -2380,6 +2392,49 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
                 drop(host);
             }
+            Ok(())
+        })
+    }
+
+    /// A host whose Connect was refused is told so, and is disconnected at
+    /// the deadline if it stays; its slot is freed.
+    #[test]
+    fn rxe_refused_host_is_disconnected_at_the_deadline() -> io::Result<()> {
+        let Some(addr) = rxe_addr("rxe_refused_host", 18519) else {
+            return Ok(());
+        };
+        let limit = Duration::from_secs(3);
+        let (active, end_rx) = serve_connectless(addr, limit);
+        let rt = QueueRuntime::new(RingConfig::default())?;
+        rt.block_on(async move {
+            let start = Instant::now();
+            let mut host = RxeHost::connect(addr, 0, 0).await?;
+            let (connect, mut data) = discovery_connect(1);
+            data.subsysnqn[..12].copy_from_slice(b"nqn.unknown\0");
+            let mut capsule = connect.as_bytes().to_vec();
+            capsule[SGL_TYPE_OFFSET] = INLINE_SGL_TYPE;
+            capsule.extend_from_slice(data.as_bytes());
+            let cqe = host.command(0, &capsule, 0).await?;
+            assert_eq!(
+                cqe.status.get() >> 1,
+                crate::status::CONNECT_INVALID_PARAM | crate::status::DNR
+            );
+            assert_eq!(active.load(Ordering::Relaxed), 1);
+            let event = tokio::select! {
+                event = host.ch.next_event() => event?,
+                _ = iotgt::uring::ops::sleep(Duration::from_secs(20))? => {
+                    panic!("the host was not disconnected");
+                }
+            };
+            assert_eq!(event.event_type(), EventType::Disconnected);
+            event.ack()?;
+            assert!(start.elapsed() >= limit, "after {:?}", start.elapsed());
+            poll_until("the slot to be freed", || {
+                (active.load(Ordering::Relaxed) == 0).then_some(())
+            })
+            .await;
+            let end = end_rx.recv_timeout(Duration::from_secs(5));
+            end.expect("the queue ended").expect("a clean close");
             Ok(())
         })
     }

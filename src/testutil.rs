@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::dhchap::{HashId, HostAuth};
 use crate::registry::Registry;
@@ -108,6 +109,11 @@ pub fn exporting_port(trtype: TransportType, tls: TlsMode) -> PortConfig<NoBacke
     port_exporting(trtype, tls, subsystem(true, Vec::new()))
 }
 
+/// A setup deadline no test reaches.
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
 /// An admin-queue context on `trtype`, not yet connected.
 pub fn admin_ctx(registry: &Arc<Registry>, trtype: TransportType) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_admin(
@@ -117,6 +123,7 @@ pub fn admin_ctx(registry: &Arc<Registry>, trtype: TransportType) -> Rc<ConnCtx<
         Arc::clone(registry),
         Box::new(ConnectData::new_zeroed()),
         "test".to_owned(),
+        far(),
     )
 }
 
@@ -131,6 +138,7 @@ pub fn discovery_admin(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
         Arc::clone(registry),
         Box::new(data),
         "test".to_owned(),
+        far(),
     )
 }
 
@@ -161,6 +169,7 @@ pub fn io_ctx_of(registry: &Arc<Registry>, data: ConnectData) -> Rc<ConnCtx<NoBa
         Arc::clone(registry),
         Box::new(data),
         "test".to_owned(),
+        far(),
     )
 }
 
@@ -209,6 +218,7 @@ pub fn keyed_admin(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
         Arc::clone(registry),
         Box::new(connect_data(SUBSYS, 0xFFFF)),
         "test".to_owned(),
+        far(),
     )
 }
 

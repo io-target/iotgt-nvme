@@ -283,7 +283,7 @@ NVMe-specific part of each step:
 | Step | NVMe/TCP | NVMe/RDMA |
 |------|----------|-----------|
 | 1. Setup: where the qid comes from | the first Connect capsule | the connect request's private data |
-| 3. Receive: no free tag | parks in `await_tag` | `claim_tag`, then parks the command in `parked` |
+| 3. Receive: no free tag | parks in `NvmeTcpQueue::await_tag`, until the liveness tick closes the connection | `claim_tag`, then parks the command in `parked` |
 | 3. Receive: protocol violation | C2HTermReq, then close | close |
 | 4. Slot task: poisoned slot array | close with an `error!` log, checked once per loop iteration; no C2HTermReq | close with an `error!` log at the next event: `CommandFlow` refuses every call once poisoned, and checks once per CQ poll |
 
@@ -295,7 +295,7 @@ More on these steps:
   | Limit | Up to | Enforced by |
   |-------|-------|-------------|
   | 10 s, `NvmeConfig::icreq_timeout` (TCP only) | a complete ICReq, the TLS handshake included | `TcpTransport::handshake` |
-  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | the whole Connect | TCP: the harness, by dropping `TcpTransport::handshake`. RDMA: `run_conn` (`RdmaConn::connect_by`), as the Connect arrives in `run_queue`; it also disconnects the host. |
+  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | a successful Connect | TCP: the harness, by dropping `TcpTransport::handshake`. RDMA: `run_conn` (`RdmaConn::connect_by`), as the Connect arrives in `run_queue`; it also disconnects the host. After the first command, on both: the liveness tick (§5) |
 
   Without them, 256 silent peers (the connection limit) would lock out
   every host; no login is needed for that. The second is long because
@@ -303,7 +303,8 @@ More on these steps:
   first IO Connect: with TLS, four queues have taken 12 s in a busy VM.
   Neither limits how many slots one peer takes, nor how long a host whose
   Connect succeeded keeps its slot. Tests: `tests/setup_deadline.rs`,
-  `tests/tls.rs`, `rxe_silent_host_is_disconnected_at_the_deadline`.
+  `tests/tls.rs`, `rxe_silent_host_is_disconnected_at_the_deadline`,
+  `rxe_refused_host_is_disconnected_at_the_deadline`.
 - **Receive.** nvmet avoids running out of tags by allocating
   2 × sqsize commands; it does not wait. The liveness tick reads the
   queue's activity once per tick, so every submit path counts as
@@ -454,10 +455,13 @@ The tick interval:
 |-----------|----------|
 | Controller present | KATO / 2, clamped to 250 ms .. 5 s (5 s at KATO 0); re-read before every wait |
 | No controller yet (before Connect, and on an IO queue) | 250 ms |
-| Admin queue whose Connect failed | 5 s (nothing to check) |
+| Admin queue whose Connect was refused | the time left to the setup deadline, clamped to 250 ms .. 5 s |
 
 Edge cases:
 
+- **A refused Connect, or none.** The queue has no controller, so nothing above
+  ends it. The tick closes it at the setup deadline (§4,
+  `Verdict::NotConnected`); until then the host may try again on it.
 - **A gone controller.** A TCP IO queue follows at its next tick. An
   RDMA IO queue follows at its next 1 s backstop, which checks the gone
   flag between ticks.
