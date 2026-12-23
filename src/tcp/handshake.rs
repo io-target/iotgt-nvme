@@ -6,6 +6,7 @@ use std::io;
 
 use crate::fabrics::ConnectCommand;
 use crate::pdu::{self, PduDecoder, PduKind};
+use crate::tls_psk::{FIRST_BYTES, FirstBytes, classify};
 use crate::{digest, fabrics};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -24,8 +25,33 @@ fn proto_err(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// How long a host that sent a ClientHello where an ICReq was due has
+/// to close its side ([`refuse_client_hello`]).
+const CLIENT_HELLO_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends a connection that began with a TLS ClientHello where an ICReq
+/// was due: the host does TLS and this connection does not (a plain
+/// port; `nvme connect --concat` to one gets this far). nvmet shuts
+/// such a socket down (`unexpected pdu type 22`), and the host's
+/// handshake takes the end of stream as -ETIMEDOUT. A close with the
+/// rest of the ClientHello unread would be a reset, which the host
+/// reports as -EACCES. So the end of stream is sent first, and what the
+/// host still sends is discarded until it closes, for at most
+/// [`CLIENT_HELLO_DRAIN`].
+async fn refuse_client_hello(stream: &mut TcpStream) {
+    // An error here means the host is gone already.
+    let _ = stream.shutdown().await;
+    let drain = async {
+        let mut sink = [0u8; 512];
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+    };
+    let _ = tokio::time::timeout(CLIENT_HELLO_DRAIN, drain).await;
+}
+
 /// Server side of the IC exchange: validate ICReq, reply ICResp.
 /// Digest enablement is the intersection of host request and our policy.
+/// A TLS ClientHello in place of the ICReq is closed without an answer
+/// ([`refuse_client_hello`]).
 pub async fn accept_handshake(
     stream: &mut TcpStream,
     allow_hdgst: bool,
@@ -33,7 +59,17 @@ pub async fn accept_handshake(
     maxdata: u32,
 ) -> io::Result<Negotiated> {
     let mut buf = [0u8; 128];
-    stream.read_exact(&mut buf).await?;
+    let (first, rest) = buf.split_at_mut(FIRST_BYTES);
+    stream.read_exact(first).await?;
+    if let Ok(first) = <&[u8; FIRST_BYTES]>::try_from(&*first)
+        && classify(first) == FirstBytes::ClientHello
+    {
+        refuse_client_hello(stream).await;
+        return Err(proto_err(
+            "a TLS ClientHello on a connection without TLS, closed without an answer",
+        ));
+    }
+    stream.read_exact(rest).await?;
 
     let mut decoder = PduDecoder::new(false);
     decoder
