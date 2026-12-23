@@ -322,7 +322,9 @@ of step 2 in `.nvme` on both sides.
 - **A host with a DH-HMAC-CHAP key is not asked to authenticate over
   TLS**, as with kernel nvmet: the PSK has authenticated it. On a port
   that also takes plaintext, the same host is asked when it connects
-  without TLS.
+  without TLS. The host may still run the exchange over TLS (a write
+  to its sysfs `dhchap_secret`, or the request for a new generated
+  key); it gates nothing.
 - **All queues of a controller are TLS, or none is.** On a port that
   takes both, an IO queue that differs from its admin queue is refused.
   The Linux host opens all queues the same way.
@@ -448,16 +450,88 @@ them again at boot.
   starts with this one, ...` in the warning; it is never served with
   the longer key. Identities that are not the start of another, which
   is every version 1 identity, are found in a keyring of any size.
-- **No secure channel concatenation** (a TLS key derived from a
-  DH-HMAC-CHAP exchange): issue #7. A host that asks for it in the
-  exchange is refused, and a generated PSK identity (`NVMe1G...`) is
-  never served.
+- **A generated key lasts one hour and does not outlive the target.**
+  See [A TLS key from the DH-HMAC-CHAP
+  exchange](#a-tls-key-from-the-dh-hmac-chap-exchange).
 - **TLS 1.3 with a PSK only.** No certificates, no TLS 1.2, and no
   cipher suite other than TLS_AES_128_GCM_SHA256 and
   TLS_AES_256_GCM_SHA384.
 - **kTLS only.** There is no user-space record layer to fall back to
   when the kernel has no TLS.
 - **NVMe/TCP only.** There is no TLS on RDMA.
+
+### A TLS key from the DH-HMAC-CHAP exchange
+
+Secure channel concatenation gives a host a TLS connection without a
+PSK set up beforehand: the host and the target hold only the host's
+DH-HMAC-CHAP key, and derive the TLS key from the authentication
+exchange. Nothing is put into a keyring by hand.
+
+```sh
+nvme connect -t tcp -a <addr> -s <port> -n <subsysnqn> \
+    --dhchap-secret "DHHC-1:00:<base64>:" --concat
+cat /sys/class/nvme/nvmeX/tls_mode        # concat
+```
+
+The host connects in plaintext, authenticates, and derives the key;
+so does the target. The host then closes that connection and opens
+every queue over TLS with the new key. The Linux host needs kernel
+6.18 or later, nvme-cli with `--concat`, and `tlshd`. Kernels 6.15 to
+6.17 have `--concat` but compute the host's response without the
+request for a key, which this target and kernel nvmet both refuse
+(fixed by `nvme-auth: update sc_c in host response`).
+
+What the target needs:
+
+- A **TLS-or-plaintext port** (`treq` = `not required`, `tsas` =
+  `tls1.3`): the exchange runs in plaintext and the queues are TLS. On
+  a TLS-only port the host's first connection is closed, and on a
+  plain port the exchange succeeds but the TLS handshake fails (error
+  -110 on the host). Kernel nvmet does the same in both cases.
+- The host's entry with a `dhchap` key and an **FFDHE group**
+  (`dhgroup` other than `null`): the key is derived from the DH shared
+  secret. With `null` the host is refused (`failed to connect queue: 0
+  ret=-129` in its log).
+- `hash` = `hmac(sha256)` or `hmac(sha384)`. With `hmac(sha512)` the
+  exchange succeeds but no TLS key exists for that hash, so the host's
+  connect fails.
+- A subsystem with `allow_any_host` off that lists the host, as for
+  every DH-HMAC-CHAP key.
+- The `--tls-keyring` keyring must exist, as for every TLS port, but
+  it need not hold a key for this host.
+
+Rules:
+
+- The target keeps the generated key in its own memory, by the
+  identity `NVMe1G<hh> <hostnqn> <subsysnqn> <digest>`, for **one
+  hour**, as kernel nvmet does. Within the hour the host may open any
+  number of connections with it. A host has at most 64 such keys for
+  one subsystem; past that its oldest one goes. It is never written to a kernel
+  keyring and never read from one: a `G` identity is served only if
+  this target generated its key.
+- After the hour, or after a restart of the target, the key is gone
+  and a reconnect with it fails at the handshake. The Linux host
+  drops its own copy at every reset and runs the exchange again, so
+  `nvme reset /dev/nvmeX` recovers. Its automatic reconnect after a
+  lost connection does the same.
+- A generated key is not withdrawn when the host's DH-HMAC-CHAP key
+  changes (`SET_HOST_DHCHAP`): it serves the TLS handshake until its
+  hour is over, as with kernel nvmet.
+- A write of `0` to the host's sysfs `tls_configured_key` runs the
+  exchange again, over the TLS connection, and then resets the
+  controller. On the target the new key replaces the one that
+  connection was made with. The Linux host's reset then generates one
+  more key in plaintext, as every reset does, and connects with that.
+- A write to the host's sysfs `dhchap_secret` also runs the exchange
+  over the TLS connection, but does not reset the controller. The new
+  key replaces the last one on the target, and the connections stay.
+- The rules of [Host authentication](#host-authentication) apply to
+  the exchange, and those of a TLS port to the connection: the Connect
+  on the TLS queue must name the host NQN of the key's identity.
+- The target logs `secure concatenation: TLS PSK generated` with the
+  identity, never the key.
+- A build without the `tls` feature refuses the request (the host
+  sees an authentication failure).
 
 ## Runtime control: `ctl`, `list`, `stat`
 
