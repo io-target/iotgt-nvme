@@ -413,6 +413,104 @@ pub fn verify_host_response(hash: HashId, key: &[u8], t: &Transcript<'_>, respon
     }
 }
 
+/// The generated PSK of secure channel concatenation:
+/// `HMAC_H(Ks, C1 || C2)`, from the session key and the two challenges as
+/// the Challenge and the Reply carried them (the kernel's
+/// `nvme_auth_generate_psk`).
+pub fn generated_psk(hash: HashId, session_key: &[u8], c1: &[u8], c2: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(hmac(hash, session_key, &[c1, c2]))
+}
+
+/// The PSK digest of a TLS PSK identity:
+/// `Base64(HMAC_H(psk, hostnqn || " " || subsysnqn || " NVMe-over-Fabrics"))`
+/// (the kernel's `nvme_auth_generate_digest`). `None` for SHA-512: an
+/// identity names SHA-256 or SHA-384 only.
+pub fn psk_digest(hash: HashId, psk: &[u8], hostnqn: &str, subsysnqn: &str) -> Option<String> {
+    if hash == HashId::Sha512 {
+        return None;
+    }
+    let digest = hmac(
+        hash,
+        psk,
+        &[
+            hostnqn.as_bytes(),
+            b" ",
+            subsysnqn.as_bytes(),
+            b" NVMe-over-Fabrics",
+        ],
+    );
+    Some(base64::engine::general_purpose::STANDARD.encode(digest))
+}
+
+/// The TLS PSK of an input PSK and its digest (the kernel's
+/// `nvme_auth_derive_tls_psk`): `PRK = HKDF-Extract(0, psk)`, then
+/// `HKDF-Expand-Label(PRK, "nvme-tls-psk", "<hh> <digest>", L)` with `L`
+/// the hash's length, which is one HMAC block. `None` for SHA-512.
+pub fn derive_tls_psk(hash: HashId, psk: &[u8], digest: &str) -> Option<Zeroizing<Vec<u8>>> {
+    const LABEL: &[u8] = b"tls13 nvme-tls-psk";
+    if hash == HashId::Sha512 {
+        return None;
+    }
+    let hl = hash.digest_len();
+    let prk = Zeroizing::new(hmac(hash, &vec![0u8; hl], &[psk]));
+    let context = format!("{:02} {digest}", hash.id());
+    // HkdfLabel of RFC 8446 section 7.1, then the block counter.
+    let out_len = u16::try_from(hl).ok()?.to_be_bytes();
+    let label_len = [u8::try_from(LABEL.len()).ok()?];
+    let context_len = [u8::try_from(context.len()).ok()?];
+    Some(Zeroizing::new(hmac(
+        hash,
+        &prk,
+        &[
+            &out_len,
+            &label_len,
+            LABEL,
+            &context_len,
+            context.as_bytes(),
+            &[1],
+        ],
+    )))
+}
+
+/// A TLS PSK that a DH-HMAC-CHAP exchange generated, with the identity a
+/// host offers for it. The key is zeroized on drop and never reaches
+/// `Debug`.
+pub struct ConcatPsk {
+    /// `NVMe1G<hh> <hostnqn> <subsysnqn> <digest>`.
+    pub identity: String,
+    /// The TLS PSK.
+    pub key: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for ConcatPsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcatPsk")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What secure channel concatenation derives from an exchange: the
+/// generated PSK of Ks, C1 and C2, its digest for the two NQNs, the TLS
+/// PSK, and the identity (the kernel's `nvmet_auth_insert_psk`). `None`
+/// for SHA-512, which has no TLS PSK.
+pub fn concat_psk(
+    hash: HashId,
+    session_key: &[u8],
+    c1: &[u8],
+    c2: &[u8],
+    hostnqn: &str,
+    subsysnqn: &str,
+) -> Option<ConcatPsk> {
+    let psk = generated_psk(hash, session_key, c1, c2);
+    let digest = psk_digest(hash, &psk, hostnqn, subsysnqn)?;
+    let key = derive_tls_psk(hash, &psk, &digest)?;
+    Some(ConcatPsk {
+        identity: format!("NVMe1G{:02} {hostnqn} {subsysnqn} {digest}", hash.id()),
+        key,
+    })
+}
+
 /// Fills `buf` from the kernel's CSPRNG: `getrandom(2)` with no flags,
 /// which blocks only until the pool is first seeded. A call a signal
 /// interrupts is retried, and a short read continues where it stopped.
