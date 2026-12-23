@@ -6,7 +6,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::registry::CNTLID_MAX;
 use crate::subsystem::{HostTable, TlsMode, TransportType};
@@ -91,6 +91,14 @@ pub const DEFAULT_ICREQ_TIMEOUT: Duration = Duration::from_secs(10);
 /// handshakes of all its queues first; four of them have taken 12 s in a busy
 /// VM.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The setup deadline of a connection taken now, with `limit`
+/// (`TargetConfig::handshake_timeout`) for its setup. A limit past what the
+/// clock can hold, such as [`Duration::MAX`] for none, is about 30 years.
+pub fn setup_deadline(limit: Duration) -> Instant {
+    const NEVER: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    Instant::now() + limit.min(NEVER)
+}
 
 /// One subsystem, one memory namespace — the test/bring-up shape.
 pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {

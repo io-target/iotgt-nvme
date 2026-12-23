@@ -1230,6 +1230,9 @@ pub struct RdmaConn {
     /// manually-built QP isn't cm_id-associated, so `rdma_disconnect` doesn't
     /// flush it — this is how a graceful host disconnect tears the queue down).
     pub stop: Arc<Notify>,
+    /// When the host's Connect must have arrived; past it the connection is
+    /// closed, so a silent host does not keep its slot.
+    pub connect_by: std::time::Instant,
 }
 
 /// Everything of an accepted [`RdmaConn`] that can fail before the CM accept:
@@ -1330,6 +1333,7 @@ pub async fn run_conn(
         registry,
         permit,
         stop,
+        connect_by,
     } = conn;
     // hsqsize is 0-based; clamp the queue depth to what we advertise (admin to the
     // fabrics AQ depth) so a buggy/hostile host can't over-size the QP/recv_buf.
@@ -1366,22 +1370,41 @@ pub async fn run_conn(
     // A host can leave before it sends its Connect. The CQ never reports that:
     // the posted RECVs stay pending, as the QP is not bound to the cm_id.
     // `stop` does, but the CM thread fires it without a CQE, which alone does
-    // not wake a sleeping queue thread, hence the timer.
-    let (connect, connect_data) = {
+    // not wake a sleeping queue thread, hence the timer. A host can also stay
+    // and send nothing: `connect_by` ends that.
+    let first = async {
         let mut bootstrap = std::pin::pin!(rdma.bootstrap());
         loop {
+            // Past the deadline the host gets one more `BACKSTOP`: this thread
+            // can be late itself, busy with other queues, with the CM accept
+            // or with a Connect that is already here.
+            let left = connect_by.saturating_duration_since(std::time::Instant::now());
+            let last = left.is_zero();
+            let wait = if last { BACKSTOP } else { left.min(BACKSTOP) };
             tokio::select! {
-                r = bootstrap.as_mut() => break r?,
-                () = stop.notified() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "the host disconnected before its Connect",
-                    ));
-                }
-                r = iotgt::uring::ops::sleep(BACKSTOP)? => r?,
+                biased;
+                r = bootstrap.as_mut() => return r,
+                () = stop.notified() => return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the host disconnected before its Connect",
+                )),
+                r = iotgt::uring::ops::sleep(wait)? => r?,
+            }
+            if last {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no Connect from the host before the setup deadline",
+                ));
             }
         }
-    };
+    }
+    .await;
+    let (connect, connect_data) = first.inspect_err(|_| {
+        // A host with nothing to send does not notice that the QP is gone,
+        // and the listener keeps its own clone of the cm_id until the
+        // disconnect event. Fails if the host has already left.
+        let _ = id.disconnect();
+    })?;
 
     // Poll mode (`--poll`): while commands are in flight (any tag claimed),
     // the spin predicate keeps the reactor from sleeping — the CQ is
@@ -1965,7 +1988,7 @@ mod tests {
         recv_buf: Vec<u8>,
         _pd: Arc<ProtectionDomain>,
         _id: Identifier,
-        _ch: CmChannel,
+        ch: CmChannel,
         seen: Vec<(u64, u32)>,
     }
 
@@ -2068,7 +2091,7 @@ mod tests {
                             recv_buf,
                             _pd: pd,
                             _id: id,
-                            _ch: ch,
+                            ch,
                             seen: Vec::new(),
                         });
                     }
@@ -2165,6 +2188,7 @@ mod tests {
                         registry,
                         permit: ConnPermit::new(active),
                         stop: raw.stop,
+                        connect_by: Instant::now() + Duration::from_secs(60),
                     };
                     let result = run_conn(conn, |_| {}).await;
                     // The listener holds the accepted cm_id: keep it until
@@ -2231,25 +2255,19 @@ mod tests {
         })
     }
 
-    /// A host that leaves between the CM accept and its Connect gives its
-    /// connection slot back.
-    #[test]
-    fn rxe_host_gone_before_its_connect_frees_its_slot() -> io::Result<()> {
-        if iotgt::rdma::verbs::rdma_devices().is_empty() {
-            eprintln!("skip rxe_host_gone: no RDMA device");
-            return Ok(());
-        }
-        let Ok(ip) = std::env::var("IOTGT_RXE_IP") else {
-            eprintln!("skip rxe_host_gone: IOTGT_RXE_IP unset");
-            return Ok(());
-        };
-        let addr: std::net::SocketAddr = format!("{ip}:18517").parse().expect("addr");
+    /// The target side for hosts that send no Connect: a listener at `addr`
+    /// and a queue thread, each on a thread of its own as in the target,
+    /// where nothing else wakes the queue thread. A host has `limit` for its
+    /// Connect. Returns the count of held slots and what each `run_conn`
+    /// ended with. The threads end with the test process.
+    fn serve_connectless(
+        addr: std::net::SocketAddr,
+        limit: Duration,
+    ) -> (Arc<AtomicUsize>, std::sync::mpsc::Receiver<io::Result<()>>) {
         let active = Arc::new(AtomicUsize::new(0));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (conn_tx, conn_rx) = std::sync::mpsc::channel();
         let (end_tx, end_rx) = std::sync::mpsc::channel();
-        // As in the target, the listener has a thread of its own and fires
-        // `stop` from there. Both threads end with the test process.
         std::thread::spawn({
             let active = Arc::clone(&active);
             move || {
@@ -2267,21 +2285,47 @@ mod tests {
                             registry: Registry::new(1, 0xffef),
                             permit: ConnPermit::new(Arc::clone(&active)),
                             stop: raw.stop,
+                            connect_by: Instant::now() + limit,
                         });
                     }
                 });
             }
         });
-        // The queue thread has nothing else to do, so nothing else wakes it.
         std::thread::spawn(move || {
-            let conn = conn_rx.recv().expect("a connection");
             let rt = QueueRuntime::new(RingConfig::default()).expect("ring");
-            let _ = end_tx.send(rt.block_on(run_conn(conn, |_| {})));
+            for conn in conn_rx {
+                let _ = end_tx.send(rt.block_on(run_conn(conn, |_| {})));
+            }
         });
         // `bind` retries for 30 s while the rxe GID is missing.
         ready_rx
             .recv_timeout(Duration::from_secs(40))
             .expect("the listener is bound");
+        (active, end_rx)
+    }
+
+    /// The address of an rxe test on `port`; `None`, saying so, where
+    /// `test` cannot run.
+    fn rxe_addr(test: &str, port: u16) -> Option<std::net::SocketAddr> {
+        if iotgt::rdma::verbs::rdma_devices().is_empty() {
+            eprintln!("skip {test}: no RDMA device");
+            return None;
+        }
+        let Ok(ip) = std::env::var("IOTGT_RXE_IP") else {
+            eprintln!("skip {test}: IOTGT_RXE_IP unset");
+            return None;
+        };
+        Some(format!("{ip}:{port}").parse().expect("addr"))
+    }
+
+    /// A host that leaves between the CM accept and its Connect gives its
+    /// connection slot back.
+    #[test]
+    fn rxe_host_gone_before_its_connect_frees_its_slot() -> io::Result<()> {
+        let Some(addr) = rxe_addr("rxe_host_gone", 18517) else {
+            return Ok(());
+        };
+        let (active, end_rx) = serve_connectless(addr, Duration::from_secs(60));
         let rt = QueueRuntime::new(RingConfig::default())?;
         rt.block_on(async move {
             let host = RxeHost::connect(addr, 0, 0).await?;
@@ -2296,6 +2340,46 @@ mod tests {
             let end = end_rx.recv_timeout(Duration::from_secs(5));
             let err = end.expect("the queue ended").expect_err("no Connect");
             assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+            Ok(())
+        })
+    }
+
+    /// A host that stays and never sends its Connect is disconnected at the
+    /// deadline and its slot is freed. The next host is accepted: the
+    /// listener goes on after a connection that the target closed first.
+    #[test]
+    fn rxe_silent_host_is_disconnected_at_the_deadline() -> io::Result<()> {
+        let Some(addr) = rxe_addr("rxe_silent_host", 18518) else {
+            return Ok(());
+        };
+        let limit = Duration::from_secs(2);
+        let (active, end_rx) = serve_connectless(addr, limit);
+        let rt = QueueRuntime::new(RingConfig::default())?;
+        rt.block_on(async move {
+            for _ in 0..2 {
+                // The deadline starts after this, so nothing can end before
+                // `start + limit`.
+                let start = Instant::now();
+                let host = RxeHost::connect(addr, 0, 0).await?;
+                assert_eq!(active.load(Ordering::Relaxed), 1);
+                let event = tokio::select! {
+                    event = host.ch.next_event() => event?,
+                    _ = iotgt::uring::ops::sleep(Duration::from_secs(20))? => {
+                        panic!("the host was not disconnected");
+                    }
+                };
+                assert_eq!(event.event_type(), EventType::Disconnected);
+                event.ack()?;
+                assert!(start.elapsed() >= limit, "after {:?}", start.elapsed());
+                poll_until("the slot to be freed", || {
+                    (active.load(Ordering::Relaxed) == 0).then_some(())
+                })
+                .await;
+                let end = end_rx.recv_timeout(Duration::from_secs(5));
+                let err = end.expect("the queue ended").expect_err("no Connect");
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+                drop(host);
+            }
             Ok(())
         })
     }

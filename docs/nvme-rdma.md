@@ -301,12 +301,23 @@ The first RECV is the Connect.
 A host that disconnects before its Connect ends the bootstrap through
 `stop`, and its connection slot is freed, within about a second: the CM
 thread fires `stop` without a CQE, so a 1 s timer wakes a sleeping queue
-thread. A host that sends nothing and whose disconnect never arrives,
-because it stays or is lost abruptly, is not timed out yet
-([issue #24](https://github.com/io-target/iotgt-nvme/issues/24)).
+thread.
+
+A host whose Connect has not arrived 120 s after the control thread took
+its CM request (`TargetConfig::handshake_timeout`, carried in
+`RdmaConn::connect_by`), and one more second in case the queue thread was
+late itself, is closed: its slot is freed, `run_conn` returns
+`no Connect from the host before the setup deadline`, and the target
+disconnects the cm_id. The host would not notice otherwise, and the
+listener drops its own handle only on the disconnect event. This is the
+queue thread's own deadline, as the harness's covers
+`RdmaTransport::handshake` only, which ends before the CM accept. A host
+that never completes the CM exchange loses its slot too, but the listener
+keeps its handle ([library issue #7](https://github.com/io-target/iotgt/issues/7)).
 
 An error before the CM accept, such as buffers that cannot be registered,
-rejects the request with status `NO_RSC`, as nvmet does.
+rejects the request with status `NO_RSC`, as nvmet does. The listener
+keeps its handle in this case too (library issue #7).
 
 Bootstrap is verbs only. The Connect then runs through the slot pipeline
 as the queue's first command (`claim_tag` + `submit` after
