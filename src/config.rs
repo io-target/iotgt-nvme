@@ -24,6 +24,14 @@ pub struct NvmeConfig {
     pub allow_hdgst: bool,
     /// Accept a host's data-digest request (TCP).
     pub allow_ddgst: bool,
+    /// Time limit from the accept to a complete ICReq, a TLS port's handshake
+    /// included (TCP). Past it the connection is closed.
+    ///
+    /// Shorter than `TargetConfig::handshake_timeout`, which a host has until
+    /// its Connect succeeds: a host answers at once up to here, but Linux then
+    /// sets up all its other IO queues, one after another, before it sends the
+    /// first IO Connect.
+    pub icreq_timeout: Duration,
     /// Zero-copy sends (SENDMSG_ZC) with notification-gated buffer
     /// reuse (TCP).
     pub send_zc: bool,
@@ -74,6 +82,16 @@ pub struct NvmeConfig {
 /// nvmetcli-format file ([`apply_file`]) — or [`single_memory`] in tests.
 pub type TargetConfig = iotgt::harness::TargetConfig<NvmeConfig>;
 
+/// The default [`NvmeConfig::icreq_timeout`]: what nvmet and the Linux host
+/// each give a TLS handshake.
+pub const DEFAULT_ICREQ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default `TargetConfig::handshake_timeout`, from the accept until the
+/// host's Connect has succeeded. Long enough for a host to do the TLS
+/// handshakes of all its queues first; four of them have taken 12 s in a busy
+/// VM.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// One subsystem, one memory namespace — the test/bring-up shape.
 pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
     TargetConfig {
@@ -83,10 +101,11 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
         queue_buf_bytes: iotgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024,
         control_socket: None,
         idle_teardown: Some(Duration::from_secs(30)),
-        handshake_timeout: iotgt::harness::DEFAULT_HANDSHAKE_TIMEOUT,
+        handshake_timeout: DEFAULT_CONNECT_TIMEOUT,
         proto: NvmeConfig {
             allow_hdgst: true,
             allow_ddgst: true,
+            icreq_timeout: DEFAULT_ICREQ_TIMEOUT,
             send_zc: false,
             poll: false,
             io_queue_size: 128,

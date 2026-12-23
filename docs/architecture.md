@@ -289,6 +289,21 @@ NVMe-specific part of each step:
 
 More on these steps:
 
+- **Setup.** Two limits, both counted from the accept. Past one the
+  connection is closed, its slot is free again, and the reason is logged.
+
+  | Limit | Up to | Enforced by |
+  |-------|-------|-------------|
+  | 10 s, `NvmeConfig::icreq_timeout` (TCP only) | a complete ICReq, the TLS handshake included | `TcpTransport::handshake` |
+  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | the whole Connect | TCP: the harness, by dropping `TcpTransport::handshake`. Not on RDMA yet |
+
+  Without them, 256 silent peers (the connection limit) would lock out
+  every host; no login is needed for that. The second is long because
+  Linux sets up all its IO queues, one after another, before it sends the
+  first IO Connect: with TLS, four queues have taken 12 s in a busy VM.
+  Neither limits how many slots one peer takes, nor how long a host whose
+  Connect succeeded keeps its slot. Tests: `tests/setup_deadline.rs`,
+  `tests/tls.rs`.
 - **Receive.** nvmet avoids running out of tags by allocating
   2 × sqsize commands; it does not wait. The liveness tick reads the
   queue's activity once per tick, so every submit path counts as
@@ -362,7 +377,7 @@ and everything else runs on it as on plain TCP. There is no TLS record
 layer in user space.
 
 ```text
-handshake(stream), on a TLS port        one deadline: 10 s from the accept
+handshake(stream), on a TLS port        within 10 s of the accept (icreq_timeout)
   first 8 bytes, left in the socket     tls::first
     ICReq         TLS-only port         -> close, ICReq unread (a reset)
                   TLS-or-plaintext port -> the plaintext path, as on a plain port
@@ -379,7 +394,7 @@ handshake(stream), on a TLS port        one deadline: 10 s from the accept
 | Topic | As built |
 |-------|----------|
 | First 8 bytes | `tls::first::peek` sets `SO_RCVLOWAT` to 8, waits for the socket to turn readable and reads with `MSG_PEEK`, so a short first segment costs no wakeups and the bytes stay for the ICReq exchange or for s2n. The codec module's `tls_psk::classify` says what they are. ICReq: type 0, hlen 128, plen 128. ClientHello: record type 22, version 3.x, handshake type 1. The check runs on a TLS-only port too: without it a plaintext host would wait out the deadline. Fewer than 8 bytes never fall back to plaintext |
-| Deadline | `tls::HANDSHAKE_DEADLINE`, 10 s (nvmet's `tls_handshake_timeout` and the Linux host's), counted from the accept and covering the first bytes and the handshake. One connection waiting for it holds nothing up: each handshake is its own task |
+| Deadline | none of its own: the 10 s limit up to the ICReq (§4) covers the first bytes and the TLS handshake. Past it `TcpTransport::handshake` drops the accept future, and the s2n state and the socket with it |
 | s2n-tls | one `s2n_config` per port (`tls::Acceptor`), one `s2n_connection` per accepted socket, both owned through `s2n-tls-sys` (the safe crate cannot hand s2n the fd or make the kTLS calls; it only initializes the library). Server, policy `ELBSecurityPolicy-TLS13-1-3-FIPS-PQ-2025-09` (TLS 1.3, AES-128-GCM-SHA256 and AES-256-GCM-SHA384), external PSKs only, no session tickets, self-service blinding. No certificate is ever loaded: with no PSK chosen s2n tries a certificate handshake, which fails for want of one. s2n reads and writes the fd itself; `s2n_negotiate()` is called inside `TcpStream::try_io()` and the task waits for the direction s2n was blocked in |
 | PSK selection | s2n's PSK selection callback. For each offered identity (at most 4; the Linux host offers one): `choose_psk` first, which succeeds on the second call after a HelloRetryRequest; else parse the identity, ask the store, append that PSK and choose it |
 | Identity | `NVMe<v><R\|G><hh> <hostnqn> <subsysnqn>[ <digest>]`, parsed by `tls_psk::PskIdentity`, in a codec module: pure code, built in every build, scanned by `tests/layering.rs` and fuzzed by `tests/decoder_fuzz.rs`. Versions 0 (no digest) and 1 (digest). Hash 01 is SHA-256, 02 is SHA-384. Refused: an identity over 521 bytes (the longest the format allows; checked first), other versions and hash ids, `G` identities (generated PSKs of secure concatenation, issue #7), anything that is not printable ASCII, an NQN over 223 bytes, a digest over 64, a version 1 identity without a digest and a version 0 identity with one |
@@ -594,7 +609,7 @@ meet matching target cores.
 | Fuzz | seeded decoder torture, and the same for the parsers of a TLS port's first bytes and PSK identity: no panic, and what parses prints back as offered and keeps the stated bounds (`tests/decoder_fuzz.rs`) |
 | Layering | the codec does no IO (`tests/layering.rs`) |
 | Integration | `tests/`: a Rust client on the same codec, over localhost. Malformed frames, disconnect in the middle of a write, zero-copy send, receive ring, ACLs, several ports, idle teardown |
-| TLS on the wire | `tests/tls.rs`: an in-process target with an in-memory PSK store (`testing::tls::Hooks` in `NvmeConfig.tls_hooks`, which can also replace the kTLS probe and the deadline) and s2n-tls's client, whose record layer is in user space. What is refused, the first bytes, the deadline and the handshake run on any machine. The tests that go past the handshake, those of the Connect on a TLS queue included, need the kernel's `tls` module and skip, saying so, where kTLS is not available; the Connect rules are also unit tests of `fabrics_exec` and `registry`, with a `TlsPeer` set on the dispatch context, which run everywhere. `tests/nvmet_config.rs` has the startup refusals. The keyring store has one test against a real keyring, not run by default (`cargo test --lib keyring -- --ignored`) |
+| TLS on the wire | `tests/tls.rs`: an in-process target with an in-memory PSK store (`testing::tls::Hooks` in `NvmeConfig.tls_hooks`, which can also replace the kTLS probe) and s2n-tls's client, whose record layer is in user space. What is refused, the first bytes, the deadline and the handshake run on any machine. The tests that go past the handshake, those of the Connect on a TLS queue included, need the kernel's `tls` module and skip, saying so, where kTLS is not available; the Connect rules are also unit tests of `fabrics_exec` and `registry`, with a `TlsPeer` set on the dispatch context, which run everywhere. `tests/nvmet_config.rs` has the startup refusals. The keyring store has one test against a real keyring, not run by default (`cargo test --lib keyring -- --ignored`) |
 | VM authentication | `testing/run_dhchap.sh`: kernel nvmet and iotgt with the same host keys, driven by the stock Linux host over TCP and soft-RoCE: the four (key, hash) pairs, no secret, wrong secret, the five FFDHE groups, controller authentication (right, absent, wrong and invalid controller key, as blktests nvme/044), and re-authentication through sysfs: the same key, a rotated key, and blktests nvme/045's changes of hash, group, key and controller key, made with configfs on nvmet and `SET_HOST_DHCHAP` on iotgt. It compares `nvme connect`'s status, the controller, and the host's `qid 0:` kernel log lines, per re-authentication step. `tests/auth.rs` pins the wire behavior, `tests/auth_pool_blocked.rs` what a host sees while the offload pool is busy (a binary of its own: it blocks the process's pool), and `tests/dhchap_kat.rs` known answers captured from nvmet |
 | VM TLS | `testing/run_tls.sh`: kernel nvmet and iotgt with the same PSKs, in one guest, driven by the stock Linux host (nvme-cli, `nvme-tcp`, a `tlshd` started in the guest). iotgt is the release binary with a config file and `--tls-keyring`, in a network namespace and a session keyring of its own. TLS-only port: a SHA-256 and a SHA-384 PSK, plain `--tls` with the key found in `.nvme`, an unknown identity, a wrong key, a plaintext host, and a host with a DH-HMAC-CHAP key over TLS. TLS-or-plaintext port: a TLS and a plaintext host, and the keyed host in plaintext with and without its secret. `nvme discover` in the three port modes. It compares `nvme connect`'s status, options and message, the controller and its TLS sysfs attributes, the namespace, `fio --verify` and the host's kernel log lines, and fails on a difference. Two cases differ on purpose and each side is asserted: a host with another host's PSK (nvmet serves it, iotgt refuses the Connect), and a 4-byte first segment on a TLS-or-plaintext port (nvmet waits and serves plaintext, iotgt closes at the deadline). Also: iotgt as an ordinary user with a keyring of its own; the root target finding `.nvme` in `/proc/keys`; the startup refusal for a missing keyring; and the test binary of `tests/tls.rs` run in the guest, where no kTLS test may skip. The last step searches every recorded file and the kernel log for the key material |
 | VM interop (primary) | `testing/run_interop.sh`: a virtme-ng guest runs `nvme discover` / `connect` / `id-*`, fio with `--verify=crc32c`, and disconnect, against `10.0.2.2:14420` (not 4420, which is often taken), for each digest mode and queue count. See [`testing/README.md`](../testing/README.md) |

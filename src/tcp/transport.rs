@@ -29,16 +29,12 @@ use crate::tcp::{CONNECT_DISABLE_SQFLOW, sqsize_cap};
 /// on a plain port, and an ICReq on a TLS-or-plaintext port). An error
 /// closes the connection, with no plaintext answer.
 #[cfg(feature = "tls")]
-async fn start_tls(
-    stream: &tokio::net::TcpStream,
-    port: &NvmePort,
-    accepted: tokio::time::Instant,
-) -> io::Result<Option<TlsPeer>> {
+async fn start_tls(stream: &tokio::net::TcpStream, port: &NvmePort) -> io::Result<Option<TlsPeer>> {
     // `build_port` gives every TLS port its acceptor, and no other
     // port one: a port without it is a plain port.
     debug_assert_eq!(port.tls.is_some(), port.tls_mode().is_tls());
     match &port.tls {
-        Some(acceptor) => acceptor.accept(stream, accepted).await,
+        Some(acceptor) => acceptor.accept(stream).await,
         None => Ok(None),
     }
 }
@@ -51,7 +47,6 @@ async fn start_tls(
 async fn start_tls(
     _stream: &tokio::net::TcpStream,
     port: &NvmePort,
-    _accepted: tokio::time::Instant,
 ) -> io::Result<Option<TlsPeer>> {
     if port.tls_mode().is_tls() {
         return Err(io::Error::new(
@@ -124,27 +119,40 @@ impl Transport for TcpTransport {
         port: Arc<NvmePort>,
         permit: ConnPermit,
     ) -> io::Result<(Route, Self::Conn)> {
-        // The TLS deadline counts from the accept; this task was
-        // spawned right after it.
-        let accepted = tokio::time::Instant::now();
+        // Two limits, both from the accept: `icreq_timeout` for the TLS
+        // handshake and the ICReq, below, and `cfg.handshake_timeout` for the
+        // Connect too, where the harness drops this future. The
+        // stream and the permit stay owned here, so both go with it.
         let (mut stream, _peer) = raw;
         stream.set_nodelay(true)?;
-        let tls = start_tls(&stream, &port, accepted).await?;
+        let limit = cfg.proto.icreq_timeout;
+        let (tls, negotiated) = tokio::time::timeout(limit, async {
+            let tls = start_tls(&stream, &port).await?;
+            let negotiated = accept_handshake(
+                &mut stream,
+                cfg.proto.allow_hdgst,
+                cfg.proto.allow_ddgst,
+                crate::tcp::MAX_H2C_DATA,
+            )
+            .await
+            // On a TLS connection an EIO of this read or the next is named.
+            .map_err(|err| setup_error(tls.is_some(), err))?;
+            io::Result::Ok((tls, negotiated))
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no complete ICReq within {limit:?}"),
+            )
+        })??;
         // kTLS refuses zero-copy sends: a TLS connection uses plain
         // sends even under `--send-zc`, which the plaintext connections
         // of the same port keep.
         let send_zc = cfg.proto.send_zc && tls.is_none();
-        // On a TLS connection an EIO of either read is named.
-        let named = |err| setup_error(tls.is_some(), err);
-        let negotiated = accept_handshake(
-            &mut stream,
-            cfg.proto.allow_hdgst,
-            cfg.proto.allow_ddgst,
-            crate::tcp::MAX_H2C_DATA,
-        )
-        .await
-        .map_err(named)?;
-        let first = read_connect(&mut stream, negotiated).await.map_err(named)?;
+        let first = read_connect(&mut stream, negotiated)
+            .await
+            .map_err(|err| setup_error(tls.is_some(), err))?;
         let connect = first.connect();
         let qid = connect.qid.get();
         let entries = connect.sqsize.get() as u32 + 1;

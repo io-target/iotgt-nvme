@@ -8,8 +8,9 @@
 //! [`PskStore`] ([`psk`]; the kernel keyring in [`keyring`]). The
 //! record layer then goes to the kernel ([`ktls`]), and the ICReq
 //! exchange, the Connect and the queue thread run on the socket as on
-//! plain TCP. One deadline, counted from the accept, covers the first
-//! bytes and the handshake.
+//! plain TCP. The limit up to the ICReq (`NvmeConfig::icreq_timeout`)
+//! covers this path: `TcpTransport::handshake` drops
+//! [`Acceptor::accept`] wherever it waits.
 //!
 //! The parsers of what the peer sends before it has shown a key, the
 //! first bytes and the PSK identity, are the codec module
@@ -24,10 +25,8 @@ use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::time::Instant;
 
 use crate::config::NvmeConfig;
 use crate::dispatch::TlsPeer;
@@ -41,11 +40,6 @@ pub mod psk;
 mod s2n;
 
 use psk::PskStore;
-
-/// How long a connection on a TLS port has, from the accept, to send
-/// its first 8 bytes and finish the TLS handshake. It is the default
-/// of nvmet's `tls_handshake_timeout` and of the Linux host's.
-pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Test hooks of a TLS port ([`NvmeConfig::tls_hooks`]): each one set
 /// replaces a piece of the environment that a test cannot have or
@@ -62,8 +56,6 @@ pub struct Hooks {
     /// The PSK store, in place of the `--tls-keyring` keyring. With it
     /// neither the key type nor a keyring is looked for.
     pub psk_store: Option<Arc<dyn PskStore>>,
-    /// The deadline, in place of [`HANDSHAKE_DEADLINE`].
-    pub deadline: Option<Duration>,
 }
 
 impl fmt::Debug for Hooks {
@@ -72,27 +64,24 @@ impl fmt::Debug for Hooks {
             .field("ktls_probe", &self.ktls_probe.is_some())
             .field("psk_type_probe", &self.psk_type_probe.is_some())
             .field("psk_store", &self.psk_store.is_some())
-            .field("deadline", &self.deadline)
             .finish()
     }
 }
 
 /// The TLS state of a TLS port, in the port model
 /// ([`NvmePort`](crate::target::NvmePort)): the s2n configuration, the
-/// PSK store, the port's mode and the deadline. Built once, in the
-/// process that serves the port ([`Acceptor::new`]).
+/// PSK store and the port's mode. Built once, in the process that
+/// serves the port ([`Acceptor::new`]).
 pub struct Acceptor {
     config: s2n::Config,
     store: Arc<dyn PskStore>,
     mode: TlsMode,
-    deadline: Duration,
 }
 
 impl fmt::Debug for Acceptor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Acceptor")
             .field("mode", &self.mode)
-            .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
 }
@@ -199,55 +188,40 @@ impl Acceptor {
             config: s2n::Config::new()?,
             store,
             mode: cfg.tls,
-            deadline: hooks.deadline.unwrap_or(HANDSHAKE_DEADLINE),
         })
     }
 
-    /// Serve the start of a connection accepted at `accepted` on the
-    /// port.
+    /// Serve the start of a connection accepted on the port. Safe to
+    /// drop at any await point: the TLS state goes with the future.
     ///
     /// `Ok(None)`: an ICReq on a port that also takes plaintext; the
     /// bytes are still in the socket. `Ok(Some(..))`: a TLS handshake
     /// completed and the socket now does kTLS in both directions.
     /// `Err`: the caller closes the connection by dropping the stream;
     /// nothing was sent beyond the TLS handshake itself.
-    pub(crate) async fn accept(
-        &self,
-        stream: &TcpStream,
-        accepted: Instant,
-    ) -> io::Result<Option<TlsPeer>> {
-        let mode = self.mode;
-        let handshake = async {
-            match first::peek(stream).await? {
-                FirstBytes::Icreq if mode == TlsMode::TlsOrPlain => Ok(None),
-                // Left unread, so the close is a reset, as nvmet's is.
-                FirstBytes::Icreq => Err(io::Error::new(
+    pub(crate) async fn accept(&self, stream: &TcpStream) -> io::Result<Option<TlsPeer>> {
+        let conn = match first::peek(stream).await? {
+            FirstBytes::Icreq if self.mode == TlsMode::TlsOrPlain => return Ok(None),
+            // Left unread, so the close is a reset, as nvmet's is.
+            FirstBytes::Icreq => {
+                return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "a plaintext ICReq on a TLS-only port (treq 'required')",
-                )),
-                // nvmet resets such a client too; the TLS library
-                // would wait out the deadline on it.
-                FirstBytes::Other => Err(io::Error::new(
+                ));
+            }
+            // nvmet resets such a client too; the TLS library
+            // would wait out the deadline on it.
+            FirstBytes::Other => {
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "the first bytes are neither a TLS ClientHello nor an ICReq",
-                )),
-                FirstBytes::ClientHello => {
-                    let mut conn =
-                        s2n::Connection::new(&self.config, Arc::clone(&self.store), stream)?;
-                    conn.negotiate(stream).await?;
-                    Ok(Some(conn))
-                }
+                ));
             }
-        };
-        let Ok(handshake) = tokio::time::timeout_at(accepted + self.deadline, handshake).await
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("no TLS handshake within {:?} of the accept", self.deadline),
-            ));
-        };
-        let Some(conn) = handshake? else {
-            return Ok(None);
+            FirstBytes::ClientHello => {
+                let mut conn = s2n::Connection::new(&self.config, Arc::clone(&self.store), stream)?;
+                conn.negotiate(stream).await?;
+                conn
+            }
         };
         let identity = conn.identity()?;
         // Only an identity that parsed was given a PSK.
