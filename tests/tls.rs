@@ -426,8 +426,9 @@ fn a_wrong_key_is_refused() {
 }
 
 /// Identities the target does not serve are refused even when the
-/// store has a key under them: generated PSKs (secure concatenation),
-/// unknown versions and hash ids, and what is not an NVMe identity.
+/// store has a key under them: a generated identity (secure
+/// concatenation), whose PSK is never the store's, unknown versions and
+/// hash ids, and what is not an NVMe identity.
 #[test]
 fn identities_that_are_not_served_are_refused_whatever_the_store_holds() {
     let store = store();
@@ -853,4 +854,243 @@ fn an_io_queue_whose_tls_state_differs_from_the_admin_queues_is_refused() {
         io.connect_io(1, cntlid, 1).status.get() >> 1,
         status::SUCCESS
     );
+}
+
+// ---- secure channel concatenation (issue #7) ----------------------------
+
+use iotgt_nvme::dhchap::{ConcatPsk, HashId};
+use iotgt_nvme::ffdhe::DhGroup;
+
+/// A TLS-or-plaintext port whose subsystem admits only [`HOSTNQN`],
+/// which has a DH-HMAC-CHAP key with `hash` and `group`: the port of
+/// `nvme connect --concat`. The retained PSKs are `store`'s.
+fn concat_target(hash: HashId, group: DhGroup, store: &Arc<MemoryPskStore>) -> SocketAddr {
+    target_with(TlsMode::TlsOrPlain, store, |c| {
+        let subsys = &mut c.proto.subsystems[0];
+        subsys.allow_any_host = false;
+        subsys.allowed_hosts = vec![HOSTNQN.to_owned()];
+        let mut auth = iotgt_nvme::dhchap::HostAuth::new(common::KEY_XX00, hash).expect("test key");
+        auth.dhgroup = group;
+        c.proto.hosts = Arc::new(iotgt_nvme::subsystem::HostTable::new(
+            [(HOSTNQN.to_owned(), Arc::new(auth))].into(),
+        ));
+    })
+}
+
+/// The first half of `nvme connect --concat`: a plaintext admin queue
+/// that is asked to authenticate, and the exchange that generates a TLS
+/// PSK. The host then drops that queue, as here.
+fn generate_psk(addr: SocketAddr) -> ConcatPsk {
+    let mut admin = Client::handshake(addr, false, false);
+    let cqe = admin.connect_admin(NQN, 60_000, 1);
+    cntlid_of(&cqe);
+    assert_ne!(cqe.result.get() & iotgt_nvme::fabrics::CONNECT_ATR, 0);
+    admin
+        .concat_exchange(common::KEY_XX00, 7, common::NEWTLSPSK)
+        .expect("the exchange succeeds")
+        .expect("a PSK")
+}
+
+/// What the host offers at the TLS handshake for a generated PSK.
+fn generated(psk: &ConcatPsk) -> ClientPsk<'_> {
+    ClientPsk {
+        identity: &psk.identity,
+        key: &psk.key,
+        hash: if psk.identity.starts_with("NVMe1G02 ") {
+            Hash::Sha384
+        } else {
+            Hash::Sha256
+        },
+    }
+}
+
+/// `nvme connect --concat` to a port without TLS: the exchange
+/// succeeds, as against nvmet, which asks no port whether it does TLS,
+/// and the host's handshake then ends in a plain close.
+#[test]
+fn concatenation_on_a_plaintext_port_fails_at_the_tls_handshake() {
+    let addr = target_with(TlsMode::Plain, &store(), |c| {
+        let subsys = &mut c.proto.subsystems[0];
+        subsys.allow_any_host = false;
+        subsys.allowed_hosts = vec![HOSTNQN.to_owned()];
+        let mut auth =
+            iotgt_nvme::dhchap::HostAuth::new(common::KEY_XX00, HashId::Sha256).expect("test key");
+        auth.dhgroup = DhGroup::Ffdhe2048;
+        c.proto.hosts = Arc::new(iotgt_nvme::subsystem::HostTable::new(
+            [(HOSTNQN.to_owned(), Arc::new(auth))].into(),
+        ));
+    });
+    let psk = generate_psk(addr);
+    refused(addr, generated(&psk));
+}
+
+/// The PSK that a concatenation exchange generated is served at the TLS
+/// handshake that offers its `NVMe1G` identity, with the cipher suite of
+/// the exchange's hash, and only with the right key.
+#[test]
+fn a_generated_psk_is_served_at_the_tls_handshake() {
+    for (hash, group, suite) in [
+        (HashId::Sha256, DhGroup::Ffdhe2048, "TLS_AES_128_GCM_SHA256"),
+        (HashId::Sha384, DhGroup::Ffdhe3072, "TLS_AES_256_GCM_SHA384"),
+    ] {
+        let addr = concat_target(hash, group, &store());
+        let psk = generate_psk(addr);
+        let tls = TlsStream::connect(addr, generated(&psk), POLICY).expect("generated PSK");
+        assert_eq!(tls.cipher_suite(), suite);
+        // The same identity with another key.
+        let wrong = vec![0x5b; psk.key.len()];
+        let mut offered = generated(&psk);
+        offered.key = &wrong;
+        refused(addr, offered);
+        // The host may connect again with it: every queue of the
+        // controller does.
+        TlsStream::connect(addr, generated(&psk), POLICY).expect("generated PSK, again");
+    }
+}
+
+/// A generated identity is looked up in the target's own table only:
+/// one that no exchange generated is refused, also when the PSK store
+/// (the keyring) holds a key under it, as it does on a machine whose
+/// kernel is the host too.
+#[test]
+fn a_generated_identity_is_not_looked_up_in_the_psk_store() {
+    let store = store();
+    let addr = concat_target(HashId::Sha256, DhGroup::Ffdhe2048, &store);
+    // A real generated identity and key, of another target.
+    let other = generate_psk(concat_target(
+        HashId::Sha256,
+        DhGroup::Ffdhe2048,
+        &self::store(),
+    ));
+    store.insert(&other.identity, &other.key);
+    refused(addr, generated(&other));
+    // This target's own is served.
+    let psk = generate_psk(addr);
+    TlsStream::connect(addr, generated(&psk), POLICY).expect("generated PSK");
+}
+
+/// The second half of `nvme connect --concat`: the host connects the
+/// admin queue again over TLS with the generated PSK, is not asked to
+/// authenticate (no ATR), and its IO queues use the same PSK.
+#[test]
+fn a_host_connects_over_tls_with_its_generated_psk_and_does_io() {
+    if !ktls("a_host_connects_over_tls_with_its_generated_psk_and_does_io") {
+        return;
+    }
+    for (hash, group) in [
+        (HashId::Sha256, DhGroup::Ffdhe2048),
+        (HashId::Sha384, DhGroup::Ffdhe3072),
+    ] {
+        let addr = concat_target(hash, group, &store());
+        let psk = generate_psk(addr);
+        let mut admin = tls_client(addr, generated(&psk), POLICY);
+        let cqe = admin.connect_admin(NQN, 60_000, 1);
+        let cntlid = cntlid_of(&cqe);
+        let atr = iotgt_nvme::fabrics::CONNECT_ATR;
+        assert_eq!(cqe.result.get() & atr, 0, "no ATR on the TLS queue");
+        let mut io = tls_client(addr, generated(&psk), POLICY);
+        assert_eq!(
+            io.connect_io(1, cntlid, 1).status.get() >> 1,
+            status::SUCCESS
+        );
+        admin.enable_controller(2);
+        assert_eq!(admin.keep_alive(3), status::SUCCESS);
+        write_read_verify(&mut io, 10, 0, 4096, 1);
+        write_read_verify(&mut io, 20, 64, BIG, 2);
+    }
+}
+
+/// A generated PSK belongs to its host: the Connect on the TLS queue
+/// must name the host NQN of the identity, as with a retained PSK.
+#[test]
+fn a_generated_psk_does_not_serve_another_host() {
+    if !ktls("a_generated_psk_does_not_serve_another_host") {
+        return;
+    }
+    let addr = concat_target(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let psk = generate_psk(addr);
+    let mut admin = tls_client(addr, generated(&psk), POLICY);
+    let cqe = admin.connect_admin_as(OTHER_HOST, 1);
+    assert_eq!(cqe.status.get() >> 1, INVALID_HOST);
+}
+
+/// A TLS admin queue of a keyed host that connected with `psk`.
+fn tls_admin(addr: SocketAddr, psk: &ConcatPsk) -> Client {
+    let mut admin = tls_client(addr, generated(psk), POLICY);
+    cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    admin
+}
+
+/// On a TLS queue the host holds a PSK: it asks for its replacement
+/// (REPLACETLSPSK), which the Linux host does on a write to
+/// `tls_configured_key`. Connect started no session there; the
+/// Negotiate does. The new PSK replaces the queue's own in the table, and
+/// the next one on the same queue replaces that.
+#[test]
+fn replacetlspsk_on_a_tls_queue_replaces_the_generated_psk() {
+    if !ktls("replacetlspsk_on_a_tls_queue_replaces_the_generated_psk") {
+        return;
+    }
+    let addr = concat_target(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let old = generate_psk(addr);
+
+    // A new PSK is not what a TLS queue may ask for: CONCAT_MISMATCH,
+    // and the failed exchange ends the controller.
+    let mut admin = tls_admin(addr, &old);
+    let mismatch = admin.concat_exchange(common::KEY_XX00, 7, common::NEWTLSPSK);
+    assert_eq!(
+        mismatch.err(),
+        Some(iotgt_nvme::auth::reason::CONCAT_MISMATCH)
+    );
+
+    // The replacement: the controller stays usable throughout.
+    let mut admin = tls_admin(addr, &old);
+    admin.enable_controller(2);
+    let new = admin
+        .concat_exchange(common::KEY_XX00, 8, common::REPLACETLSPSK)
+        .expect("the exchange succeeds")
+        .expect("a PSK");
+    assert_ne!(new.identity, old.identity);
+    assert_eq!(admin.keep_alive(3), status::SUCCESS);
+    // The old PSK is gone, the new one is served.
+    refused(addr, generated(&old));
+    let mut again = tls_admin(addr, &new);
+    again.enable_controller(2);
+    assert_eq!(again.keep_alive(3), status::SUCCESS);
+
+    // A second replacement on the queue: only its PSK is served then.
+    let newest = admin
+        .concat_exchange(common::KEY_XX00, 9, common::REPLACETLSPSK)
+        .expect("the exchange succeeds")
+        .expect("a PSK");
+    refused(addr, generated(&old));
+    refused(addr, generated(&new));
+    TlsStream::connect(addr, generated(&newest), POLICY).expect("the newest PSK");
+}
+
+/// A host re-authenticates on a TLS queue without asking for a PSK (a
+/// sysfs `dhchap_secret` write on the Linux host): the exchange runs, as
+/// against nvmet, and the generated PSK stays.
+#[test]
+fn a_keyed_host_reauthenticates_on_a_tls_queue() {
+    if !ktls("a_keyed_host_reauthenticates_on_a_tls_queue") {
+        return;
+    }
+    let addr = concat_target(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let psk = generate_psk(addr);
+    let mut admin = tls_admin(addr, &psk);
+    admin.enable_controller(2);
+    admin.authenticate(common::KEY_XX00, 9);
+    assert_eq!(admin.keep_alive(3), status::SUCCESS);
+    TlsStream::connect(addr, generated(&psk), POLICY).expect("the PSK is still served");
+    // Without a Negotiate there is still no session: any other AUTH
+    // command on a TLS queue is refused, and changes nothing.
+    let mut admin = tls_admin(addr, &psk);
+    admin.enable_controller(2);
+    let invalid = status::INVALID_FIELD | status::DNR;
+    let (cqe, _) = admin.auth_receive(4096, 3);
+    assert_eq!(cqe.status.get() >> 1, invalid);
+    let cqe = admin.auth_send(&common::success2_msg(7), 4);
+    assert_eq!(cqe.status.get() >> 1, invalid);
+    assert_eq!(admin.keep_alive(5), status::SUCCESS);
 }

@@ -32,6 +32,19 @@
 //! or it failed) is dropped. The pool queues a job it has no free thread
 //! for and never refuses one, and a queue that closes drops its job
 //! ([`await_job`]). The NULL group never awaits.
+//!
+//! Secure channel concatenation (issue #7, `nvme connect --concat`): a
+//! Negotiate whose SC_C asks for a TLS PSK runs the exchange in an FFDHE
+//! group, and the Reply derives the PSK from the session key and the two
+//! challenges ([`dhchap::concat_psk`]). Once the exchange has
+//! authenticated the host, the PSK goes into the port's table
+//! ([`crate::concat::GeneratedPsks`]), where the TLS handshake of the
+//! host's next connection finds it. The rules are nvmet's
+//! (`nvmet_auth_negotiate`, `nvmet_auth_reply`): NEWTLSPSK on a plaintext
+//! queue, REPLACETLSPSK on a TLS queue, never the NULL group, and a
+//! Reply that carries C2. Connect asks no host to authenticate on a TLS
+//! queue, so such a queue has no session until its host sends a
+//! Negotiate ([`session_for_negotiate`]).
 
 use std::fmt;
 use std::io;
@@ -46,9 +59,9 @@ use zeroize::Zeroizing;
 use crate::ADMIN_DATA_MAX;
 use crate::auth::{
     self, ChallengeHeader, Failure, MsgPrefix, Negotiate, ReplyHeader, Success1Header, auth_id,
-    auth_type, reason,
+    auth_type, reason, sc_c,
 };
-use crate::dhchap::{self, HashId, HostAuth, Transcript};
+use crate::dhchap::{self, ConcatPsk, HashId, HostAuth, Transcript};
 use crate::dispatch::{AdminState, ConnCtx, Outcome, Role};
 use crate::fabrics::AuthCommand;
 use crate::fabrics_exec::nqn_str;
@@ -110,8 +123,15 @@ pub(crate) struct Session {
     failed: bool,
     /// Where the exchange stands.
     step: Step,
+    /// The admin queue is a TLS connection. Such a session starts at the
+    /// queue's first Negotiate, with the host already authenticated by
+    /// its PSK ([`Session::on_tls`]).
+    tls: bool,
     /// The last Negotiate's transaction id, echoed in every answer.
     t_id: u16,
+    /// The last accepted Negotiate's SC_C: [`sc_c::NOSC`], or the kind of
+    /// TLS PSK the exchange generates. R1 and R2 cover it.
+    sc_c: u8,
     /// The hash the last Negotiate settled on.
     hash: HashId,
     /// The DH group the last Negotiate settled on.
@@ -133,6 +153,12 @@ pub(crate) struct Session {
     /// accepted Reply leads to. Not one of the exchange's values: it
     /// outlives Success1, which clears those.
     success2_due: bool,
+    /// The TLS PSK the last accepted Reply derived, in an exchange that
+    /// asked for one, until [`Session::take_psk`] hands it out.
+    generated: Option<ConcatPsk>,
+    /// On a TLS queue, the identity of the last PSK that its exchanges
+    /// stored in the port's table: the one the next exchange replaces.
+    stored: Option<String>,
     /// The number of the last DH job started (see [`Step::Busy`]).
     jobs: u32,
     /// The reason code the next Failure1 carries.
@@ -148,15 +174,17 @@ pub(crate) struct Session {
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // C1 is not secret but stays out of logs, like R1. The key pair
-        // and Ca2 are secret.
+        // C1 is not secret but stays out of logs, like R1. The key pair,
+        // Ca2 and a generated PSK are secret.
         f.debug_struct("Session")
             .field("host", &self.host)
             .field("authenticated", &self.authenticated)
             .field("failed", &self.failed)
             .field("success2_due", &self.success2_due)
             .field("step", &self.step)
+            .field("tls", &self.tls)
             .field("t_id", &self.t_id)
+            .field("sc_c", &self.sc_c)
             .field("hash", &self.hash)
             .field("group", &self.group)
             .field("reason", &self.reason)
@@ -170,6 +198,10 @@ struct Reply<'m> {
     response: &'m [u8],
     /// The host's DH value; empty in the NULL group.
     dh_value: &'m [u8],
+    /// C2, `hl` bytes: random when `cvalid` is set.
+    c2: &'m [u8],
+    /// The Reply says that C2 is valid.
+    cvalid: bool,
     /// S2 and C2, when `cvalid` is set and S2 is not 0: the host asks the
     /// controller to authenticate too. With S2 = 0, C2 is not a challenge
     /// (nvmet drops it), and the exchange is one-way.
@@ -218,7 +250,9 @@ impl Session {
             authenticated: false,
             failed: false,
             step: Step::Negotiate,
+            tls: false,
             t_id: 0,
+            sc_c: sc_c::NOSC,
             hash,
             group,
             seqnum: 0,
@@ -226,9 +260,46 @@ impl Session {
             dh: None,
             host_challenge: None,
             success2_due: false,
+            generated: None,
+            stored: None,
             jobs: 0,
             reason: reason::FAILED,
             deadline: Some(now + timeout),
+        }
+    }
+
+    /// A session for a host on a TLS admin queue that sends a Negotiate.
+    /// Its PSK has authenticated the host, so the controller stays usable
+    /// during the exchange, as in a re-authentication, and no deadline
+    /// runs until an AUTH_SEND arms one.
+    fn on_tls(host: Arc<HostAuth>) -> Session {
+        let now = Instant::now();
+        Session {
+            authenticated: true,
+            tls: true,
+            deadline: None,
+            ..Session::new(host, now, Duration::ZERO)
+        }
+    }
+
+    /// The exchange under way asked for a TLS PSK (secure channel
+    /// concatenation).
+    fn concat(&self) -> bool {
+        self.sc_c != sc_c::NOSC
+    }
+
+    /// The TLS PSK of the exchange, once it has authenticated the host:
+    /// after the Reply of a host that did not challenge the controller
+    /// (S2 = 0, as the Linux host sends it), else after its Success2.
+    /// Handed out once; the caller stores it in the port's table.
+    fn take_psk(&mut self) -> Option<ConcatPsk> {
+        let authenticated = !self.failed
+            && !self.success2_due
+            && matches!(self.step, Step::Success1 | Step::Success2);
+        if authenticated {
+            self.generated.take()
+        } else {
+            None
         }
     }
 
@@ -275,12 +346,13 @@ impl Session {
         self.step == Step::Busy(job)
     }
 
-    /// Forgets the exchange's values: C1, the key pair, and the host's
-    /// challenge with its Ca2.
+    /// Forgets the exchange's values: C1, the key pair, the host's
+    /// challenge with its Ca2, and a generated PSK not handed out.
     fn clear_exchange(&mut self) {
         self.challenge.clear();
         self.dh = None;
         self.host_challenge = None;
+        self.generated = None;
     }
 
     /// Takes one AUTH_SEND message. A Reply in an FFDHE group that passes
@@ -315,9 +387,10 @@ impl Session {
                 self.clear_exchange();
                 self.reload(current);
                 match self.negotiate(msg) {
-                    Ok((hash, group)) => {
+                    Ok((hash, group, sc_c)) => {
                         self.hash = hash;
                         self.group = group;
+                        self.sc_c = sc_c;
                         self.step = Step::Challenge;
                     }
                     Err(code) => self.refuse(cntlid, code, "negotiate refused"),
@@ -378,12 +451,27 @@ impl Session {
     }
 
     /// Checks a Negotiate in nvmet's order; the hash and DH group it
-    /// settles on, or the failure reason.
-    fn negotiate(&self, msg: &[u8]) -> Result<(HashId, DhGroup), u8> {
+    /// settles on with its SC_C, or the failure reason.
+    ///
+    /// Secure channel concatenation (a non-zero SC_C) needs a build that
+    /// does TLS, as nvmet needs `CONFIG_NVME_TARGET_TCP_TLS`. A host
+    /// without a TLS PSK asks for a new one on a plaintext queue, a host
+    /// with one for its replacement on a TLS queue; any other SC_C is a
+    /// mismatch. So is the NULL group, which gives no session key to
+    /// derive a PSK from; that check comes after the group's, as in
+    /// nvmet.
+    fn negotiate(&self, msg: &[u8]) -> Result<(HashId, DhGroup, u8), u8> {
         let (neg, _) = Negotiate::ref_from_prefix(msg).map_err(|_| reason::INCORRECT_PAYLOAD)?;
-        // No secure channel concatenation (issue #7).
-        if neg.sc_c != 0 {
-            return Err(reason::CONCAT_MISMATCH);
+        let concat = neg.sc_c != sc_c::NOSC;
+        if concat {
+            let allowed = match neg.sc_c {
+                sc_c::NEWTLSPSK => !self.tls,
+                sc_c::REPLACETLSPSK => self.tls,
+                _ => false,
+            };
+            if !cfg!(feature = "tls") || !allowed {
+                return Err(reason::CONCAT_MISMATCH);
+            }
         }
         if neg.napd != 1 {
             return Err(reason::HASH_UNUSABLE);
@@ -410,7 +498,10 @@ impl Session {
         if !desc.dh_ids().contains(&group.id()) {
             return Err(reason::DHGROUP_UNUSABLE);
         }
-        Ok((hash, group))
+        if concat && group == DhGroup::Null {
+            return Err(reason::CONCAT_MISMATCH);
+        }
+        Ok((hash, group, neg.sc_c))
     }
 
     /// The checks of a Reply whose t_id matched that need no DH work, in
@@ -440,15 +531,20 @@ impl Session {
             .split_at_checked(hl)
             .ok_or(reason::INCORRECT_PAYLOAD)?;
         let s2 = hdr.seqnum.get();
+        // Any non-zero value, as nvmet reads it.
+        let cvalid = hdr.cvalid != 0;
         Ok(Reply {
             response,
             dh_value,
-            host_challenge: (hdr.cvalid == 1 && s2 != 0).then_some((s2, c2)),
+            c2,
+            cvalid,
+            host_challenge: (cvalid && s2 != 0).then_some((s2, c2)),
         })
     }
 
     /// The rest of a Reply's checks, given Ca1 (C1 in the NULL group): the
-    /// response, then a host challenge without a controller key.
+    /// response, then a concatenation Reply without C2, then a host
+    /// challenge without a controller key.
     fn check_response(
         &self,
         reply: &Reply<'_>,
@@ -460,17 +556,20 @@ impl Session {
             challenge: ca1,
             seqnum: self.seqnum,
             t_id: self.t_id,
-            // A Negotiate with any other sc_c was refused.
-            sc_c: 0,
+            sc_c: self.sc_c,
             hostnqn,
             subsysnqn,
         };
-        // Connect only starts a session for a host with a key.
+        // A session only starts for a host with a key.
         let Some(host_key) = &self.host.key else {
             return Err(reason::FAILED);
         };
         let key = dhchap::transform_key(host_key, hostnqn);
         if !dhchap::verify_host_response(self.hash, &key, &transcript, reply.response) {
+            return Err(reason::FAILED);
+        }
+        // The generated PSK covers C2 (nvmet: "invalid challenge").
+        if self.concat() && !reply.cvalid {
             return Err(reason::FAILED);
         }
         // A host challenge asks the controller to authenticate too, which
@@ -548,6 +647,20 @@ impl Session {
                     .host_challenge
                     .map(|(s2, c2)| (s2, dhchap::augmented_challenge(self.hash, &ks, c2)))
             });
+        if verdict.is_ok() && self.concat() {
+            // From Ks and the challenges as sent, C1 and C2.
+            let c1 = &self.challenge;
+            self.generated = dhchap::concat_psk(self.hash, &ks, c1, reply.c2, hostnqn, subsysnqn);
+            if self.generated.is_none() {
+                // As nvmet: the exchange goes on, and the host finds out
+                // when it derives its own.
+                warn!(
+                    cntlid,
+                    hash = self.hash.name(),
+                    "secure concatenation: no TLS PSK is defined for this hash, none generated"
+                );
+            }
+        }
         self.conclude_reply(cntlid, verdict);
         Ok(())
     }
@@ -655,8 +768,11 @@ impl Session {
                     msg.extend_from_slice(r2);
                 }
                 // Ca2 goes with the rest of the exchange's values. A
-                // Success2 still due keeps the deadline.
+                // Success2 still due keeps the deadline, and a generated
+                // PSK that waits for it.
+                let waiting = self.generated.take().filter(|_| self.success2_due);
                 self.clear_exchange();
+                self.generated = waiting;
                 if !self.success2_due {
                     self.deadline = None;
                 }
@@ -709,8 +825,7 @@ impl Session {
             challenge: ca2,
             seqnum: s2,
             t_id: self.t_id,
-            // A Negotiate with any other sc_c was refused.
-            sc_c: 0,
+            sc_c: self.sc_c,
             hostnqn,
             subsysnqn,
         };
@@ -829,9 +944,6 @@ async fn take_host_message<B: Backend>(
     if tl < size_of::<Failure>() || tl > ADMIN_DATA_MAX {
         return Err(INVALID);
     }
-    if admin.auth.borrow().is_none() {
-        return Err(INVALID);
-    }
     // The transport gathered the host data into the slot before dispatch.
     let mut msg = Vec::with_capacity(tl);
     slot.data()
@@ -845,12 +957,16 @@ async fn take_host_message<B: Backend>(
     let current = ctx.port.hosts.get(hostnqn);
     let job = {
         let mut auth = admin.auth.borrow_mut();
+        if auth.is_none() {
+            *auth = session_for_negotiate(ctx, admin, &msg, current.clone()).map(Box::new);
+        }
         let session = auth.as_mut().ok_or(INVALID)?;
         let was_pending = session.pending();
         let job = session.accept(cntlid, &msg, hostnqn, subsysnqn, current);
         if job.is_none() {
             session.arm(Instant::now(), auth_timeout(admin));
             mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
+            store_psk(ctx, cntlid, session);
         }
         job
     };
@@ -874,7 +990,63 @@ async fn take_host_message<B: Backend>(
     let done = session.finish_reply(cntlid, secret, &reply, hostnqn, subsysnqn);
     session.arm(Instant::now(), auth_timeout(admin));
     mirror_gate(&ctx.registry, cntlid, was_pending, session.pending());
+    store_psk(ctx, cntlid, session);
     done
+}
+
+/// A session for an admin queue that has none, when `msg` is a Negotiate
+/// and Connect would have started one but for TLS: nvmet loads the host's
+/// key at a Negotiate on a TLS queue too (`nvmet_setup_auth` with
+/// `reset`), which a host with a generated PSK sends to replace it. As
+/// at Connect, that is a host with a key at a subsystem that checks its
+/// access list. Every other AUTH_SEND without a session stays refused.
+fn session_for_negotiate<B: Backend>(
+    ctx: &ConnCtx<B>,
+    admin: &AdminState<B>,
+    msg: &[u8],
+    current: Option<Arc<HostAuth>>,
+) -> Option<Session> {
+    ctx.tls_peer()?;
+    let (prefix, _) = MsgPrefix::ref_from_prefix(msg).ok()?;
+    if (prefix.auth_type, prefix.auth_id) != (auth_type::COMMON, auth_id::NEGOTIATE) {
+        return None;
+    }
+    let asks = admin
+        .subsys
+        .borrow()
+        .as_ref()
+        .is_some_and(|subsys| !subsys.allow_any_host);
+    if admin.discovery.get() || !asks {
+        return None;
+    }
+    current
+        .filter(|host| host.key.is_some())
+        .map(Session::on_tls)
+}
+
+/// Puts the TLS PSK that the session's exchange generated, if it has one
+/// to hand out ([`Session::take_psk`]), into the port's table, where the
+/// TLS handshake of the host's next connection finds it. On a TLS queue
+/// (REPLACETLSPSK) it replaces the PSK that the queue's last exchange
+/// stored, or at the first one the queue's own, if that was a generated
+/// one: the host revokes its copy of the old key too.
+fn store_psk<B: Backend>(ctx: &ConnCtx<B>, cntlid: u16, session: &mut Session) {
+    let Some(ConcatPsk { identity, key }) = session.take_psk() else {
+        return;
+    };
+    let table = &ctx.port.generated_psks;
+    if let Some(peer) = ctx.tls_peer() {
+        let last = session.stored.replace(identity.clone());
+        if let Some(old) = last.as_ref().or(peer.generated_identity.as_ref()) {
+            table.remove(old);
+        }
+    }
+    info!(
+        cntlid,
+        identity = %crate::tls_psk::logged(identity.as_bytes()),
+        "secure concatenation: TLS PSK generated"
+    );
+    table.insert(identity, key, Instant::now());
 }
 
 /// AUTH_RECEIVE (fabrics `0x06`): the controller's next message, by step,
@@ -1697,6 +1869,8 @@ mod tests {
         let reply = Reply {
             response: &[0; 32],
             dh_value: &[],
+            c2: &[0; 32],
+            cvalid: false,
             host_challenge: None,
         };
         assert_eq!(
@@ -1704,5 +1878,273 @@ mod tests {
             Err(status::INTERNAL)
         );
         assert_eq!(s.step, Step::Failure1);
+    }
+
+    // ---- secure channel concatenation --------------------------------
+
+    /// A Negotiate with `sc_c` that offers every hash and the five FFDHE
+    /// groups, as the Linux host's with `--concat`.
+    fn concat_negotiate(t_id: u16, sc_c: u8) -> Vec<u8> {
+        let mut neg = Negotiate::new_zeroed();
+        neg.auth_type = auth_type::COMMON;
+        neg.auth_id = auth_id::NEGOTIATE;
+        neg.t_id.set(t_id);
+        neg.sc_c = sc_c;
+        neg.napd = 1;
+        neg.desc.authid = auth::AUTHID_DHCHAP;
+        (neg.desc.halen, neg.desc.dhlen) = (3, 5);
+        neg.desc.idlist[..3].copy_from_slice(&[1, 2, 3]);
+        neg.desc.idlist[auth::MAX_IDS..auth::MAX_IDS + 5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        neg.as_bytes().to_vec()
+    }
+
+    /// The host's settings for `KEY` with `hash` in ffdhe2048, and a
+    /// controller key when `bidirectional`.
+    fn concat_host(hash: HashId, bidirectional: bool) -> Arc<HostAuth> {
+        let mut host = HostAuth::new(KEY, hash).expect("test key");
+        host.dhgroup = DhGroup::Ffdhe2048;
+        if bidirectional {
+            host.ctrl_key = Some(dhchap::Secret::parse(CTRL_KEY).expect("test ctrl key"));
+        }
+        Arc::new(host)
+    }
+
+    /// A session on a plaintext queue, or on a TLS queue.
+    fn concat_session(host: Arc<HostAuth>, tls: bool) -> Session {
+        if tls {
+            Session::on_tls(host)
+        } else {
+            Session::new(host, Instant::now(), Duration::from_secs(60))
+        }
+    }
+
+    /// The shared secret the tests stand in for the DH job's.
+    const SHARED: [u8; 256] = [0x5A; 256];
+    const C2: [u8; 64] = [0xC2; 64];
+
+    /// Runs transaction 7 of `s` with `sc_c` through the Reply, as a host
+    /// that sends `cvalid` and S2 = `s2`. The PSK the host derives.
+    fn concat_through_reply(s: &mut Session, sc_c: u8, cvalid: bool, s2: u32) -> Option<ConcatPsk> {
+        assert!(
+            s.accept(1, &concat_negotiate(7, sc_c), "h", "s", None)
+                .is_none()
+        );
+        assert_eq!(s.step, Step::Challenge, "reason {}", s.reason);
+        let Ok(Answer::KeyPair { job, group }) = s.respond(1, 4096, "h", "s") else {
+            panic!("a key pair job");
+        };
+        assert!(s.owns_job(job));
+        let challenge = s
+            .finish_challenge(1, 4096, Ok(DhKeyPair::generate(group)))
+            .expect("a Challenge");
+        let hash = s.hash;
+        let hl = hash.digest_len();
+        let (ch, c1) = ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+        let c1 = &c1[..hl];
+        let ks = dhchap::session_key(hash, &SHARED);
+        let ca1 = dhchap::augmented_challenge(hash, &ks, c1);
+        let transcript = Transcript {
+            challenge: &ca1,
+            seqnum: ch.seqnum.get(),
+            t_id: 7,
+            sc_c,
+            hostnqn: "h",
+            subsysnqn: "s",
+        };
+        let secret = dhchap::Secret::parse(KEY).unwrap();
+        let r1 = dhchap::host_response(hash, &dhchap::transform_key(&secret, "h"), &transcript);
+        let host_pair = DhKeyPair::generate(group).expect("a key pair");
+        let mut hdr = ReplyHeader::new_zeroed();
+        (hdr.auth_type, hdr.auth_id) = (auth_type::DHCHAP, auth_id::REPLY);
+        hdr.t_id.set(7);
+        (hdr.hl, hdr.cvalid) = (u8::try_from(hl).unwrap(), u8::from(cvalid));
+        hdr.dhvlen
+            .set(u16::try_from(host_pair.public_value().len()).unwrap());
+        hdr.seqnum.set(s2);
+        let mut msg = hdr.as_bytes().to_vec();
+        msg.extend_from_slice(&r1);
+        msg.extend_from_slice(&C2[..hl]);
+        msg.extend_from_slice(host_pair.public_value());
+        let SecretJob { job, reply, .. } = s
+            .accept(1, &msg, "h", "s", None)
+            .expect("a shared secret job");
+        assert!(s.owns_job(job));
+        let shared = Ok(Ok(Zeroizing::new(SHARED.to_vec())));
+        assert_eq!(s.finish_reply(1, shared, &reply, "h", "s"), Ok(()));
+        dhchap::concat_psk(hash, &ks, c1, &C2[..hl], "h", "s")
+    }
+
+    /// Whether the Negotiate with `sc_c` is refused with CONCAT_MISMATCH.
+    fn mismatch(s: &mut Session, sc_c: u8) -> bool {
+        assert!(
+            s.accept(1, &concat_negotiate(7, sc_c), "h", "s", None)
+                .is_none()
+        );
+        (s.step, s.reason) == (Step::Failure1, reason::CONCAT_MISMATCH)
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn concat_sc_c_must_fit_the_queue() {
+        let host = concat_host(HashId::Sha256, false);
+        // (SC_C, refused in plaintext, refused over TLS)
+        for (sc_c, plain, tls) in [
+            (1, true, true),
+            (sc_c::NEWTLSPSK, false, true),
+            (sc_c::REPLACETLSPSK, true, false),
+            (4, true, true),
+            (0xFF, true, true),
+        ] {
+            let mut s = concat_session(Arc::clone(&host), false);
+            assert_eq!(mismatch(&mut s, sc_c), plain, "SC_C {sc_c} in plaintext");
+            let mut s = concat_session(Arc::clone(&host), true);
+            assert_eq!(mismatch(&mut s, sc_c), tls, "SC_C {sc_c} over TLS");
+            assert!(!s.pending(), "the PSK authenticated the host");
+        }
+        // Without concatenation the queue does not matter.
+        for tls in [false, true] {
+            let mut s = concat_session(Arc::clone(&host), tls);
+            assert!(!mismatch(&mut s, sc_c::NOSC));
+            assert_eq!(s.step, Step::Challenge);
+        }
+    }
+
+    /// A build without TLS generates no TLS PSK, as nvmet without
+    /// `CONFIG_NVME_TARGET_TCP_TLS`.
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn concat_is_a_mismatch_in_a_build_without_tls() {
+        let host = concat_host(HashId::Sha256, false);
+        for sc_c in [1, sc_c::NEWTLSPSK, sc_c::REPLACETLSPSK, 4] {
+            for tls in [false, true] {
+                let mut s = concat_session(Arc::clone(&host), tls);
+                assert!(mismatch(&mut s, sc_c), "SC_C {sc_c}");
+            }
+        }
+        let mut s = concat_session(host, false);
+        assert!(!mismatch(&mut s, sc_c::NOSC));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn concat_psk_is_handed_out_once_the_host_is_authenticated() {
+        // The Linux host: S2 = 0, so the Reply authenticates it.
+        for (hash, tls, kind) in [
+            (HashId::Sha256, false, sc_c::NEWTLSPSK),
+            (HashId::Sha384, false, sc_c::NEWTLSPSK),
+            (HashId::Sha256, true, sc_c::REPLACETLSPSK),
+        ] {
+            let mut s = concat_session(concat_host(hash, false), tls);
+            let want = concat_through_reply(&mut s, kind, true, 0).expect("a PSK");
+            assert!(s.authenticated);
+            let debug = format!("{s:?}");
+            let got = s.take_psk().expect("a PSK at the Reply");
+            assert_eq!((&got.identity, &got.key), (&want.identity, &want.key));
+            assert_eq!(got.key.len(), hash.digest_len());
+            assert!(s.take_psk().is_none(), "handed out once");
+            // Neither Debug shows key bytes: the session does not list
+            // the field, and the PSK prints its identity only.
+            let key = format!("{:?}", &got.key[..]);
+            assert!(!debug.contains(&key[1..12]), "{debug}");
+            assert!(!debug.contains("generated"), "{debug}");
+            assert_eq!(
+                format!("{got:?}"),
+                format!("ConcatPsk {{ identity: {:?}, .. }}", got.identity)
+            );
+            // Success1 carries no R2, and nothing is left afterwards.
+            let Ok(Answer::Message(success1)) = s.respond(1, 4096, "h", "s") else {
+                panic!("a Success1");
+            };
+            let (hdr, _) = Success1Header::ref_from_prefix(&success1).unwrap();
+            assert_eq!((hdr.auth_id, hdr.rvalid), (auth_id::SUCCESS1, 0));
+            assert!(s.take_psk().is_none() && s.generated.is_none());
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn concat_psk_waits_for_success2_when_the_host_challenges() {
+        let host = concat_host(HashId::Sha256, true);
+        let mut success2 = auth::Success2::new_zeroed();
+        (success2.auth_type, success2.auth_id) = (auth_type::DHCHAP, auth_id::SUCCESS2);
+        success2.t_id.set(7);
+
+        let mut s = concat_session(Arc::clone(&host), false);
+        let want = concat_through_reply(&mut s, sc_c::NEWTLSPSK, true, 9).expect("a PSK");
+        assert!(s.success2_due && !s.authenticated);
+        assert!(s.take_psk().is_none(), "not before Success2");
+        assert!(s.respond(1, 4096, "h", "s").is_ok(), "Success1");
+        assert!(s.take_psk().is_none(), "not before Success2");
+        assert!(s.accept(1, success2.as_bytes(), "h", "s", None).is_none());
+        assert!(s.authenticated);
+        assert_eq!(s.take_psk().expect("a PSK").key, want.key);
+
+        // A host that rejects R2 instead gets no PSK stored.
+        let mut s = concat_session(Arc::clone(&host), false);
+        concat_through_reply(&mut s, sc_c::NEWTLSPSK, true, 9);
+        assert!(s.respond(1, 4096, "h", "s").is_ok(), "Success1");
+        s.accept(1, host_failure2().as_bytes(), "h", "s", None);
+        assert!(s.take_psk().is_none() && s.generated.is_none());
+
+        // Nor does one whose next Negotiate restarts the exchange.
+        let mut s = concat_session(host, false);
+        concat_through_reply(&mut s, sc_c::NEWTLSPSK, true, 9);
+        assert!(s.respond(1, 4096, "h", "s").is_ok(), "Success1");
+        assert!(s.accept(1, &negotiate_msg(8), "h", "s", None).is_none());
+        assert!(s.take_psk().is_none() && s.generated.is_none());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn concat_reply_without_c2_fails_and_generates_nothing() {
+        let mut s = concat_session(concat_host(HashId::Sha256, false), false);
+        concat_through_reply(&mut s, sc_c::NEWTLSPSK, false, 0);
+        assert_eq!((s.step, s.reason), (Step::Failure1, reason::FAILED));
+        assert!(!s.authenticated);
+        assert!(s.take_psk().is_none() && s.generated.is_none());
+    }
+
+    /// SHA-512 has no PSK digest: the exchange succeeds, as against
+    /// nvmet, and no PSK is generated.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn concat_with_sha512_authenticates_and_generates_no_psk() {
+        let mut s = concat_session(concat_host(HashId::Sha512, false), false);
+        let want = concat_through_reply(&mut s, sc_c::NEWTLSPSK, true, 0);
+        assert!(want.is_none());
+        assert_eq!(s.step, Step::Success1);
+        assert!(s.authenticated && s.take_psk().is_none());
+    }
+
+    /// `cvalid` is read one way, as nvmet reads it: any non-zero value
+    /// says that the Reply carries C2.
+    #[test]
+    fn any_non_zero_cvalid_carries_c2() {
+        let mut s = session(Instant::now(), Duration::from_secs(60));
+        assert!(s.accept(1, &negotiate_msg(7), "h", "s", None).is_none());
+        assert!(s.respond(1, 4096, "h", "s").is_ok(), "a Challenge");
+        for (cvalid, s2, challenges) in [(0, 9, false), (1, 9, true), (2, 9, true), (2, 0, false)] {
+            let mut hdr = ReplyHeader::new_zeroed();
+            (hdr.auth_type, hdr.auth_id) = (auth_type::DHCHAP, auth_id::REPLY);
+            (hdr.hl, hdr.cvalid) = (32, cvalid);
+            hdr.seqnum.set(s2);
+            let mut msg = hdr.as_bytes().to_vec();
+            msg.resize(msg.len() + 64, 0);
+            let reply = s.check_reply(&msg).expect("a well-formed Reply");
+            assert_eq!(reply.cvalid, cvalid != 0, "cvalid {cvalid}");
+            assert_eq!(
+                reply.host_challenge.is_some(),
+                challenges,
+                "cvalid {cvalid}, S2 {s2}"
+            );
+        }
+    }
+
+    /// An exchange without concatenation derives nothing.
+    #[test]
+    fn no_psk_without_concat() {
+        let mut s = concat_session(concat_host(HashId::Sha256, false), false);
+        concat_through_reply(&mut s, sc_c::NOSC, true, 0);
+        assert!(s.authenticated && s.take_psk().is_none());
     }
 }

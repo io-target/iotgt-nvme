@@ -1455,3 +1455,112 @@ fn set_host_dhchap_trims_like_load() {
     let (mut c, _) = keyed_admin(addr);
     c.authenticate(KEY_XX01, 7);
 }
+
+// ---- secure channel concatenation (issue #7) -----------------------------
+//
+// With the `tls` feature: a build without it refuses every request for a
+// TLS PSK, which is a unit test of `auth_exec`.
+
+/// The Linux host's DH list in a concatenation Negotiate: no NULL group.
+#[cfg(feature = "tls")]
+const FFDHE_GROUPS: [u8; 5] = [1, 2, 3, 4, 5];
+
+/// nvmet's rules for a Negotiate that asks for a TLS PSK
+/// (`nvmet_auth_negotiate`): each violation is a Failure1 with
+/// CONCAT_MISMATCH. These queues are plaintext; the rules of a TLS queue
+/// are in `tests/tls.rs`.
+#[cfg(feature = "tls")]
+#[test]
+fn concatenation_negotiate_follows_nvmets_rules() {
+    let mismatch = auth::reason::CONCAT_MISMATCH;
+    let fails = |addr, msg: Vec<u8>, reason: u8, what: &str| {
+        let (mut c, _) = keyed_admin(addr);
+        send_ok(&mut c, &msg);
+        let (cqe, msg) = c.auth_receive(4096, 0x21);
+        assert_eq!(st(&cqe), status::SUCCESS, "{what}");
+        assert_eq!(
+            failure_of(&msg),
+            (auth::RESCODE_FAILED, reason, 7),
+            "{what}"
+        );
+    };
+    let ffdhe = group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe2048);
+    // SC_C values that name no kind of PSK.
+    for sc_c in [1, 4, 0xFF] {
+        let msg = negotiate_msg(7, sc_c, &HASHES, &FFDHE_GROUPS);
+        fails(ffdhe, msg, mismatch, "an unknown SC_C");
+    }
+    // A replacement needs a TLS queue: this one has no PSK to replace.
+    let msg = negotiate_msg(7, common::REPLACETLSPSK, &HASHES, &FFDHE_GROUPS);
+    fails(ffdhe, msg, mismatch, "REPLACETLSPSK in plaintext");
+    // The NULL group gives no session key to derive a PSK from...
+    let null = auth_target(KEY_XX00, HashId::Sha256);
+    let msg = negotiate_msg(7, common::NEWTLSPSK, &HASHES, &GROUPS);
+    fails(null, msg, mismatch, "the NULL group, offered");
+    // ...and a host that leaves it out, as the Linux host does, is told
+    // first that the configured group was not offered.
+    let msg = negotiate_msg(7, common::NEWTLSPSK, &HASHES, &FFDHE_GROUPS);
+    let unusable = auth::reason::DHGROUP_UNUSABLE;
+    fails(null, msg, unusable, "the NULL group, not offered");
+}
+
+/// A concatenation Reply must carry C2 (`cvalid`), and R1 covers the
+/// Negotiate's SC_C: a response computed for another SC_C is wrong.
+#[cfg(feature = "tls")]
+#[test]
+fn concatenation_reply_needs_c2_and_covers_sc_c() {
+    let addr = group_target(KEY_XX00, HashId::Sha256, DhGroup::Ffdhe2048);
+    let reply_fails = |reply: &dyn Fn(&[u8]) -> Vec<u8>, what: &str| {
+        let (mut c, _) = keyed_admin(addr);
+        send_ok(
+            &mut c,
+            &negotiate_msg(7, common::NEWTLSPSK, &HASHES, &FFDHE_GROUPS),
+        );
+        let (cqe, challenge) = c.auth_receive(4096, 0x21);
+        assert_eq!(st(&cqe), status::SUCCESS, "{what}");
+        let (ch, _) = auth::ChallengeHeader::ref_from_prefix(&challenge).unwrap();
+        assert_eq!(ch.auth_id, auth::auth_id::CHALLENGE, "{what}: a Challenge");
+        send_ok(&mut c, &reply(&challenge));
+        expect_failure1(&mut c, auth::reason::FAILED, 7);
+    };
+    // The right R1, but no C2.
+    reply_fails(
+        &|ch| common::host_reply_sc(KEY_XX00, ch, 7, false, 0, common::NEWTLSPSK).msg,
+        "cvalid 0",
+    );
+    // C2, but R1 as for an exchange without concatenation.
+    reply_fails(
+        &|ch| common::host_reply_sc(KEY_XX00, ch, 7, true, 0, 0).msg,
+        "R1 with SC_C 0",
+    );
+}
+
+/// `nvme connect --concat` up to the TLS reconnect: the exchange with
+/// NEWTLSPSK in an FFDHE group authenticates the host, with each hash.
+/// The host derives a PSK with SHA-256 and SHA-384; SHA-512 has none, and
+/// the exchange still succeeds, as against nvmet.
+#[cfg(feature = "tls")]
+#[test]
+fn concatenation_exchange_authenticates_the_host() {
+    for (hash, group, id) in [
+        (HashId::Sha256, DhGroup::Ffdhe2048, Some("NVMe1G01")),
+        (HashId::Sha384, DhGroup::Ffdhe3072, Some("NVMe1G02")),
+        (HashId::Sha512, DhGroup::Ffdhe2048, None),
+    ] {
+        let name = hash.name();
+        let addr = group_target(KEY_XX00, hash, group);
+        let (mut c, _) = keyed_admin(addr);
+        let psk = c
+            .concat_exchange(KEY_XX00, 7, common::NEWTLSPSK)
+            .unwrap_or_else(|reason| panic!("{name}: Failure1 with reason {reason}"));
+        assert_eq!(psk.is_some(), id.is_some(), "{name}: a PSK");
+        if let (Some(psk), Some(id)) = (&psk, id) {
+            let prefix = format!("{id} {HOSTNQN} {NQN} ");
+            assert!(psk.identity.starts_with(&prefix), "{name}: {psk:?}");
+            assert_eq!(psk.key.len(), hash.digest_len(), "{name}");
+        }
+        // Authenticated: the gate is open.
+        c.enable_controller(2);
+        assert_eq!(c.keep_alive(3), status::SUCCESS, "{name}");
+    }
+}

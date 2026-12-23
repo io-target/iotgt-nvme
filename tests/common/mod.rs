@@ -892,12 +892,29 @@ pub struct HostReply {
     /// Ca2, when the Reply carries a host challenge: C2 itself in the NULL
     /// group, else C2 under the session key.
     pub ca2: Option<Vec<u8>>,
+    /// The TLS PSK and identity that secure concatenation derives from
+    /// this exchange, as the host computes them: in an FFDHE group with
+    /// SHA-256 or SHA-384.
+    pub psk: Option<dhchap::ConcatPsk>,
 }
 
 /// The host's Reply to `challenge` with `key`, as [`HOSTNQN`] to [`NQN`]
 /// in transaction `t_id`: R1 over Ca1, then C2 (random with `cvalid`, else
 /// zero), S2 = `s2`, and the host's public value in an FFDHE group.
 pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32) -> HostReply {
+    host_reply_sc(key, challenge, t_id, cvalid, s2, 0)
+}
+
+/// [`host_reply`] in an exchange whose Negotiate carried `sc_c`, which R1
+/// covers.
+pub fn host_reply_sc(
+    key: &str,
+    challenge: &[u8],
+    t_id: u16,
+    cvalid: bool,
+    s2: u32,
+    sc_c: u8,
+) -> HostReply {
     let (ch, rest) = auth::ChallengeHeader::ref_from_prefix(challenge).unwrap();
     assert_eq!(ch.auth_id, auth::auth_id::CHALLENGE, "expected a Challenge");
     let hash = dhchap::HashId::from_id(ch.hashid).expect("a known hash");
@@ -908,6 +925,7 @@ pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32)
     if cvalid {
         dhchap::fill_random(&mut c2).unwrap();
     }
+    let mut psk = None;
     let (ca1, ca2, dh_value) = if group == DhGroup::Null {
         (c1.to_vec(), c2.clone(), Vec::new())
     } else {
@@ -917,6 +935,7 @@ pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32)
             .shared_secret(ctrl_value)
             .expect("a valid controller DH value");
         let ks = dhchap::session_key(hash, &shared);
+        psk = dhchap::concat_psk(hash, &ks, c1, &c2, HOSTNQN, NQN);
         (
             dhchap::augmented_challenge(hash, &ks, c1).to_vec(),
             dhchap::augmented_challenge(hash, &ks, &c2).to_vec(),
@@ -928,7 +947,7 @@ pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32)
         challenge: &ca1,
         seqnum: ch.seqnum.get(),
         t_id,
-        sc_c: 0,
+        sc_c,
         hostnqn: HOSTNQN,
         subsysnqn: NQN,
     };
@@ -937,8 +956,14 @@ pub fn host_reply(key: &str, challenge: &[u8], t_id: u16, cvalid: bool, s2: u32)
         msg: reply_msg_dh(t_id, &r1, &c2, u8::from(cvalid), s2, &dh_value),
         hash,
         ca2: cvalid.then_some(ca2),
+        psk,
     }
 }
+
+/// The SC_C of a host that asks secure concatenation for a new TLS PSK.
+pub const NEWTLSPSK: u8 = auth::sc_c::NEWTLSPSK;
+/// The SC_C of a host that asks for the replacement of its generated PSK.
+pub const REPLACETLSPSK: u8 = auth::sc_c::REPLACETLSPSK;
 
 /// The controller's response R2 that `ctrl_key` gives over `ca2` and
 /// `s2`, from [`NQN`] to [`HOSTNQN`] in transaction `t_id`.
@@ -1124,6 +1149,44 @@ impl Client {
             challenge,
             success1,
         }
+    }
+
+    /// Run one secure-concatenation exchange as the Linux host does with
+    /// `nvme connect --concat`: a Negotiate with `sc_c` that offers
+    /// hashes 1 to 3 and the five FFDHE groups (no NULL), a Reply with
+    /// `cvalid` 1, a random C2 and S2 = 0, and Success1, which must carry
+    /// no R2; the host sends no Success2. `Ok`: the TLS PSK and identity
+    /// the host derives (none with SHA-512). `Err`: the reason of the
+    /// Failure1 the controller sent.
+    pub fn concat_exchange(
+        &mut self,
+        key: &str,
+        t_id: u16,
+        sc_c: u8,
+    ) -> Result<Option<dhchap::ConcatPsk>, u8> {
+        let negotiate = negotiate_msg(t_id, sc_c, &[1, 2, 3], &[1, 2, 3, 4, 5]);
+        let cqe = self.auth_send(&negotiate, 0x7001);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "negotiate");
+        let (cqe, challenge) = self.auth_receive(4096, 0x7002);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "challenge");
+        if let Some(reason) = failure1_reason(&challenge, t_id) {
+            return Err(reason);
+        }
+        let reply = host_reply_sc(key, &challenge, t_id, true, 0, sc_c);
+        let cqe = self.auth_send(&reply.msg, 0x7003);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "reply");
+        let (cqe, success1) = self.auth_receive(4096, 0x7004);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "success1");
+        if let Some(reason) = failure1_reason(&success1, t_id) {
+            return Err(reason);
+        }
+        let (s1, _) = auth::Success1Header::ref_from_prefix(&success1).unwrap();
+        assert_eq!(
+            (s1.auth_type, s1.auth_id, s1.t_id.get(), s1.rvalid),
+            (auth::auth_type::DHCHAP, auth::auth_id::SUCCESS1, t_id, 0),
+            "expected Success1 without R2"
+        );
+        Ok(reply.psk)
     }
 
     /// Authenticate as the Linux host does with `key`, offering hashes 1
