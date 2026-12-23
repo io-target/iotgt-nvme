@@ -135,3 +135,30 @@ fn malformed_icreq_rejected() {
     let n = common::read_some(&mut stream, &mut resp).unwrap_or(0);
     assert_eq!(n, 0, "server should close on bad PFV");
 }
+
+/// A host that does TLS on a port that does not: its ClientHello gets an
+/// end of stream, as from nvmet (`unexpected pdu type 22`, then a
+/// shutdown), not a reset. The Linux host's handshake reports the first
+/// as -ETIMEDOUT and the second as -EACCES. The ClientHello is longer
+/// than an ICReq here, as a real one is, and shorter in the second run.
+#[test]
+fn a_client_hello_on_a_plaintext_port_ends_in_a_close_not_a_reset() {
+    let addr = start_target();
+    for len in [517usize, 60] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        // A TLS handshake record that carries a ClientHello.
+        let mut hello = vec![0x5a; len];
+        let body = u16::try_from(len - 5).unwrap().to_be_bytes();
+        hello[..6].copy_from_slice(&[0x16, 0x03, 0x01, body[0], body[1], 0x01]);
+        stream.write_all(&hello).unwrap();
+        let mut answer = [0u8; 64];
+        let got = stream.read(&mut answer);
+        assert!(matches!(got, Ok(0)), "{len} bytes: {got:?}");
+    }
+    // The port still serves an NVMe/TCP host.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    handshake(&mut stream, false, false);
+}
