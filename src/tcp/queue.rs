@@ -43,7 +43,7 @@ pub enum SendWork {
 
 /// The connection's shared queue state: the transport's view of an
 /// `iotgt::queue::Queue<Sqe, SendWork>`. The core is reached through
-/// `Deref` (`submit`, `claim_tag`, `take_activity`, ...); the methods
+/// `Deref` (`slots()`, `stats()`, `qid()`, ...); the methods
 /// here are the ones that also push this transport's send work.
 pub struct NvmeTcpQueue {
     /// Core-side NVMe queue context (slots, stats).
@@ -78,7 +78,7 @@ impl NvmeTcpQueue {
     /// without dispatching it — e.g. a data-digest mismatch, where
     /// executing the write would persist corrupt data.
     pub fn complete_receiving(&self, tag: u16, cqe: Cqe) {
-        if !self.nvme.respond_receiving(tag) {
+        if !self.nvme.slots().respond_receiving(tag) {
             return;
         }
         self.send.push(SendWork::Response(Completion {
@@ -91,9 +91,9 @@ impl NvmeTcpQueue {
     /// Queue an R2T soliciting write data for `tag` (recv path side;
     /// the slot stays `Receiving`).
     pub fn solicit(&self, tag: u16, cid: u16, offset: u32, length: u32) {
-        let found = self.nvme.slot(tag).state();
+        let found = self.nvme.slots().slot(tag).state();
         if found != SlotState::Receiving {
-            self.nvme.poison(Violation {
+            self.nvme.slots().poison(Violation {
                 tag,
                 op: "solicit",
                 found,

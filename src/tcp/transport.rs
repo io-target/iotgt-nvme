@@ -116,7 +116,7 @@ impl Transport for TcpTransport {
         tcp_run_queue(conn, |ctx| {
             let (alive, deliver) = ctx.ctrl_link();
             on_ctx(ConnHandles {
-                stats: std::rc::Rc::clone(&ctx.queue.stats),
+                stats: std::rc::Rc::clone(ctx.queue.stats()),
                 events: CtrlLink { alive, deliver },
             });
         })

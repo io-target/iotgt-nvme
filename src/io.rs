@@ -29,7 +29,7 @@ pub fn nvme_status(err: BackendError) -> u16 {
 }
 
 fn err_outcome<B: Backend>(ctx: &Rc<ConnCtx<B>>, cid: u16, code: u16) -> Outcome {
-    stat_add(&ctx.queue.stats.errors, 1);
+    stat_add(&ctx.queue.stats().errors, 1);
     Outcome::status(ctx.cqe(0, cid, code))
 }
 
@@ -64,19 +64,19 @@ pub async fn execute<B: Backend>(
 
     match sqe.opcode {
         io_opcode::FLUSH => {
-            stat_add(&ctx.queue.stats.flush_cmds, 1);
+            stat_add(&ctx.queue.stats().flush_cmds, 1);
             map_backend(ctx, cid, ns.backend.flush().await, 0)
         }
         io_opcode::READ => {
-            stat_add(&ctx.queue.stats.read_cmds, 1);
+            stat_add(&ctx.queue.stats().read_cmds, 1);
             read(ctx, ns, tag, sqe).await
         }
         io_opcode::WRITE => {
-            stat_add(&ctx.queue.stats.write_cmds, 1);
+            stat_add(&ctx.queue.stats().write_cmds, 1);
             write(ctx, ns, tag, sqe).await
         }
         io_opcode::WRITE_ZEROES => {
-            stat_add(&ctx.queue.stats.other_cmds, 1);
+            stat_add(&ctx.queue.stats().other_cmds, 1);
             let rw = RwCommand::parse(sqe);
             let range = LbaRange {
                 slba: rw.slba,
@@ -85,11 +85,11 @@ pub async fn execute<B: Backend>(
             map_backend(ctx, cid, ns.backend.write_zeroes(range).await, 0)
         }
         io_opcode::DSM => {
-            stat_add(&ctx.queue.stats.other_cmds, 1);
+            stat_add(&ctx.queue.stats().other_cmds, 1);
             dsm(ctx, ns, tag, sqe).await
         }
         _ => {
-            stat_add(&ctx.queue.stats.other_cmds, 1);
+            stat_add(&ctx.queue.stats().other_cmds, 1);
             err_outcome(ctx, cid, status::INVALID_OPCODE | status::DNR)
         }
     }
@@ -133,10 +133,10 @@ async fn read<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe
     // are held by responses a dead send path will never release. Fail the
     // read as aborted by its queue's deletion, retryable; the response most
     // likely never leaves.
-    if !ctx.queue.lease_await(tag, len as usize).await {
+    if !ctx.queue.slots().lease_await(tag, len as usize).await {
         return err_outcome(ctx, cid, status::ABORT_QUEUE);
     }
-    let slot = ctx.queue.slot(tag);
+    let slot = ctx.queue.slots().slot(tag);
     let buf = slot.data();
     // SAFETY: the segs are this slot's buffer lease; the slot stays
     // `Executing` until this future resolves, and teardown quiesces
@@ -148,7 +148,7 @@ async fn read<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe
     .await;
     drop(buf);
     if result.is_ok() {
-        stat_add(&ctx.queue.stats.read_bytes, u64::from(len));
+        stat_add(&ctx.queue.stats().read_bytes, u64::from(len));
     }
     map_backend(ctx, cid, result, len)
 }
@@ -166,12 +166,12 @@ async fn write<B: Backend>(
         Ok(v) => v,
         Err(code) => return err_outcome(ctx, cid, code),
     };
-    let slot = ctx.queue.slot(tag);
+    let slot = ctx.queue.slots().slot(tag);
     // The transport must have delivered exactly the SGL-declared bytes
     // into the buffer it leased while receiving.
     if slot.data_len() != len {
         tracing::warn!(
-            qid = ctx.queue.qid,
+            qid = ctx.queue.qid(),
             tag,
             data_len = slot.data_len(),
             len,
@@ -195,7 +195,7 @@ async fn write<B: Backend>(
         (other, _) => other,
     };
     if result.is_ok() {
-        stat_add(&ctx.queue.stats.write_bytes, u64::from(len));
+        stat_add(&ctx.queue.stats().write_bytes, u64::from(len));
     }
     map_backend(ctx, cid, result, 0)
 }
@@ -207,7 +207,7 @@ async fn dsm<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe:
     let deallocate = sqe.cdw11.get() & (1 << 2) != 0;
     let nr = ((sqe.cdw10.get() & 0xFF) as usize) + 1;
     let needed = nr * size_of::<DsmRange>();
-    let slot = ctx.queue.slot(tag);
+    let slot = ctx.queue.slots().slot(tag);
     if (slot.data_len() as usize) < needed {
         return err_outcome(ctx, cid, status::DATA_SGL_LEN_INVALID | status::DNR);
     }

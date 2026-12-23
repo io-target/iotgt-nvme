@@ -13,7 +13,7 @@ use iotgt::engine::pool::{RingProvider, SlotData};
 use iotgt::engine::slotq::Violation;
 use iotgt::stream::StreamReader;
 use iotgt::uring::bufring::BufRing;
-use iotgt::uring::ops;
+use iotgt::uring::ops::{self, SharedFd};
 use tracing::{debug, error, warn};
 use zerocopy::IntoBytes;
 
@@ -31,8 +31,10 @@ impl RingProvider for RingHandle {
     fn buf_index(&self, bid: u16) -> Option<u16> {
         self.ring.buf_index(bid)
     }
-    fn release(&self, bid: u16) {
-        self.ring.release(bid);
+    unsafe fn release(&self, bid: u16) {
+        // SAFETY: the caller gives up a borrow of `bid` it holds, which is
+        // what `BufRing::release` asks for.
+        unsafe { self.ring.release(bid) };
     }
 }
 
@@ -83,7 +85,7 @@ fn try_retain_payload(
             payload_len,
         )
     };
-    queue.slot(tag).set_data(data);
+    queue.slots().slot(tag).set_data(data);
     true
 }
 
@@ -151,7 +153,7 @@ impl DataPhase {
         // ring sub-buffer): skip the copy. Otherwise copy the window into the
         // slot's leased buffer at the reassembly offset.
         if !self.retained {
-            let slot = queue.slot(self.tag);
+            let slot = queue.slots().slot(self.tag);
             let total = match self.kind {
                 PayloadKind::InCapsule => slot.data_len(),
                 PayloadKind::H2c { length, .. } => length,
@@ -219,12 +221,12 @@ impl DdgstPhase {
             // controller error and kills the whole controller.
             // Executing the write is skipped so corrupt data never
             // reaches the backend.
-            let cid = queue.slot(self.tag).cmd().cid.get();
-            warn!(qid = queue.qid, cid, "DDGST mismatch; failing command");
+            let cid = queue.slots().slot(self.tag).cmd().cid.get();
+            warn!(qid = queue.qid(), cid, "DDGST mismatch; failing command");
             let cqe = Cqe::new(
                 0,
                 queue.sqhd.advance(),
-                queue.qid,
+                queue.qid(),
                 cid,
                 status::DATA_XFER_ERROR | status::DNR,
             );
@@ -272,7 +274,7 @@ impl From<PduError> for RecvEnd {
     }
 }
 
-async fn send_term(fd: i32, error: PduError) {
+async fn send_term(fd: &SharedFd, error: PduError) {
     let mut buf = vec![0u8; 24].into_boxed_slice();
     let n = pdu::encode_c2h_term(&mut buf, error);
     debug_assert_eq!(n, 24);
@@ -284,17 +286,17 @@ async fn send_term(fd: i32, error: PduError) {
 /// Payload for this PDU fully received (and digest-verified): advance
 /// the slot; submit the command once the whole transfer is present.
 fn finish_payload(queue: &Rc<NvmeTcpQueue>, tag: u16, kind: PayloadKind) -> Result<(), PduError> {
-    let slot = queue.slot(tag);
+    let slot = queue.slots().slot(tag);
     match kind {
         PayloadKind::InCapsule => {
-            queue.submit(tag, slot.cmd());
+            queue.slots().submit(tag, slot.cmd());
             Ok(())
         }
         PayloadKind::H2c { last, length } => {
             let done = slot.recv_offset() + length;
             slot.set_recv_offset(done);
             if done == slot.data_len() {
-                queue.submit(tag, slot.cmd());
+                queue.slots().submit(tag, slot.cmd());
                 Ok(())
             } else if last {
                 // Host claims the transfer is over but bytes are missing.
@@ -335,7 +337,7 @@ fn needs_r2t(sqe: &Sqe) -> bool {
 /// propagate to the connection-closed log line.
 pub(in crate::tcp) async fn recv_loop(
     queue: &Rc<NvmeTcpQueue>,
-    fd: i32,
+    fd: &SharedFd,
     hdr_digest: bool,
     data_digest: bool,
     recv_buf_bytes: usize,
@@ -344,17 +346,17 @@ pub(in crate::tcp) async fn recv_loop(
         Ok(()) | Err(RecvEnd::Closed) => Ok(()),
         Err(RecvEnd::Io(err)) => Err(err),
         Err(RecvEnd::Term(err)) => {
-            warn!(qid = queue.qid, "protocol error: {err}");
+            warn!(qid = queue.qid(), "protocol error: {err}");
             send_term(fd, err).await;
             Ok(())
         }
         Err(RecvEnd::HostTerm { fes, fei }) => {
-            warn!(qid = queue.qid, fes, fei, "host terminated connection");
+            warn!(qid = queue.qid(), fes, fei, "host terminated connection");
             Ok(())
         }
         Err(RecvEnd::Poisoned(v)) => {
             error!(
-                qid = queue.qid,
+                qid = queue.qid(),
                 ?v,
                 "slot lifecycle violation; closing connection"
             );
@@ -367,7 +369,7 @@ pub(in crate::tcp) async fn recv_loop(
 /// H2C tails switch to direct-into-slot receives between buffers.
 async fn drive_recv(
     queue: &Rc<NvmeTcpQueue>,
-    fd: i32,
+    fd: &SharedFd,
     hdr_digest: bool,
     data_digest: bool,
     recv_buf_bytes: usize,
@@ -386,17 +388,17 @@ async fn drive_recv(
         .flatten()
     {
         Some(ring) => {
-            debug!(qid = queue.qid, "recv ring engaged: zero-copy receive");
-            StreamReader::new_ring(fd, ring)
+            debug!(qid = queue.qid(), "recv ring engaged: zero-copy receive");
+            StreamReader::new_ring(fd.clone(), ring)
         }
         None => {
             if recv_buf_bytes > 0 {
                 debug!(
-                    qid = queue.qid,
+                    qid = queue.qid(),
                     "recv ring unavailable (kernel gap); classic recv"
                 );
             }
-            StreamReader::new(fd, 64 * 1024)
+            StreamReader::new(fd.clone(), 64 * 1024)
         }
     };
 
@@ -409,7 +411,7 @@ async fn drive_recv(
         .map(|r| Rc::new(RingHandle { ring: Rc::clone(r) }) as Rc<dyn RingProvider>);
 
     loop {
-        if let Some(v) = queue.violation() {
+        if let Some(v) = queue.slots().violation() {
             return Err(RecvEnd::Poisoned(v));
         }
         // `fill_with_bid` bundles the sub-buffer id with the window so a
@@ -418,7 +420,7 @@ async fn drive_recv(
         let (window, window_bid) = reader.fill_with_bid().await?;
         // A poison raised while parked on the socket is acted on before the
         // window is claimed or dispatched.
-        if let Some(v) = queue.violation() {
+        if let Some(v) = queue.slots().violation() {
             return Err(RecvEnd::Poisoned(v));
         }
         if window.is_empty() {
@@ -551,7 +553,7 @@ async fn recv_tail_direct(
     mut data: DataPhase,
 ) -> Result<RecvPhase, RecvEnd> {
     let total = match data.kind {
-        PayloadKind::InCapsule => queue.slot(data.tag).data_len(),
+        PayloadKind::InCapsule => queue.slots().slot(data.tag).data_len(),
         PayloadKind::H2c { length, .. } => length,
     };
     let dest = (data.base + (total - data.remaining)) as usize;
@@ -562,7 +564,7 @@ async fn recv_tail_direct(
     // stable and the slot is `Receiving`).
     let mut subs = [(std::ptr::null_mut::<u8>(), 0usize); iotgt::engine::pool::MAX_SEGS];
     let nsub = {
-        let slot_data = queue.slot(data.tag).data();
+        let slot_data = queue.slots().slot(data.tag).data();
         fill_subsegs(&mut subs, slot_data.segs(), dest, remaining)
     };
 
@@ -635,7 +637,7 @@ async fn handle_pdu(
             // one contiguous segment, so a split/partial transfer can't use it
             // and falls through to the lease-and-copy path set up at R2T time.
             let retained = match ring_ctx {
-                Some(rc) if offset == 0 && length == queue.slot(tag).data_len() => {
+                Some(rc) if offset == 0 && length == queue.slots().slot(tag).data_len() => {
                     try_retain_payload(queue, rc, tag, payload_ptr, length as usize)
                 }
                 _ => false,
@@ -680,14 +682,14 @@ async fn handle_capsule_cmd(
     // even a genuinely over-submitting host is correctly flow-controlled,
     // not killed. Kernel nvmet differs: out of commands, nvmet_tcp_get_cmd
     // fails and the receive path errors out with -ENOMEM.
-    let Some(tag) = queue.await_tag().await else {
+    let Some(tag) = queue.slots().await_tag().await else {
         // Poisoned while parked; `violation()` is set.
-        return Err(match queue.violation() {
+        return Err(match queue.slots().violation() {
             Some(v) => RecvEnd::Poisoned(v),
             None => RecvEnd::Closed,
         });
     };
-    let slot = queue.slot(tag);
+    let slot = queue.slots().slot(tag);
     if data_len > 0 {
         // In-capsule payload follows the capsule on the wire.
         if data_len > crate::MDTS_BYTES {
@@ -702,10 +704,10 @@ async fn handle_capsule_cmd(
             None => false,
         };
         if !retained {
-            queue.lease_or_owned(tag, data_len as usize);
+            queue.slots().lease_or_owned(tag, data_len as usize);
         }
         slot.set_data_len(data_len);
-        queue.stash_cmd(tag, sqe);
+        queue.slots().stash_cmd(tag, sqe);
         Ok(Some(RecvPhase::Data(DataPhase {
             tag,
             base: 0,
@@ -730,23 +732,23 @@ async fn handle_capsule_cmd(
             let cqe = Cqe::new(
                 0,
                 queue.sqhd.advance(),
-                queue.qid,
+                queue.qid(),
                 sqe.cid.get(),
                 status::INVALID_FIELD | status::DNR,
             );
             queue.complete_receiving(tag, cqe);
             return Ok(None);
         }
-        queue.lease_or_owned(tag, length as usize);
+        queue.slots().lease_or_owned(tag, length as usize);
         slot.set_data_len(length);
         slot.set_recv_offset(0);
-        queue.stash_cmd(tag, sqe);
+        queue.slots().stash_cmd(tag, sqe);
         // Solicit the whole transfer with one R2T; the host may
         // split it into several H2CData PDUs.
         queue.solicit(tag, sqe.cid.get(), 0, length);
         Ok(None)
     } else {
-        queue.submit(tag, sqe);
+        queue.slots().submit(tag, sqe);
         Ok(None)
     }
 }
@@ -761,14 +763,14 @@ fn validate_h2c(
     length: u32,
     data_len: u32,
 ) -> Result<u16, RecvEnd> {
-    if usize::from(ttag) >= usize::from(queue.sqsize) {
+    if usize::from(ttag) >= usize::from(queue.sqsize()) {
         return Err(RecvEnd::Term(PduError {
             fes: pdu::fes::INVALID_PDU_HDR,
             fei: 10, // ttag field offset
         }));
     }
-    let slot = queue.slot(ttag);
-    let valid = slot.state() == iotgt::engine::queue::SlotState::Receiving
+    let slot = queue.slots().slot(ttag);
+    let valid = slot.state() == iotgt::engine::slotq::SlotState::Receiving
         && slot.cmd().cid.get() == cid
         && offset == slot.recv_offset()
         && offset

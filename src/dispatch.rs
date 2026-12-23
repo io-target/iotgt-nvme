@@ -206,7 +206,7 @@ impl<B: Backend> ConnCtx<B> {
         Cqe::new(
             result,
             self.sqhd.advance(),
-            self.queue.qid,
+            self.queue.qid(),
             cid,
             status_code,
         )
@@ -340,7 +340,7 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
 
     // Fabrics commands are legal on both queue types.
     if sqe.opcode == admin_opcode::FABRICS {
-        iotgt::engine::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
+        iotgt::engine::queue::stat_add(&ctx.queue.stats().other_cmds, 1);
         // The in-band authentication commands may await DH work done off
         // this thread. Boxed, so that rare wait does not grow every slot
         // task's future, the IO queues' included. An IO queue refuses them
@@ -357,7 +357,7 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
 
     match &ctx.role {
         Role::Admin(admin) => {
-            iotgt::engine::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
+            iotgt::engine::queue::stat_add(&ctx.queue.stats().other_cmds, 1);
             // Everything but Connect/Property requires an enabled
             // controller.
             if !admin.regs.borrow().ready() {

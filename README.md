@@ -66,7 +66,7 @@ cargo install --git https://github.com/io-target/iotgt-nvme
 
 (add `--no-default-features` for a TCP-only build). The package is not
 published to crates.io. It depends on the `iotgt` library through a git
-tag (see `Cargo.toml`).
+commit (see `Cargo.toml`).
 
 ## Running
 

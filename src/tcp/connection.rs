@@ -28,7 +28,7 @@ use iotgt::engine::backend::Backend;
 use iotgt::engine::pool::BufPool;
 use iotgt::engine::queue::QueueCore;
 use iotgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
-use iotgt::uring::ops;
+use iotgt::uring::ops::{self, SharedFd};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -67,8 +67,10 @@ pub struct QueueConn<B> {
 /// `on_ctx` runs once the dispatch context exists — the binary's admin
 /// thread uses it to register live controllers for AER nudges.
 pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<ConnCtx<B>>)) {
-    // The socket's raw fd, for the queue's tasks and the poison hook.
-    let fd = conn.fd.as_raw_fd();
+    // The socket: ring ops take it as a `SharedFd`, each keeping it open
+    // until its terminal CQE. The raw fd is for plain syscalls on it.
+    let sock = SharedFd::new(conn.fd);
+    let fd = sock.as_raw_fd();
     // Admin: a pool sized so its (synchronous) data leases never block.
     // IO: a shared pool deliberately smaller than depth × MDTS — slots
     // lease on demand and park / fall back under pressure.
@@ -89,7 +91,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         send_arena_bytes: 2 * usize::from(conn.sqsize) * ARENA_PER_ITEM,
         teardown_budget: TEARDOWN_BUDGET,
     });
-    log_registration(conn.qid, q.core().pool());
+    log_registration(conn.qid, q.core().slots().pool());
     close_on_poison(q.core(), fd);
     // One SQ-head counter per connection, shared by the send/recv paths and
     // the dispatch context.
@@ -128,7 +130,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // function used the fd, so an early panic closes the socket and
     // returns the permit (after the unstarted queue, declared later, has
     // disarmed its poison hook).
-    let mut resources = ConnResources::new(conn.fd, conn.permit);
+    let mut resources = ConnResources::new(sock.clone(), conn.permit);
     // One task per command slot: wait for the tag's next command, execute
     // it, and queue the completion for the send path.
     let exec_ctx = Rc::clone(&ctx);
@@ -148,7 +150,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     q.spawn_sender({
         let send = send_task(
             Rc::clone(&queue),
-            fd,
+            sock.clone(),
             conn.hdr_digest,
             conn.data_digest,
             conn.send_zc,
@@ -161,8 +163,11 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 
     // The Connect command was consumed on the control thread; run it
     // through the normal slot pipeline as this queue's first command.
-    let tag = queue.claim_tag().expect("fresh queue has free tags");
-    queue.submit(tag, conn.connect_sqe);
+    let tag = queue
+        .slots()
+        .claim_tag()
+        .expect("fresh queue has free tags");
+    queue.slots().submit(tag, conn.connect_sqe);
 
     // Receive path (this task). The admin queue (qid 0) never carries an H2C
     // write payload, so the zero-copy ring buys it nothing — skip it and keep
@@ -175,7 +180,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     };
     if let Err(err) = recv_loop(
         &queue,
-        fd,
+        &sock,
         conn.hdr_digest,
         conn.data_digest,
         recv_buf_bytes,
@@ -184,6 +189,9 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     {
         debug!(qid = conn.qid, "connection closed: {err}");
     }
+
+    // The socket closes with the last clone: leave that to `resources`.
+    drop(sock);
 
     // Teardown. Stop the liveness task: it holds the raw fd, so it must be
     // gone before the fd can be closed (an aborted task is never polled
@@ -265,13 +273,13 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 /// controller gone and takes it out of the registry.
 struct ConnResources {
     /// The socket and permit, until `hand_over`.
-    held: Option<(OwnedFd, ConnPermit)>,
+    held: Option<(SharedFd, ConnPermit)>,
     /// `Queue::shutdown` drained cleanly and freed them.
     freed: bool,
 }
 
 impl ConnResources {
-    fn new(fd: OwnedFd, permit: ConnPermit) -> Self {
+    fn new(fd: SharedFd, permit: ConnPermit) -> Self {
         ConnResources {
             held: Some((fd, permit)),
             freed: false,
@@ -280,7 +288,7 @@ impl ConnResources {
 
     /// Hand the socket and permit to `Queue::shutdown`. Until `settle`
     /// sees a clean teardown, the pair counts as leaked.
-    fn hand_over(&mut self) -> (OwnedFd, ConnPermit) {
+    fn hand_over(&mut self) -> (SharedFd, ConnPermit) {
         self.held.take().expect("handed over once")
     }
 
@@ -440,7 +448,7 @@ fn abort_connection(fd: RawFd) {
 /// `Queue::shutdown` (or the `Queue`'s drop) disarms it before the fd can
 /// be closed.
 fn close_on_poison(queue: &QueueCore<Sqe>, fd: RawFd) {
-    queue.set_poison_hook(Some(Box::new(move || {
+    queue.slots().set_poison_hook(Some(Box::new(move || {
         // SAFETY: the hook is disarmed before the fd is closed, so `fd` is
         // still the connection's socket; shutdown only signals.
         unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
@@ -472,11 +480,11 @@ fn spawn_liveness_task<B: Backend>(
             if sleep.await.is_err() {
                 return;
             }
-            let verdict = ctx.liveness_tick(queue.take_activity());
+            let verdict = ctx.liveness_tick(queue.slots().take_activity());
             if verdict != Verdict::Alive {
                 info!(
-                    qid = queue.qid,
-                    cntlid = queue.stats.owner.get(),
+                    qid = queue.qid(),
+                    cntlid = queue.stats().owner.get(),
                     ?verdict,
                     "closing connection"
                 );
@@ -494,20 +502,19 @@ fn spawn_liveness_task<B: Backend>(
 /// before freeing anything its gather send references.
 async fn send_task(
     queue: Rc<NvmeTcpQueue>,
-    fd: RawFd,
+    fd: SharedFd,
     hdr_digest: bool,
     data_digest: bool,
     send_zc: bool,
 ) {
-    if let Err(err) = send::send_loop(&queue, fd, hdr_digest, data_digest, send_zc).await {
-        debug!(qid = queue.qid, "send loop ended: {err}");
+    if let Err(err) = send::send_loop(&queue, &fd, hdr_digest, data_digest, send_zc).await {
+        debug!(qid = queue.qid(), "send loop ended: {err}");
         // A dead send path leaves the connection half-alive: the recv
         // loop keeps accepting commands whose responses can never ship,
         // and the host only notices at its IO timeout (~30 s). Shut the
         // socket down so the recv loop sees EOF and teardown runs now.
-        // SAFETY: the fd is closed only after this task has finished (or
-        // never, if the queue leaks); shutdown only signals, never frees.
-        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+        // SAFETY: `fd` keeps the socket open; shutdown only signals.
+        unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
     }
 }
 
@@ -577,7 +584,7 @@ mod tests {
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let core = QueueCore::new(1, 4, 4096, Sqe::zeroed());
         close_on_poison(&core, a.as_raw_fd());
-        core.poison(violation());
+        core.slots().poison(violation());
         let mut buf = [0u8; 1];
         assert_eq!(b.read(&mut buf).unwrap(), 0);
     }
@@ -716,7 +723,7 @@ mod tests {
             await_response(&mut peer).await;
             let core = core.borrow_mut().take().expect("on_ctx ran");
 
-            core.poison(violation());
+            core.slots().poison(violation());
             await_finished(&task).await;
             assert_eq!(
                 active.load(Ordering::Relaxed),
@@ -767,7 +774,7 @@ mod tests {
         let (ours, _peer) = UnixStream::pair().unwrap();
         let active = Arc::new(AtomicUsize::new(1));
         let mut resources =
-            ConnResources::new(OwnedFd::from(ours), ConnPermit::new(Arc::clone(&active)));
+            ConnResources::new(SharedFd::new(ours), ConnPermit::new(Arc::clone(&active)));
         let leaked = leaked_connections();
 
         // What `Queue::shutdown` does with `R` on a leak.
@@ -789,7 +796,7 @@ mod tests {
         let (ours, _peer) = UnixStream::pair().unwrap();
         let active = Arc::new(AtomicUsize::new(1));
         let mut resources =
-            ConnResources::new(OwnedFd::from(ours), ConnPermit::new(Arc::clone(&active)));
+            ConnResources::new(SharedFd::new(ours), ConnPermit::new(Arc::clone(&active)));
 
         drop(resources.hand_over());
         resources.settle(Teardown::Clean);

@@ -151,7 +151,7 @@ impl Transport for RdmaTransport {
         let adapted = |ctx: &std::rc::Rc<crate::dispatch::ConnCtx<AnyBackend>>| {
             let (alive, deliver) = ctx.ctrl_link();
             on_ctx(ConnHandles {
-                stats: std::rc::Rc::clone(&ctx.queue.stats),
+                stats: std::rc::Rc::clone(ctx.queue.stats()),
                 events: CtrlLink { alive, deliver },
             });
         };

@@ -45,19 +45,21 @@ work.
 
 ### Working with a local library checkout
 
-`iotgt` is a git dependency on a tag (`tag = "v0.1.0"` in `Cargo.toml`,
-for both the dependency and the dev-dependency). To work on both at
-once, clone `iotgt` beside this repository and create an uncommitted
-(git-ignored) `.cargo/config.toml`, as the comment in `Cargo.toml`
-shows:
+`iotgt` is a git dependency on a commit of the library's `main` branch
+(`rev` in `Cargo.toml`, the same for the dependency and the
+dev-dependency). To work on both at once, clone `iotgt` beside this
+repository and create an uncommitted (git-ignored)
+`.cargo/config.toml`, as the comment in `Cargo.toml` shows:
 
 ```toml
 [patch."https://github.com/io-target/iotgt"]
 iotgt = { path = "../iotgt" }
 ```
 
-Library API changes land in the `iotgt` repository first and get a new
-tag there; this repository then bumps the tag in `Cargo.toml`.
+Library API changes land on `main` of the `iotgt` repository first; this
+repository then changes both `rev`s in `Cargo.toml` to the new commit.
+Remove the patch before the build that updates `Cargo.lock`: with it, the
+lock file records no source for `iotgt`.
 
 ### VM interop (primary acceptance test)
 

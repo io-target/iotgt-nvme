@@ -20,7 +20,7 @@ use crate::subsystem::{Namespace, PortConfig, Subsystem};
 use iotgt::backend::AnyBackend;
 use iotgt::control::config::BackendConfig;
 use iotgt::control::server::{CtlOps, Response, build_backend};
-use iotgt::engine::Backend;
+use iotgt::engine::backend::Backend;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
@@ -251,7 +251,7 @@ impl NvmeCtl {
                 }
                 let backend = match build_backend(&backend, self.port.recv_buf_bytes > 0) {
                     Ok(backend) => backend,
-                    Err(err) => return Response::err(err),
+                    Err(err) => return Response::err(err.to_string()),
                 };
                 let ns = Namespace {
                     nsid,

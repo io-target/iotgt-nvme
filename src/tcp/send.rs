@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::tcp::queue::{NvmeTcpQueue, SendWork};
 use crate::{digest, pdu};
 use iotgt::stream::{Staged, StreamSender};
+use iotgt::uring::ops::SharedFd;
 use iotgt::uring::sendbatch::GatherBatch;
 use tracing::debug;
 
@@ -60,7 +61,7 @@ pub(in crate::tcp) fn stage_send_work(
                     data_digest,
                 );
                 gather.push_arena(n);
-                let slot_data = queue.slot(completion.tag).data();
+                let slot_data = queue.slots().slot(completion.tag).data();
                 // The payload rides in place from the slot buffer's
                 // segments (one when contiguous); the slot stays claimed
                 // until release_tag after the batch send completes.
@@ -70,7 +71,17 @@ pub(in crate::tcp) fn stage_send_work(
                         break;
                     }
                     let take = remaining.min(seg.len);
-                    gather.push_raw(seg.ptr.cast_const(), take);
+                    // SAFETY: `take` bytes of a segment of the slot's data
+                    // buffer. The slot keeps that buffer until `release_tag`,
+                    // which `StreamSender` calls after this batch's send and,
+                    // for a zero-copy one, its notification
+                    // (`release_class`). The buffer is a lease of the
+                    // registered pool, except the private one that
+                    // `lease_or_owned` gives when the pool is exhausted: a
+                    // fixed-buffer send of that is refused by the kernel,
+                    // which checks the range (EFAULT), and `StreamSender`
+                    // sends the batch again without the fixed buffer.
+                    unsafe { gather.push_raw(seg.ptr.cast_const(), take) };
                     remaining -= take;
                 }
                 // Account this item's payload so the sender can pick copy vs
@@ -111,7 +122,7 @@ pub(in crate::tcp) fn release_class(work: &SendWork) -> Staged {
 /// item's tag release.
 pub(in crate::tcp) async fn send_loop(
     queue: &Rc<NvmeTcpQueue>,
-    fd: i32,
+    fd: &SharedFd,
     hdr_digest: bool,
     data_digest: bool,
     send_zc: bool,
@@ -120,17 +131,17 @@ pub(in crate::tcp) async fn send_loop(
     // install (`run_queue`), so headers and slot payloads share one buf_index —
     // enabling vectored fixed-buffer ZC sends (no per-send IOMMU map). `None`
     // (pool unregistered) keeps the heap arena + plain SENDMSG_ZC path.
-    let pool = queue.slots.pool();
+    let pool = queue.slots().pool();
     // Keep the reserved length rather than dropping it: it is what makes the
     // unsafe call below sound, and checking the value we hold beats trusting
     // that the reservation in connection.rs still matches this sizing.
     let pool_arena = pool.send_arena().and_then(|(ptr, len)| {
-        let need = 2 * usize::from(queue.sqsize) * ARENA_PER_ITEM;
+        let need = 2 * usize::from(queue.sqsize()) * ARENA_PER_ITEM;
         assert!(
             len >= need,
             "send arena is {len} bytes, need {need} for two {ARENA_PER_ITEM}-byte gathers \
              across {} slots",
-            queue.sqsize,
+            queue.sqsize(),
         );
         pool.buf_index().map(|idx| (ptr, idx))
     });
@@ -146,7 +157,7 @@ pub(in crate::tcp) async fn send_loop(
     // function returns.
     let mut sender = unsafe {
         StreamSender::new(
-            queue.sqsize,
+            queue.sqsize(),
             ARENA_PER_ITEM,
             IOVS_PER_ITEM,
             pool_arena,
@@ -157,7 +168,7 @@ pub(in crate::tcp) async fn send_loop(
         .run(
             fd,
             send_zc,
-            &queue.slots,
+            queue.slots(),
             &queue.send,
             |gather, work: &SendWork| {
                 stage_send_work(gather, queue, work, hdr_digest, data_digest);
@@ -168,7 +179,7 @@ pub(in crate::tcp) async fn send_loop(
     if send_zc {
         let s = sender.stats();
         debug!(
-            qid = queue.qid,
+            qid = queue.qid(),
             zc_batches = s.zc_batches,
             zc_copied = s.zc_copied,
             zc_fallbacks = s.zc_fallbacks,
@@ -221,23 +232,23 @@ mod gather_tests {
         use iotgt::engine::pool::PAGE;
         // Fragment a 4-page pool so a 2-page read lease must scatter.
         let queue = test_queue(8, 4 * PAGE, false);
-        let a = queue.pool().alloc(PAGE).unwrap();
-        let _b = queue.pool().alloc(PAGE).unwrap();
-        let c = queue.pool().alloc(PAGE).unwrap();
-        let _d = queue.pool().alloc(PAGE).unwrap();
+        let a = queue.slots().pool().alloc(PAGE).unwrap();
+        let _b = queue.slots().pool().alloc(PAGE).unwrap();
+        let c = queue.slots().pool().alloc(PAGE).unwrap();
+        let _d = queue.slots().pool().alloc(PAGE).unwrap();
         drop(a);
         drop(c); // free pages 0 and 2 — two non-adjacent holes
-        queue.lease_or_owned(2, 2 * PAGE);
+        queue.slots().lease_or_owned(2, 2 * PAGE);
         assert!(
-            !queue.slot(2).data().is_contiguous(),
+            !queue.slots().slot(2).data().is_contiguous(),
             "the 2-page lease should be scattered across the holes"
         );
 
         #[allow(clippy::cast_possible_truncation)]
         let payload: Vec<u8> = (0..(2 * PAGE) as u32).map(|i| (i % 251) as u8).collect();
-        queue.slot(2).data().write_at(0, &payload);
+        queue.slots().slot(2).data().write_at(0, &payload);
 
-        let mut g = gather_for(queue.sqsize);
+        let mut g = gather_for(queue.sqsize());
         let cqe = Cqe::new(0, 1, 1, 7, 0);
         #[allow(clippy::cast_possible_truncation)]
         let item = SendWork::Response(Completion {
@@ -272,10 +283,10 @@ mod gather_tests {
         let queue = test_queue(4, 128 * 1024, false);
         #[allow(clippy::cast_possible_truncation)]
         let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
-        queue.lease_or_owned(2, 1000);
-        queue.slot(2).data().write_at(0, &payload);
+        queue.slots().lease_or_owned(2, 1000);
+        queue.slots().slot(2).data().write_at(0, &payload);
 
-        let mut g = gather_for(queue.sqsize);
+        let mut g = gather_for(queue.sqsize());
         let cqe = Cqe::new(0, 1, 1, 7, 0);
         let items = [
             SendWork::R2t {
@@ -319,10 +330,10 @@ mod gather_tests {
         // capsule; digests off exercises the bare-header layout.
         let queue = test_queue(4, 128 * 1024, true);
         let payload = [0xa5u8; 512];
-        queue.lease_or_owned(1, 512);
-        queue.slot(1).data().write_at(0, &payload);
+        queue.slots().lease_or_owned(1, 512);
+        queue.slots().slot(1).data().write_at(0, &payload);
 
-        let mut g = gather_for(queue.sqsize);
+        let mut g = gather_for(queue.sqsize());
         let read_cqe = Cqe::new(0, 1, 1, 5, 0);
         let flush_cqe = Cqe::new(0, 2, 1, 6, 0);
         let items = [
