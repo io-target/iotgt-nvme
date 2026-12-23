@@ -295,7 +295,7 @@ More on these steps:
   | Limit | Up to | Enforced by |
   |-------|-------|-------------|
   | 10 s, `NvmeConfig::icreq_timeout` (TCP only) | a complete ICReq, the TLS handshake included | `TcpTransport::handshake` |
-  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | the whole Connect | TCP: the harness, by dropping `TcpTransport::handshake`. Not on RDMA yet |
+  | 120 s, `TargetConfig::handshake_timeout` (the setup deadline) | the whole Connect | TCP: the harness, by dropping `TcpTransport::handshake`. RDMA: `run_conn` (`RdmaConn::connect_by`), as the Connect arrives in `run_queue`; it also disconnects the host. |
 
   Without them, 256 silent peers (the connection limit) would lock out
   every host; no login is needed for that. The second is long because
@@ -303,7 +303,7 @@ More on these steps:
   first IO Connect: with TLS, four queues have taken 12 s in a busy VM.
   Neither limits how many slots one peer takes, nor how long a host whose
   Connect succeeded keeps its slot. Tests: `tests/setup_deadline.rs`,
-  `tests/tls.rs`.
+  `tests/tls.rs`, `rxe_silent_host_is_disconnected_at_the_deadline`.
 - **Receive.** nvmet avoids running out of tags by allocating
   2 × sqsize commands; it does not wait. The liveness tick reads the
   queue's activity once per tick, so every submit path counts as

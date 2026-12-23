@@ -124,7 +124,7 @@ impl Transport for RdmaTransport {
 
     async fn handshake(
         raw: RdmaRaw<CmReq>,
-        _cfg: Arc<TargetConfig>,
+        cfg: Arc<TargetConfig>,
         port: Arc<NvmePort>,
         permit: ConnPermit,
     ) -> io::Result<(Route, RdmaConn)> {
@@ -141,6 +141,9 @@ impl Transport for RdmaTransport {
                 registry: Arc::clone(&port.registry),
                 permit,
                 stop: raw.stop,
+                // The harness's deadline ends with this function; the wait
+                // for the Connect gets the same limit, from the same start.
+                connect_by: crate::config::setup_deadline(cfg.handshake_timeout),
             },
         ))
     }
