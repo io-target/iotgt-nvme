@@ -273,3 +273,78 @@ fn kernel_bidirectional_exchanges_verify() {
     }
     assert_eq!(seen, 2, "two bidirectional fixtures");
 }
+
+/// One vector of the kernel's KUnit test of the TLS PSK that secure
+/// concatenation derives (`drivers/nvme/common/tests/auth_kunit.c`,
+/// `test_nvme_auth_derive_tls_psk_hmac_sha256/384/512`).
+struct ConcatVector {
+    hash: dhchap::HashId,
+    /// `HMAC(Ks, C1 || C2)`.
+    psk: &'static str,
+    /// The Base64 PSK digest and the TLS PSK; none for SHA-512, which
+    /// has no digest.
+    derived: Option<(&'static str, &'static str)>,
+}
+
+const CONCAT_VECTORS: [ConcatVector; 3] = [
+    ConcatVector {
+        hash: dhchap::HashId::Sha256,
+        psk: "1733c59fa7f48fcf37f5f26fc4ff0268ad4f78e030f4f3b0bfd1d47e7bb1447a",
+        derived: Some((
+            "OldoKuTfKddMuyCznAZojkWD7P4D9/AtzDzLimtOxqI=",
+            "3c17da628474a04d2247c4cab47968c915388193f7c071bd9489cc3666cd7cc8",
+        )),
+    },
+    ConcatVector {
+        hash: dhchap::HashId::Sha384,
+        psk: "f14b2dd3234c459694d3bc63f8968bd6b37c2c6de849e22e118749001ce4bbe8\
+              640b9e3a748cb11ce4b1d71d359cce39",
+        derived: Some((
+            "cffMWk8TSS7HOQebjgYEIkrPrjWPV4JE5cdPB8WhEvY4JBW5YynKyv66XscN4A9n",
+            "2774753233537b3fa50eb7d16a8e43457d85f4906c005b2236616c5d80939d08\
+             98fff15bb8b77119d2be0aac423e7590",
+        )),
+    },
+    ConcatVector {
+        hash: dhchap::HashId::Sha512,
+        psk: "9c9f089a618b47d2d75f4b6c28070424487b445dd96e70c4c09b55e8b6000152\
+              a3363c3454043f38f0b85036ded40655350aa87b8b6a282b5c1acae16233dd5b",
+        derived: None,
+    },
+];
+
+/// The inputs the KUnit test fixes: Ks is `'A' + i`, C1 is `i`, C2 is
+/// `0xff - i`, each as long as the hash; the NQNs are these two words.
+#[test]
+fn concatenation_psk_matches_the_kernel_kunit_vectors() {
+    for v in &CONCAT_VECTORS {
+        let hl = v.hash.digest_len();
+        let ks: Vec<u8> = (0..hl).map(|i| b'A' + u8::try_from(i).unwrap()).collect();
+        let c1: Vec<u8> = (0..hl).map(|i| u8::try_from(i).unwrap()).collect();
+        let c2: Vec<u8> = (0..hl).map(|i| 0xff - u8::try_from(i).unwrap()).collect();
+        let name = v.hash.name();
+
+        let psk = dhchap::generated_psk(v.hash, &ks, &c1, &c2);
+        assert_eq!(*psk, unhex(v.psk), "{name}: generated PSK");
+        let digest = dhchap::psk_digest(v.hash, &psk, "hostnqn", "subsysnqn");
+        let concat = dhchap::concat_psk(v.hash, &ks, &c1, &c2, "hostnqn", "subsysnqn");
+        let Some((want_digest, want_tls_psk)) = v.derived else {
+            assert_eq!(digest, None, "{name}: no digest is defined");
+            assert!(concat.is_none(), "{name}: no TLS PSK");
+            continue;
+        };
+        let digest = digest.expect("a digest");
+        assert_eq!(digest, want_digest, "{name}: PSK digest");
+        let tls_psk = dhchap::derive_tls_psk(v.hash, &psk, &digest).expect("a TLS PSK");
+        assert_eq!(*tls_psk, unhex(want_tls_psk), "{name}: TLS PSK");
+
+        // The whole derivation, and the identity the host offers.
+        let concat = concat.expect("a generated PSK");
+        assert_eq!(*concat.key, unhex(want_tls_psk), "{name}: TLS PSK");
+        assert_eq!(
+            concat.identity,
+            format!("NVMe1G{:02} hostnqn subsysnqn {want_digest}", v.hash.id()),
+            "{name}: identity"
+        );
+    }
+}
