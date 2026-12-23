@@ -25,7 +25,6 @@ use crate::tcp::queue::{Completion, NvmeTcpQueue, SendWork};
 use crate::tcp::recv::recv_loop;
 use crate::tcp::send::{self, ARENA_PER_ITEM};
 use iotgt::engine::backend::Backend;
-use iotgt::engine::pool::BufPool;
 use iotgt::engine::queue::QueueCore;
 use iotgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
 use iotgt::uring::ops::{self, SharedFd};
@@ -86,7 +85,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // buffer, so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED,
     // and reserves the send path's header arena from it, so arena and
     // payloads share one buf_index for vectored fixed-buffer ZC sends.
-    let mut q: Queue<Sqe, SendWork> = Queue::install(QueueConfig {
+    let installed = Queue::<Sqe, SendWork>::install(QueueConfig {
         qid: conn.qid,
         sqsize: conn.sqsize,
         pool_bytes,
@@ -94,7 +93,24 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         send_arena_bytes: 2 * usize::from(conn.sqsize) * ARENA_PER_ITEM,
         teardown_budget: TEARDOWN_BUDGET,
     });
-    log_registration(conn.qid, q.core().slots().pool());
+    let mut q = match installed {
+        Ok(q) => q,
+        Err(err) => {
+            // The error says what to change; returning closes the socket.
+            warn!(
+                qid = conn.qid,
+                pool_bytes, "connection refused, no IO buffers: {err}"
+            );
+            return;
+        }
+    };
+    let pool = q.core().slots().pool();
+    debug!(
+        qid = conn.qid,
+        idx = pool.buf_index(),
+        reserved = pool.send_arena().is_some(),
+        "pool buffer registered: fixed disk IO + send arena"
+    );
     close_on_poison(q.core(), fd);
     // One SQ-head counter per connection, shared by the send/recv paths and
     // the dispatch context.
@@ -329,28 +345,6 @@ impl Drop for ConnResources {
             None if !self.freed => iotgt::engine::permit::record_leaked_connection(),
             None => {}
         }
-    }
-}
-
-/// Log how the pool-arena registration went. Only a full table is worth a
-/// warning (the connection loses the optimization); no kernel support is
-/// expected and stays quiet.
-fn log_registration(qid: u16, pool: &BufPool) {
-    match pool.buf_index() {
-        Some(idx) => {
-            let reserved = pool.send_arena().is_some();
-            debug!(
-                qid,
-                idx, reserved, "pool buffer registered: fixed disk IO + send arena"
-            );
-        }
-        None if iotgt::uring::fixed_buffers_supported() => {
-            warn!(
-                qid,
-                "fixed-buffer table full; disk IO on plain readv/writev"
-            );
-        }
-        None => debug!(qid, "no kernel fixed-buffer support; plain readv/writev"),
     }
 }
 

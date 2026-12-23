@@ -61,7 +61,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use rdma_mummy_sys::{ibv_post_recv, ibv_recv_wr};
 
-use crate::rdma::cmproto::{CM_FMT_1_0, CmRep};
+use crate::rdma::cmproto::{CM_FMT_1_0, CmRej, CmRep, reject_status};
 use crate::rdma::flow::{
     self, CAPSULE_LEN, Capsule, CommandFlow, FlowError, Flush, ICD_LEN, PendingRead, RdmaResp,
     SQE_LEN,
@@ -1232,6 +1232,79 @@ pub struct RdmaConn {
     pub stop: Arc<Notify>,
 }
 
+/// Everything of an accepted [`RdmaConn`] that can fail before the CM accept:
+/// the QP on the cm_id's own device context, driven to RTS, the [`Queue`] and
+/// its verbs side, with the RECVs posted. Also returns the initiator depth
+/// for the CM reply. An error releases everything.
+#[allow(clippy::type_complexity)]
+fn build_queue(
+    id: &Identifier,
+    qid: u16,
+    sqsize: u16,
+    port: &PortConfig<AnyBackend>,
+) -> io::Result<(Queue<Sqe, RdmaResp>, Rc<SqHead>, RdmaQueue, u8)> {
+    let dev = id
+        .get_device_context()
+        .ok_or_else(|| io::Error::other("connect request without device context"))?;
+
+    let (pd, channel, cq, qp) = build_conn_resources(&dev, sqsize, qid, port.queue_buf_bytes)?;
+    id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
+    id.get_qp_attr(QueuePairState::ReadyToReceive)?.apply(&qp)?;
+    // librdmacm has already computed this QP's `max_rd_atomic` (the max
+    // write-data RDMA READs we can have outstanding) into the RTS attr as
+    // min(the request's initiator_depth, device `max_qp_init_rd_atom`). Capture
+    // it so the CM accept reply advertises the *same* value as the QP holds —
+    // see the `accept` call in `run_conn`.
+    let mut rts_attr = id.get_qp_attr(QueuePairState::ReadyToSend)?;
+    let initiator_depth = rts_attr.max_read_atomic();
+    // Widen the IO queues' RC ACK timeout to 4.096us * 2^20 (~4.3s).
+    // librdmacm derives a short timeout from the CM path; under sustained large
+    // writes the host can retransmit before the target's batched RDMA READs
+    // drain, tripping local_ack_timeout_err -> transport-retry exhaustion. But
+    // NEVER widen the admin queue (qid 0): it carries the keep-alive, and a 4.3s
+    // retransmit on a lost admin ACK would exceed the host KATO (which the harness
+    // does not bump) and wedge QID 0 — the very stall we are avoiding. Admin keeps
+    // the CM-default (short) timeout so keep-alive recovers fast. Diagnostic
+    // mitigation, not a final design choice.
+    if qid != 0 {
+        rts_attr.setup_timeout(20);
+        tracing::debug!(qid, ack_timeout = 20, "widened IO-queue RC ACK timeout");
+    }
+    rts_attr.apply(&qp)?;
+
+    // Admin: a pool sized so its (synchronous) data leases never block. IO:
+    // the port's shared pool, deliberately smaller than depth × MDTS; a write
+    // that cannot lease waits on `pool_wait`.
+    let pool_bytes = if qid == 0 {
+        usize::from(sqsize).max(1) * crate::ADMIN_DATA_MAX
+    } else {
+        port.queue_buf_bytes
+    };
+    // `install` also registers the pool arena as an io_uring fixed buffer (or
+    // fails), so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED: the
+    // kernel reuses the pre-pinned mapping instead of get_user_pages + IOMMU-
+    // mapping the pages on every IO (measured at ~7% of the io-thread on 4k
+    // randwrite). RDMA reserves no send arena: its responses are verbs WRs.
+    let q: Queue<Sqe, RdmaResp> = Queue::install(QueueConfig {
+        qid,
+        sqsize,
+        pool_bytes,
+        init: Sqe::zeroed(),
+        send_arena_bytes: 0,
+        teardown_budget: TEARDOWN_BUDGET,
+    })?;
+    // One SQ-head counter per connection, shared by the command flow and the
+    // dispatch context. RDMA hosts never disable SQ flow control here.
+    let sqhd = SqHead::new(sqsize, false);
+    // Declared after `q`, so an early return drops the verbs side (QP first,
+    // then the MRs) before the unstarted queue releases its arena; `RdmaQueue`
+    // also holds its own reference to the arena.
+    let mut rdma = RdmaQueue::new(&q, pd, channel, Rc::new(cq), qp, Rc::clone(&sqhd))?;
+    // Post RECVs + arm before accepting, so the host's first capsule is caught.
+    rdma.prime()?;
+    Ok((q, sqhd, rdma, initiator_depth))
+}
+
 /// Build the queue for an accepted [`RdmaConn`] and drive it to completion:
 /// build the QP on the cm_id's own device context and drive it to RTS via the
 /// CM-derived attributes, install the [`Queue`] and its verbs side, prime the
@@ -1258,69 +1331,18 @@ pub async fn run_conn(
         permit,
         stop,
     } = conn;
-    let dev = id
-        .get_device_context()
-        .ok_or_else(|| io::Error::other("connect request without device context"))?;
-
     // hsqsize is 0-based; clamp the queue depth to what we advertise (admin to the
     // fabrics AQ depth) so a buggy/hostile host can't over-size the QP/recv_buf.
     let sqsize = clamp_sqsize(qid, hsqsize, port.io_queue_size);
-    let (pd, channel, cq, qp) = build_conn_resources(&dev, sqsize, qid, port.queue_buf_bytes)?;
-    id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
-    id.get_qp_attr(QueuePairState::ReadyToReceive)?.apply(&qp)?;
-    // librdmacm has already computed this QP's `max_rd_atomic` (the max
-    // write-data RDMA READs we can have outstanding) into the RTS attr as
-    // min(the request's initiator_depth, device `max_qp_init_rd_atom`). Capture
-    // it so the CM accept reply advertises the *same* value as the QP holds —
-    // see the `accept` call below.
-    let mut rts_attr = id.get_qp_attr(QueuePairState::ReadyToSend)?;
-    let initiator_depth = rts_attr.max_read_atomic();
-    // Widen the IO queues' RC ACK timeout to 4.096us * 2^20 (~4.3s).
-    // librdmacm derives a short timeout from the CM path; under sustained large
-    // writes the host can retransmit before the target's batched RDMA READs
-    // drain, tripping local_ack_timeout_err -> transport-retry exhaustion. But
-    // NEVER widen the admin queue (qid 0): it carries the keep-alive, and a 4.3s
-    // retransmit on a lost admin ACK would exceed the host KATO (which the harness
-    // does not bump) and wedge QID 0 — the very stall we are avoiding. Admin keeps
-    // the CM-default (short) timeout so keep-alive recovers fast. Diagnostic
-    // mitigation, not a final design choice.
-    if qid != 0 {
-        rts_attr.setup_timeout(20);
-        tracing::debug!(qid, ack_timeout = 20, "widened IO-queue RC ACK timeout");
-    }
-    rts_attr.apply(&qp)?;
-
-    // Admin: a pool sized so its (synchronous) data leases never block. IO:
-    // the port's shared pool, deliberately smaller than depth × MDTS; a write
-    // that cannot lease waits on `pool_wait`.
-    let pool_bytes = if qid == 0 {
-        usize::from(sqsize).max(1) * crate::ADMIN_DATA_MAX
-    } else {
-        port.queue_buf_bytes
-    };
-    // `install` also registers the pool arena as an io_uring fixed buffer (best
-    // effort), so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED: the
-    // kernel reuses the pre-pinned mapping instead of get_user_pages + IOMMU-
-    // mapping the pages on every IO (measured at ~7% of the io-thread on 4k
-    // randwrite). RDMA reserves no send arena: its responses are verbs WRs.
-    let mut q: Queue<Sqe, RdmaResp> = Queue::install(QueueConfig {
-        qid,
-        sqsize,
-        pool_bytes,
-        init: Sqe::zeroed(),
-        send_arena_bytes: 0,
-        teardown_budget: TEARDOWN_BUDGET,
-    });
-    // One SQ-head counter per connection, shared by the command flow and the
-    // dispatch context. RDMA hosts never disable SQ flow control here.
-    let sqhd = SqHead::new(sqsize, false);
-    // Declared after `q`, so an early return drops the verbs side (QP first,
-    // then the MRs) before the unstarted queue releases its arena; `RdmaQueue`
-    // also holds its own reference to the arena.
-    let mut rdma = RdmaQueue::new(&q, pd, channel, Rc::new(cq), qp, Rc::clone(&sqhd))?;
+    // `q` comes first, so that an early return below drops the verbs side
+    // (QP first, then the MRs) before the unstarted queue releases its arena.
+    let (mut q, sqhd, mut rdma, initiator_depth) = build_queue(&id, qid, sqsize, &port)
+        .inspect_err(|_| {
+            // Tell the host, as nvmet does: it would wait for the CM's
+            // retries to run out.
+            let _ = id.reject(&CmRej::new(reject_status::NO_RSC).to_bytes());
+        })?;
     let qp_num = rdma.qp_number();
-    // Post RECVs + arm before accepting, so the host's first capsule is caught.
-    rdma.prime()?;
     // crqsize is 0-based: report the (possibly clamped) queue size we built so
     // the host sizes its queue to match.
     let rep = CmRep {
@@ -1791,7 +1813,8 @@ mod tests {
                 init: Sqe::zeroed(),
                 send_arena_bytes: 0,
                 teardown_budget: Duration::from_secs(2),
-            });
+            })
+            .expect("install");
             let (connect, data) = discovery_connect(1);
             let ctx = ConnCtx::new_admin(
                 Rc::clone(q.core()),
@@ -1870,7 +1893,8 @@ mod tests {
                     init: Sqe::zeroed(),
                     send_arena_bytes: 0,
                     teardown_budget: Duration::from_secs(2),
-                });
+                })
+                .expect("install");
                 let (connect, data) = discovery_connect(1);
                 let ctx = ConnCtx::new_admin(
                     Rc::clone(q.core()),

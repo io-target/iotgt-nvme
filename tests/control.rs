@@ -584,7 +584,7 @@ fn assert_silent(client: &mut Client, what: &str) {
         .set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
     let mut byte = [0u8; 1];
-    let err = std::io::Read::read(client.stream(), &mut byte)
+    let err = common::read_some(client.stream(), &mut byte)
         .expect_err(&format!("{what} must not receive an AEN"));
     assert!(
         matches!(

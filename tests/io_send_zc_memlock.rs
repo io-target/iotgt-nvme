@@ -1,16 +1,18 @@
 #![allow(clippy::cast_possible_truncation)] // test sizes bounded by constants
 
-//! Regression test for the SENDMSG_ZC pinned-page budget: zero-copy
-//! sends charge pinned pages against the per-user RLIMIT_MEMLOCK
-//! (io_uring returns ENOMEM past it), and a full-depth 128K batch can
-//! exceed the budget on its own. The send path must fall back to the
-//! copying SENDMSG for the rest of the batch instead of killing the
-//! send task — which left the connection half-alive until the host's
-//! 30 s IO timeout (the field symptom: ~27 s of zero IOPS, then a
-//! controller reset).
+//! `--send-zc` goes on when `RLIMIT_MEMLOCK` drops below one slot buffer
+//! after the queue is up. The queue's buffers are registered with io_uring
+//! at Connect, and a vectored fixed-buffer send reuses that registration,
+//! so the lower limit must not fail a send, nor end the send task (the
+//! host would see no completions until its 30 s IO timeout).
+//!
+//! This does not reach the sender's copy fallback for a send that fails
+//! with ENOMEM: only plain SENDMSG_ZC pins pages, and an IO queue whose
+//! buffers cannot be registered is refused. That code is in the library,
+//! and so is its missing test (io-target/iotgt issue 11).
 //!
 //! This file holds exactly one test: the rlimit is process-wide, so
-//! it must not share a binary with tests that need real ZC budget.
+//! it must not share a binary with other tests.
 
 mod common;
 
@@ -24,9 +26,8 @@ const BLOCK: u64 = 512;
 const BIG: u32 = 131_072;
 const DEPTH: u16 = 8;
 
-/// Cap RLIMIT_MEMLOCK below one slot buffer (process-wide), so every
-/// ZC pin attempt fails with ENOMEM regardless of ambient per-user
-/// pinned memory.
+/// Cap RLIMIT_MEMLOCK below one slot buffer (process-wide), so any send
+/// that pinned its pages would fail with ENOMEM.
 fn cap_memlock() {
     let cap = libc::rlimit {
         rlim_cur: 64 * 1024,
@@ -54,8 +55,8 @@ fn zc_survives_memlock_exhaustion() {
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);
     let mut io = Client::handshake(addr, false, false);
     io.connect(1, DEPTH, cntlid, 1);
-    // Without the fallback the send task dies on the first ZC pin and
-    // the reads below never complete; fail fast instead of hanging.
+    // Should the send task end on a failed send, the reads below never
+    // complete; fail fast instead of hanging.
     io.stream()
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -82,7 +83,7 @@ fn zc_survives_memlock_exhaustion() {
     assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
 
     // Full-depth 128K read bursts: every response batch takes the ZC
-    // path and every pin attempt ENOMEMs.
+    // path.
     for round in 0..10 {
         for cid in 0..DEPTH {
             let mut sqe = rw_sqe(spec::io_opcode::READ, 100 + cid, 0, nlb0, BIG, true);

@@ -513,7 +513,7 @@ dependencies = [
 [[package]]
 name = "iotgt"
 version = "0.1.0"
-source = "git+https://github.com/io-target/iotgt?rev=175535739713dc009739afdf625093181709bfaa#175535739713dc009739afdf625093181709bfaa"
+source = "git+https://github.com/io-target/iotgt?rev=231ebc1678e3ddf79318a7c0d85264c913789483#231ebc1678e3ddf79318a7c0d85264c913789483"
 dependencies = [
  "core_affinity",
  "io-uring",

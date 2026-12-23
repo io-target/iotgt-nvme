@@ -30,7 +30,11 @@ path:
 
 ## Requirements
 
-- Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era)
+- Linux ≥ 6.15 (io_uring vectored fixed buffers)
+- root (`CAP_IPC_LOCK`), or an `RLIMIT_MEMLOCK` (`ulimit -l`) above the
+  data buffers of all connections: a queue whose buffers io_uring cannot
+  register is refused. The usual 8 MiB is too small for one IO queue
+  with the default `--queue-buf-mb 8`. `cargo test` needs it raised too
 - Rust ≥ 1.91 stable
 - for the `rdma` feature (default-on; the NVMe/RDMA transport, which
   turns on `iotgt/rdma`): the rdma-core headers (`libibverbs-dev`,

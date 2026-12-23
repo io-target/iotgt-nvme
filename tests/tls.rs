@@ -193,7 +193,7 @@ fn serve_io(mut admin: Client, mut io: Client) {
 fn closed_without_an_answer(stream: &mut TcpStream, limit: Duration) -> Result<(), String> {
     stream.set_read_timeout(Some(limit)).unwrap();
     let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
+    match common::read_some(stream, &mut buf) {
         Ok(0) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
         Ok(n) => Err(format!(
@@ -622,7 +622,7 @@ fn a_tls_host_that_stopped_reading_is_reset_at_teardown() {
 fn closed_without_a_record(tls: &mut TlsStream) {
     let mut buf = [0u8; 64];
     tls.socket().set_read_timeout(Some(AT_ONCE)).unwrap();
-    match tls.socket().read(&mut buf) {
+    match common::read_some(tls.socket(), &mut buf) {
         Ok(0) => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
         other => panic!("expected a close without a record, got {other:?}"),

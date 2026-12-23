@@ -305,6 +305,9 @@ thread. A host that sends nothing and whose disconnect never arrives,
 because it stays or is lost abruptly, is not timed out yet
 ([issue #24](https://github.com/io-target/iotgt-nvme/issues/24)).
 
+An error before the CM accept, such as buffers that cannot be registered,
+rejects the request with status `NO_RSC`, as nvmet does.
+
 Bootstrap is verbs only. The Connect then runs through the slot pipeline
 as the queue's first command (`claim_tag` + `submit` after
 `Queue::start`, as on TCP). The reap loop posts its response like any

@@ -259,7 +259,7 @@ the recv and send paths.
 
 | Step in `run_queue` | What it does |
 |---------------------|--------------|
-| `Queue::install` | registers the pool as an io_uring fixed buffer (best effort); reserves the send arena |
+| `Queue::install` | registers the pool as an io_uring fixed buffer and reserves the send arena. If the kernel refuses the buffer (nearly always `RLIMIT_MEMLOCK`), the target logs why and closes the connection |
 | `Queue::start` | one slot task per tag: `await_command` → `dispatch::execute` → `begin_respond` → push `SendWork` |
 | liveness task | every queue: keep-alive (admin), traffic and controller-gone (IO) |
 | `Queue::spawn_sender` | the send task: a `StreamSender` loop |
@@ -528,7 +528,7 @@ from the queue's `BufPool` (IO: up to MDTS, 128 KiB; admin: 8 KiB).
 - **Why one write copy.** A flat buffer absorbs any TCP segmentation, so
   backends never see transport scatter. Large tails skip the copy.
 - **File IO from pooled slots** uses `READV_FIXED` / `WRITEV_FIXED` (the
-  pool is registered as a fixed buffer, best effort).
+  pool is registered as a fixed buffer).
 - **Errors.** `BackendError` maps to an NVMe status in
   `io::nvme_status`, like nvmet's `blk_to_nvme_status`.
 
@@ -552,7 +552,7 @@ connection uses ring mode or classic mode, never both.
 | One ring per connection | a CQE gives `(bid, len)` but not the offset, so only one consumer can track it |
 | Retain in place | a payload that fits in the current sub-buffer is used where it lies (`SlotData::ring`). A sub-buffer returns to the kernel only when all borrows end. A payload that crosses sub-buffers is copied |
 | Backpressure | both sub-buffers busy → `-ENOBUFS` → the receive waits in `wait_for_provide` until a write frees its borrow |
-| Falls back to classic | on admin queues; on kernels without `IOU_PBUF_RING_INC`; when the fixed-buffer table is full (64 per thread, about 3 per ring connection); on `RLIMIT_MEMLOCK`. `RUST_LOG=debug` logs `recv ring engaged` or `recv ring unavailable` |
+| Falls back to classic | on admin queues; on kernels without `IOU_PBUF_RING_INC`; past 64 rings on one thread; when the ring's buffers cannot be registered (`RLIMIT_MEMLOCK`). `RUST_LOG=debug` logs `recv ring engaged`, or `recv ring unavailable` with the reason |
 | Why off by default | measured performance-neutral for one connection on real hardware. It saves IO-thread CPU at high connection counts. Needs `IOU_PBUF_RING_INC` (kernel about 6.12 or later) |
 | Cost | pinned memory = connections × `recv_buf_mb`. No direct-tail receive in ring mode. File backends then use `O_DIRECT` only if the `statx` DIO alignment allows it (ring memory is 4-byte aligned) |
 

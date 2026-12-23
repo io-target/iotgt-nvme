@@ -10,7 +10,6 @@
 
 mod common;
 
-use std::io::Read;
 use std::net::Shutdown;
 use std::time::Duration;
 
@@ -57,7 +56,7 @@ fn unacked_data_is_purged_not_orphaned() {
         .unwrap();
     let mut buf = vec![0u8; 1 << 20];
     let end = loop {
-        match stream.read(&mut buf) {
+        match common::read_some(stream, &mut buf) {
             Ok(0) => break Ok(()),
             Ok(_) => {}
             Err(e) => break Err(e.kind()),

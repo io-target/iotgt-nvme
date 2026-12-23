@@ -83,6 +83,7 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
         queue_buf_bytes: iotgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024,
         control_socket: None,
         idle_teardown: Some(Duration::from_secs(30)),
+        handshake_timeout: iotgt::harness::DEFAULT_HANDSHAKE_TIMEOUT,
         proto: NvmeConfig {
             allow_hdgst: true,
             allow_ddgst: true,

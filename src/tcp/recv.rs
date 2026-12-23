@@ -383,19 +383,18 @@ async fn drive_recv(
     // matches the kernel's max GRO/loopback burst (64 KiB), so one recv drains
     // a full coalesced burst; only headers, in-capsule payloads, and payload
     // prefixes flow through it (large H2C tails bypass into the slot).
-    let mut reader = match (recv_buf_bytes > 0)
-        .then(|| iotgt::uring::bufring::BufRing::for_connection(recv_buf_bytes))
-        .flatten()
-    {
-        Some(ring) => {
+    let ring = (recv_buf_bytes > 0)
+        .then(|| iotgt::uring::bufring::BufRing::for_connection(recv_buf_bytes));
+    let mut reader = match ring {
+        Some(Ok(ring)) => {
             debug!(qid = queue.qid(), "recv ring engaged: zero-copy receive");
             StreamReader::new_ring(fd.clone(), ring)
         }
-        None => {
-            if recv_buf_bytes > 0 {
+        failed => {
+            if let Some(Err(err)) = failed {
                 debug!(
                     qid = queue.qid(),
-                    "recv ring unavailable (kernel gap); classic recv"
+                    "recv ring unavailable; classic recv: {err}"
                 );
             }
             StreamReader::new(fd.clone(), 64 * 1024)

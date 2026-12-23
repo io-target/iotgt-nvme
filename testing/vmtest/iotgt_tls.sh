@@ -104,7 +104,7 @@ set -euo pipefail
 REPO="${IOTGT_REPO:-$(iotgt_top)}"
 BIN="$REPO/target/release/iotgt-nvme"
 vt_require_root
-vt_require_cmd nvme tlshd keyctl fio nsenter ip python3 xxd setpriv
+vt_require_cmd nvme tlshd keyctl fio nsenter ip python3 xxd setpriv prlimit
 [ -x "$BIN" ] || { echo "FAIL: $BIN missing (build on host: cargo build --release)"; exit 1; }
 
 # The guest's --exec shell has no session keyring of its own (it falls back
@@ -510,7 +510,9 @@ iotgt_start() {	# NAME MODE USER(y|n) EXTRA...
 	iotgt_config "$mode" "$WORK/$name.json"
 	if [ "$user" = y ]; then
 		chown "$USER_UID" "$LOOP"
-		pre=("${USER_PRIV[@]}")
+		# Without CAP_IPC_LOCK the IO buffers count against RLIMIT_MEMLOCK,
+		# whose usual 8 MiB is too small for one IO queue.
+		pre=(prlimit --memlock=unlimited:unlimited "${USER_PRIV[@]}")
 		log "[tls] $name: runs as uid $(as_user id -u) gid $(as_user id -g) groups $(as_user id -G), capabilities: $(as_user grep -E '^Cap(Eff|Bnd)' /proc/self/status | tr -s '\t\n' ' ')"
 	fi
 	# nsenter is run directly, not through tgt(): a function put in the
