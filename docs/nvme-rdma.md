@@ -298,6 +298,13 @@ The first RECV is the Connect.
 | IO | in-capsule |
 | Admin | by keyed SGL, so the target RDMA-READs it into the cdata buffer first |
 
+A host that disconnects before its Connect ends the bootstrap through
+`stop`, and its connection slot is freed, within about a second: the CM
+thread fires `stop` without a CQE, so a 1 s timer wakes a sleeping queue
+thread. A host that sends nothing and whose disconnect never arrives,
+because it stays or is lost abruptly, is not timed out yet
+([issue #24](https://github.com/io-target/iotgt-nvme/issues/24)).
+
 Bootstrap is verbs only. The Connect then runs through the slot pipeline
 as the queue's first command (`claim_tag` + `submit` after
 `Queue::start`, as on TCP). The reap loop posts its response like any
