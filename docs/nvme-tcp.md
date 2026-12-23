@@ -332,6 +332,8 @@ stateDiagram-v2
     Data --> Header: PDU done, no DDGST
     Data --> Ddgst: PDU done, DDGST on
     Ddgst --> Header: 4 bytes checked
+    Header --> Discard: in-capsule data over the capsule's limit
+    Discard --> Header: data and DDGST skipped
 ```
 
 **Header phase.** `PduDecoder` builds one header, checks HDGST, and
@@ -342,6 +344,7 @@ routes it:
 | CapsuleCmd, no data | `await_tag`, `submit` | Header |
 | CapsuleCmd, write with a transport SGL | `await_tag`, lease a buffer, send **one** R2T for the whole transfer (TTAG = tag) | Header |
 | CapsuleCmd, in-capsule data | `await_tag`, lease a buffer | Data |
+| CapsuleCmd, more in-capsule data than the queue's capsule holds (IO: 16 KiB, `INLINE_DATA_SIZE`; admin: 8 KiB) | `await_tag`, complete with `SGL_INVALID_OFFSET \| DNR`; no buffer | Discard |
 | H2CData | validate | Data |
 | H2CTermReq | close, no reply | — |
 
@@ -360,11 +363,15 @@ this command only.
 
 `finish(tag)` submits the command once the whole transfer has arrived.
 
+**Discard phase.** Skip the refused command's data, and its DDGST if one
+is on, as the windows arrive. Nothing is copied or checked.
+
 | Error | Result |
 |-------|--------|
 | HDGST mismatch | C2HTermReq `HDR_DIGEST_ERR`, close |
 | DDGST mismatch | the command fails `DATA_XFER_ERROR \| DNR`; the write is not run; the connection stays |
 | Transfer > MDTS (128 KiB) | `DATA_LIMIT_EXCEEDED`, close |
+| In-capsule data over the queue's capsule, up to MDTS | the command fails `SGL_INVALID_OFFSET \| DNR`; its data is skipped; the connection stays |
 | H2CData: TTAG ≥ sqsize, or bad `data_len` | `INVALID_PDU_HDR`, close |
 | H2CData: slot not receiving, wrong cid, offset out of order, past the buffer, zero length, or `last` with bytes missing | `DATA_OUT_OF_RANGE`, close |
 | Any other PDU type | `PDU_SEQ_ERR`, close |

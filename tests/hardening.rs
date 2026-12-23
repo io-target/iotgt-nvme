@@ -196,6 +196,199 @@ fn ddgst_mismatch_fails_command_keeps_connection() {
     assert_target_alive(addr);
 }
 
+/// A target whose IO queues receive through a provided-buffer ring.
+fn start_ring_target() -> std::net::SocketAddr {
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.proto.recv_buf_bytes = 256 * 1024;
+    iotgt_nvme::tcp::spawn_target(config).expect("target start")
+}
+
+/// An admin connection and one IO queue (qid 1) of its controller.
+fn admin_and_io(addr: std::net::SocketAddr, hdgst: bool, ddgst: bool) -> (Client, Client) {
+    let mut admin = Client::handshake(addr, hdgst, ddgst);
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    let mut io = Client::handshake(addr, hdgst, ddgst);
+    io.connect(1, 32, cntlid, 1);
+    (admin, io)
+}
+
+/// One command capsule with in-capsule `data`, as it goes on the wire.
+fn capsule_frame(hdgst: bool, ddgst: bool, sqe: &spec::Sqe, data: &[u8]) -> Vec<u8> {
+    let mut hdr = [0u8; 80];
+    let len = u32::try_from(data.len()).unwrap();
+    let n = pdu::encode_capsule_cmd(&mut hdr, sqe, hdgst, len, ddgst);
+    let mut frame = hdr[..n].to_vec();
+    frame.extend_from_slice(data);
+    if ddgst {
+        frame.extend_from_slice(&digest::crc32c(data).to_le_bytes());
+    }
+    frame
+}
+
+/// The status of the next response, which must be for `cid`.
+fn status_of(client: &mut Client, cid: u16) -> u16 {
+    let cqe = client.recv_response();
+    assert_eq!(cqe.cid.get(), cid, "response cid");
+    cqe.status.get() >> 1
+}
+
+/// Read 4 KiB at LBA 0 on an IO queue.
+fn read_4k(io: &mut Client, cid: u16) -> Vec<u8> {
+    io.send_capsule(&rw_sqe(spec::io_opcode::READ, cid, 0, 7, 4096, true), &[]);
+    let (_, got) = io.recv_pdu();
+    assert_eq!(status_of(io, cid), status::SUCCESS);
+    got
+}
+
+/// One block more in-capsule data than IOCCSZ advertises, on an IO queue:
+/// the command is refused as nvmet refuses it, its data is discarded, and
+/// the connection stays in step with the host.
+fn oversized_in_capsule_io(addr: std::net::SocketAddr, hdgst: bool, ddgst: bool) {
+    let refused = status::SGL_INVALID_OFFSET | status::DNR;
+    let (_admin, mut io) = admin_and_io(addr, hdgst, ddgst);
+    let before = pattern(4096, 0x11);
+    io.send_capsule(
+        &rw_sqe(spec::io_opcode::WRITE, 2, 0, 7, 4096, false),
+        &before,
+    );
+    assert_eq!(status_of(&mut io, 2), status::SUCCESS);
+
+    let len = iotgt_nvme::INLINE_DATA_SIZE + 512;
+    let nlb0 = u16::try_from(len / 512 - 1).unwrap();
+    let big = pattern(len as usize, 0x22);
+    io.send_capsule(
+        &rw_sqe(spec::io_opcode::WRITE, 3, 0, nlb0, len, false),
+        &big,
+    );
+    assert_eq!(status_of(&mut io, 3), refused, "oversized in-capsule data");
+    // The next command is read from the right place, and the refused
+    // write reached no backend.
+    assert_eq!(read_4k(&mut io, 4), before, "refused write left the data");
+
+    // The same with the next command right behind it on the wire, and the
+    // payload arriving in two pieces.
+    let after = pattern(4096, 0x33);
+    let mut wire = capsule_frame(
+        hdgst,
+        ddgst,
+        &rw_sqe(spec::io_opcode::WRITE, 5, 0, nlb0, len, false),
+        &big,
+    );
+    wire.extend(capsule_frame(
+        hdgst,
+        ddgst,
+        &rw_sqe(spec::io_opcode::WRITE, 6, 0, 7, 4096, false),
+        &after,
+    ));
+    let (first, rest) = wire.split_at(8000);
+    io.stream().write_all(first).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    io.stream().write_all(rest).unwrap();
+    assert_eq!(status_of(&mut io, 5), refused, "oversized, pipelined");
+    assert_eq!(
+        status_of(&mut io, 6),
+        status::SUCCESS,
+        "the write behind it"
+    );
+    assert_eq!(read_4k(&mut io, 7), after);
+    assert_target_alive(addr);
+}
+
+#[test]
+fn oversized_in_capsule_io_refused_keeps_connection() {
+    oversized_in_capsule_io(start_target(), false, false);
+}
+
+#[test]
+fn oversized_in_capsule_io_refused_with_digests() {
+    oversized_in_capsule_io(start_target(), true, true);
+}
+
+#[test]
+fn oversized_in_capsule_io_refused_in_ring_mode() {
+    oversized_in_capsule_io(start_ring_target(), false, false);
+    oversized_in_capsule_io(start_ring_target(), true, true);
+}
+
+/// The admin queue's capsule holds 8 KiB of data (`NVME_TCP_ADMIN_CCSZ`):
+/// one byte more is refused, discarded, and the connection goes on.
+fn oversized_in_capsule_admin(hdgst: bool, ddgst: bool) {
+    let addr = start_target();
+    let mut admin = Client::handshake(addr, hdgst, ddgst);
+    admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(5);
+    let refused = status::SGL_INVALID_OFFSET | status::DNR;
+    let set_features = |len: u32, cid: u16| {
+        let mut sqe = spec::Sqe::zeroed();
+        sqe.opcode = spec::admin_opcode::SET_FEATURES;
+        sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
+        sqe.cid.set(cid);
+        sqe.dptr.length.set(len);
+        sqe.dptr.sgl_type = spec::sgl::TYPE_DATA_BLOCK_OFFSET;
+        sqe
+    };
+    // A full capsule passes the transport: the command itself is answered.
+    let len = 8 * 1024;
+    admin.send_capsule(&set_features(len, 6), &pattern(len as usize, 0x44));
+    assert_ne!(status_of(&mut admin, 6), refused, "8 KiB fits the capsule");
+    let len = len + 1;
+    admin.send_capsule(&set_features(len, 2), &pattern(len as usize, 0x44));
+    assert_eq!(
+        status_of(&mut admin, 2),
+        refused,
+        "oversized in-capsule data on the admin queue"
+    );
+    assert_eq!(admin.keep_alive(3), status::SUCCESS, "the next command");
+    assert_eq!(admin.identify(1, 0, 4).len(), 4096, "and one with data");
+    assert_target_alive(addr);
+}
+
+#[test]
+fn oversized_in_capsule_admin_refused_keeps_connection() {
+    oversized_in_capsule_admin(false, false);
+}
+
+#[test]
+fn oversized_in_capsule_admin_refused_with_digests() {
+    oversized_in_capsule_admin(true, true);
+}
+
+#[test]
+fn in_capsule_at_the_limit_is_accepted() {
+    // Exactly what IOCCSZ advertises still goes through.
+    let addr = start_target();
+    let (_admin, mut io) = admin_and_io(addr, false, false);
+    let len = iotgt_nvme::INLINE_DATA_SIZE;
+    let nlb0 = u16::try_from(len / 512 - 1).unwrap();
+    let data = pattern(len as usize, 0x55);
+    io.send_capsule(
+        &rw_sqe(spec::io_opcode::WRITE, 2, 0, nlb0, len, false),
+        &data,
+    );
+    assert_eq!(status_of(&mut io, 2), status::SUCCESS);
+    io.send_capsule(&rw_sqe(spec::io_opcode::READ, 3, 0, nlb0, len, true), &[]);
+    let (_, got) = io.recv_pdu();
+    assert_eq!(got, data);
+    assert_eq!(status_of(&mut io, 3), status::SUCCESS);
+}
+
+#[test]
+fn in_capsule_over_mdts_terminates() {
+    // Beyond MDTS the capsule is a protocol error, as before: C2HTermReq.
+    let addr = start_target();
+    let (_admin, mut io) = admin_and_io(addr, false, false);
+    let len = iotgt_nvme::MDTS_BYTES + 512;
+    let nlb0 = u16::try_from(len / 512 - 1).unwrap();
+    let mut hdr = [0u8; 80];
+    let sqe = rw_sqe(spec::io_opcode::WRITE, 2, 0, nlb0, len, false);
+    let n = pdu::encode_capsule_cmd(&mut hdr, &sqe, false, len, false);
+    io.stream().write_all(&hdr[..n]).unwrap();
+    expect_term_then_close(io.stream(), Some(pdu::fes::DATA_LIMIT_EXCEEDED));
+    assert_target_alive(addr);
+}
+
 #[test]
 fn garbage_after_handshake_terminates() {
     let addr = start_target();
