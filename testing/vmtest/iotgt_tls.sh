@@ -5,7 +5,7 @@
 #
 # Sets up the same model twice: kernel nvmet through configfs, and iotgt-nvme
 # from an nvmetcli-format JSON file with `--tls-keyring`. Both serve one
-# subsystem with allow_any_host off and six allowed hosts, on one port whose
+# subsystem with allow_any_host off and eight allowed hosts, on one port whose
 # mode changes from target to target (see "Targets"). For each case the
 # stock host (the guest kernel's nvme-tcp, nvme-cli, and a tlshd started
 # here) connects to nvmet and then to iotgt, and the script compares what the
@@ -39,12 +39,15 @@
 #      identity on both sides, two different keys
 #   4  SHA-256 PSK on both sides, and a DH-HMAC-CHAP key on the target
 #   5  no PSK of its own: it connects with host 0's
+#   6  no PSK: a DH-HMAC-CHAP key on the target with hmac(sha256) and
+#      ffdhe2048, for secure concatenation
+#   7  the same with hmac(sha384) and ffdhe3072
 #
 # Targets, in this order:
 #   nvmet, iotgt              TLS-only port (tsas tls1.3)
 #   nvmet_opt, iotgt_opt      TLS-or-plaintext port (treq "not required")
 #   nvmet_plain, iotgt_plain  plain port, written as the other tests of this
-#                             harness write one: discovery only
+#                             harness write one: discovery and concat-plain
 #   iotgt_user                TLS-only port, iotgt run by an ordinary user
 #                             with --tls-keyring naming a keyring of that
 #                             user's own, filled by that user with nvme-cli
@@ -62,6 +65,8 @@
 #   plaintext       no --tls                          refused
 #   dhchap-tls      host 4 over TLS, no DH-HMAC-CHAP secret given: served
 #                   without authentication (nvmet's rule)
+#   concat-tls-only host 6 with --concat: refused, since the first admin
+#                   connection of secure concatenation is plaintext
 # and, different on purpose:
 #   other-host-psk  host 5 with host 0's PSK: nvmet serves it, iotgt refuses
 #                   the Connect with CONNECT_INVALID_HOST
@@ -70,6 +75,19 @@
 #   opt-dhchap-nosecret       host 4 in plaintext without its secret: refused.
 #                             The control for dhchap-tls: the key is set
 #   opt-dhchap                host 4 in plaintext with its secret: served
+#   concat-sha256, concat-sha384
+#                             secure concatenation, as blktests nvme/063 does:
+#                             hosts 6 and 7 with --dhchap-secret --concat and
+#                             no PSK anywhere. Served over TLS with the PSK
+#                             the exchange generated (tls_mode concat), fio
+#                             --verify; `nvme reset` negotiates a new key, and
+#                             so does a write to tls_configured_key (an
+#                             exchange on the TLS admin queue, then a reset)
+#   concat-null-group         host 4 with --concat: its DH group on the target
+#                             is null, which cannot generate a PSK: refused
+# On the plain port (must be the same):
+#   concat-plain              host 6 with --concat: the exchange succeeds and
+#                             the TLS reconnect finds no TLS: refused
 # and, different on purpose:
 #   short           a crafted client sends the first 4 bytes of an ICReq and
 #                   the rest 13 s later: nvmet waits and serves it in
@@ -127,8 +145,17 @@ NQN="nqn.2026-12.io.iotgt:tls-accept"
 hostid()  { printf '0a0a0a0a-1111-2222-3333-55555555555%d' "$1"; }
 hostnqn() { printf 'nqn.2014-08.org.nvmexpress:uuid:%s' "$(hostid "$1")"; }
 DISC_NQN="nqn.2014-08.org.nvmexpress.discovery"
-HOSTS=(0 1 2 3 4 5)
+HOSTS=(0 1 2 3 4 5 6 7)
 DHCHAP_HOST=4
+# dhchap_of HOSTIDX: the DH-HMAC-CHAP hash and DH group of a host that has
+# $DHCHAP_KEY on the target, as "<hash> <dhgroup>"; nothing for the others.
+dhchap_of() {
+	case "$1" in
+	"$DHCHAP_HOST") echo "hmac(sha256) null" ;;
+	6) echo "hmac(sha256) ffdhe2048" ;;
+	7) echo "hmac(sha384) ffdhe3072" ;;
+	esac
+}
 # Test key XX00 of src/dhchap.rs (published, not a secret).
 DHCHAP_KEY="DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:"
 
@@ -158,9 +185,11 @@ as_user() { "${USER_PRIV[@]}" "$@"; }
 ukeys() { as_user keyctl session - sh -c 'keyctl link @u @s && exec "$@"' sh "$@" 2>&1 | sed '/^Joined session keyring/d'; }
 
 # name | host index | mode | key of host | DH-HMAC-CHAP secret | what must happen
-#   mode tls: --tls --tls-key=<that host's key>; auto: --tls alone; plain: no TLS
+#   mode tls: --tls --tls-key=<that host's key>; auto: --tls alone; plain: no TLS;
+#   concat: --concat (secure concatenation), then a reset and a new key twice
 #   connected / refused: for nvmet and iotgt alike, and the host must see the
-#   same from both. differs: see check_differs.
+#   same from both. concat: connected, with a new key after each of the two
+#   renegotiations. differs: see check_differs.
 CASES_TLS=(
 	"sha256|0|tls|0||connected"
 	"sha384|1|tls|1||connected"
@@ -169,6 +198,7 @@ CASES_TLS=(
 	"wrong-key|3|tls|3||refused"
 	"plaintext|0|plain|||refused"
 	"dhchap-tls|$DHCHAP_HOST|tls|$DHCHAP_HOST||connected"
+	"concat-tls-only|6|concat||$DHCHAP_KEY|refused"
 	"other-host-psk|5|tls|0||differs"
 )
 CASES_OPT=(
@@ -176,6 +206,12 @@ CASES_OPT=(
 	"opt-plaintext|0|plain|||connected"
 	"opt-dhchap-nosecret|$DHCHAP_HOST|plain|||refused"
 	"opt-dhchap|$DHCHAP_HOST|plain||$DHCHAP_KEY|connected"
+	"concat-sha256|6|concat||$DHCHAP_KEY|concat"
+	"concat-sha384|7|concat||$DHCHAP_KEY|concat"
+	"concat-null-group|$DHCHAP_HOST|concat||$DHCHAP_KEY|refused"
+)
+CASES_PLAIN=(
+	"concat-plain|6|concat||$DHCHAP_KEY|refused"
 )
 CASES_USER=(
 	"sha256|0|tls|0||connected"
@@ -355,9 +391,10 @@ fio_verify() {
 run_case() {
 	local t="$1" name="$2" hi="$3" mode="$4" ki="$5" secret="$6"
 	local out="$WORK/$t.$name" tag="tls-$t-$name" rc ctrl=no ns=no fio=- cname="" dev="" sysfs="-"
-	local args=() t0 t1 ioff=0
+	local args=() t0 t1 ioff=0 renew=()
 	[ "$mode" = tls ] && args+=(--tls --tls-key="${HOSTKEY[$ki]}")
 	[ "$mode" = auto ] && args+=(--tls)
+	[ "$mode" = concat ] && args+=(--concat)
 	[ -n "$secret" ] && args+=(--dhchap-secret="$secret")
 	[ -f "$WORK/$t.log" ] && ioff=$(stat -c %s "$WORK/$t.log")
 	rm -f "$WORK/fio.out"
@@ -387,6 +424,14 @@ run_case() {
 			ns=yes
 			if fio_verify "/dev/$dev"; then fio=pass; else fio=FAIL; fi
 		fi
+		if [ "$mode" = concat ]; then
+			# As blktests nvme/063: a reset repeats the exchange. Then a
+			# write to tls_configured_key, which runs the exchange on the
+			# TLS admin queue and resets too.
+			renew+=("after nvme reset: $(renew_key "$cname" nvme reset "/dev/$cname")")
+			renew+=("after a write to tls_configured_key: $(renew_key "$cname" sh -c "echo 0 > /sys/class/nvme/$cname/tls_configured_key")")
+			if [ "$ns" = yes ] && fio_verify "/dev/$dev"; then renew+=("fio --verify after them: pass"); else renew+=("fio --verify after them: FAIL"); fi
+		fi
 	fi
 	nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
 	for _ in $(seq 1 40); do nvme_ctrl >/dev/null || break; sleep 0.25; done
@@ -402,6 +447,7 @@ run_case() {
 		echo "controller sysfs: $sysfs"
 		echo "namespace appeared: $ns"
 		echo "fio --verify: $fio"
+		[ ${#renew[@]} = 0 ] || printf '%s\n' "${renew[@]}"
 		echo "host kernel log:"
 		grep -E '^(nvme nvme[0-9]+|nvme_tcp|nvme|nvme_fabrics|nvme_keyring): ' "$out.kmsg" | norm | sed 's/^/  /' || true
 	} > "$out.cmp"
@@ -420,11 +466,37 @@ run_case() {
 	} > "$out.txt"
 	[ ! -s "$WORK/fio.out" ] || cp "$WORK/fio.out" "$out.fio.out"
 }
+# renew_key CTRL COMMAND...: run COMMAND, which makes the host negotiate a
+# new generated key, wait for the controller to be live again, and say what
+# became of its TLS key.
+renew_key() {
+	local c="$1" before after rc=0 state=""
+	shift
+	before=$(cat "/sys/class/nvme/$c/tls_key" 2>/dev/null || true)
+	"$@" >/dev/null 2>&1 || rc=$?
+	for _ in $(seq 1 120); do
+		state=$(cat "/sys/class/nvme/$c/state" 2>/dev/null || echo gone)
+		[ "$state" = live ] || [ "$state" = gone ] && break
+		sleep 0.25
+	done
+	after=$(cat "/sys/class/nvme/$c/tls_key" 2>/dev/null || true)
+	if [ -z "$after" ]; then echo "exit status $rc, state=$state, no TLS key"
+	elif [ "$after" = "$before" ]; then echo "exit status $rc, state=$state, the same TLS key"
+	else echo "exit status $rc, state=$state, a new TLS key"; fi
+}
 connected() { grep -q '^connect exit status: 0$' "$1" && grep -q '^namespace appeared: yes$' "$1" && grep -q '^fio --verify: pass$' "$1"; }
+# concat: connected over TLS with a generated key, and a new key after each
+# of the two renegotiations.
+concat()    { connected "$1" && grep -q '^controller sysfs: tls_mode=concat, tls_key set, state=live$' "$1" &&
+	grep -q '^after nvme reset: exit status 0, state=live, a new TLS key$' "$1" &&
+	grep -q '^after a write to tls_configured_key: exit status 0, state=live, a new TLS key$' "$1" &&
+	grep -q '^fio --verify after them: pass$' "$1"; }
 refused()   { ! grep -q '^connect exit status: 0$' "$1" && grep -q '^controller appeared: no$' "$1"; }
 # outcome FILE: the host's outcome in a few words, for the table.
 outcome() {
-	if connected "$1"; then
+	if concat "$1"; then
+		echo "connected (tls_mode concat), fio --verify pass, 2 new keys"
+	elif connected "$1"; then
 		echo "connected, fio --verify pass"
 	elif refused "$1"; then
 		# the last host kernel log line says why
@@ -436,8 +508,8 @@ outcome() {
 
 # ---- Targets ---------------------------------------------------------------
 # <kind>_start NAME MODE: a listener for $NQN on $TGT_IP:$PORT inside the
-# namespace $NS, backed by $LOOP, with the six hosts allowed and host
-# $DHCHAP_HOST keyed. MODE is tls (TLS-only), opt (TLS or plaintext) or
+# namespace $NS, backed by $LOOP, with the eight hosts allowed and the
+# hosts of dhchap_of keyed. MODE is tls (TLS-only), opt (TLS or plaintext) or
 # plain.
 
 # Kernel nvmet. tsas tls1.3 turns treq into "required", so the port is
@@ -447,7 +519,7 @@ outcome() {
 # is created in the namespace of the process that writes the subsystem
 # symlink.
 nvmet_start() {
-	local name="$1" mode="$2" sub="$CFG/subsystems/$NQN" id i h
+	local name="$1" mode="$2" sub="$CFG/subsystems/$NQN" id i h hash group
 	if [ "$mode" != plain ]; then
 		tlshd_start "$name" "$WORK/tlshd-$name.log" tgt
 		TLSHD_TGT_PID=$TLSHD_PID
@@ -460,7 +532,12 @@ nvmet_start() {
 	for i in "${HOSTS[@]}"; do
 		h="$CFG/hosts/$(hostnqn "$i")"
 		mkdir "$h"
-		[ "$i" != "$DHCHAP_HOST" ] || echo "$DHCHAP_KEY" > "$h/dhchap_key"
+		if [ -n "$(dhchap_of "$i")" ]; then
+			read -r hash group <<<"$(dhchap_of "$i")"
+			echo "$DHCHAP_KEY" > "$h/dhchap_key"
+			echo "$hash" > "$h/dhchap_hash"
+			[ "$group" = null ] || echo "$group" > "$h/dhchap_dhgroup"
+		fi
 		ln -s "$h" "$sub/allowed_hosts/$(hostnqn "$i")"
 	done
 	for id in $(seq 1 99); do [ -e "$CFG/ports/$id" ] || { NVMET_PORTDIR="$CFG/ports/$id"; break; }; done
@@ -481,10 +558,11 @@ nvmet_start() {
 # set it runs as the ordinary user, who is given the loop device (the port,
 # 4420, is not a privileged one).
 iotgt_config() {	# MODE FILE
-	local mode="$1" i hosts="" allowed="" sec=""
+	local mode="$1" i hosts="" allowed="" sec="" hash group
 	for i in "${HOSTS[@]}"; do
-		if [ "$i" = "$DHCHAP_HOST" ]; then
-			hosts+="{\"nqn\":\"$(hostnqn "$i")\",\"dhchap\":{\"key\":\"$DHCHAP_KEY\"}},"
+		if [ -n "$(dhchap_of "$i")" ]; then
+			read -r hash group <<<"$(dhchap_of "$i")"
+			hosts+="{\"nqn\":\"$(hostnqn "$i")\",\"dhchap\":{\"key\":\"$DHCHAP_KEY\",\"hash\":\"$hash\",\"dhgroup\":\"$group\"}},"
 		else
 			hosts+="{\"nqn\":\"$(hostnqn "$i")\"},"
 		fi
@@ -651,8 +729,7 @@ show() { sed 's/^/    /' "$1" | tee -a "$RESULT"; }
 check_same() {
 	local r="$1" t="$2" name="$3" want="$4" label="${5:-$3}" x a="$WORK/$1.$3" b="$WORK/$2.$3" verdict=same
 	for x in "$a" "$b"; do
-		if [ "$want" = connected ]; then connected "$x.cmp" || verdict="NOT AS EXPECTED ($want)"
-		else refused "$x.cmp" || verdict="NOT AS EXPECTED ($want)"; fi
+		"$want" "$x.cmp" || verdict="NOT AS EXPECTED ($want)"
 	done
 	[ "$verdict" != same ] || cmp -s "$a.cmp" "$b.cmp" || verdict=DIFFERENT
 	SUMMARY+=("$label|$(outcome "$a.cmp")|$(outcome "$b.cmp")|$verdict")
@@ -828,14 +905,23 @@ if any_sel "${CASES_OPT[@]}" || sel discover || sel short; then
 	if sel short; then log ""; check_differs nvmet_opt iotgt_opt short; fi
 fi
 
-# Discovery: the plain port, then every mode side by side.
-if sel discover; then
+# The plain port.
+if any_sel "${CASES_PLAIN[@]}" || sel discover; then
 	for t in nvmet_plain iotgt_plain; do
 		log ""; log "======== target: $t (plain port) ========"
 		target_up "$t"
-		discover_case "$t" plain
+		run_cases "$t" "${CASES_PLAIN[@]}"
+		! sel discover || discover_case "$t" plain
 		target_down "$t"
 	done
+	if any_sel "${CASES_PLAIN[@]}"; then
+		log ""; log "======== plain port: nvmet against iotgt ========"
+		cmp_cases nvmet_plain iotgt_plain "" "${CASES_PLAIN[@]}"
+	fi
+fi
+
+# Discovery: every mode side by side.
+if sel discover; then
 	log ""; log "======== discovery: the entry of the subsystem as the host prints it ========"
 	discover_cmp nvmet_plain iotgt_plain plain "plain port (no treq, no tsas written)"
 	discover_cmp nvmet iotgt tls "TLS-only port, over TLS"
