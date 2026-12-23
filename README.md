@@ -11,7 +11,8 @@ registry), NVMe command execution, and the NVMe/TCP and NVMe/RDMA
 transports. Protocol behavior mirrors the Linux kernel target (nvmet);
 interop is validated against the kernel NVMe/TCP and NVMe/RDMA host
 drivers. Hosts can be authenticated with DH-HMAC-CHAP, and NVMe/TCP
-ports can serve TLS 1.3 with a pre-shared key
+ports can serve TLS 1.3 with a pre-shared key, or with a key derived
+from the DH-HMAC-CHAP exchange (`nvme connect --concat`)
 ([`docs/usage.md`](docs/usage.md#tls-on-nvmetcp)).
 
 One process, one queue thread per NVMe IO queue, no locks in the data
@@ -159,7 +160,7 @@ testing/run_affinity.sh                     # multi-NUMA guest: spread_cpus plac
 testing/run_rdma_loopback.sh                # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh                 # rxe: kernel nvme-rdma host bring-up
 testing/run_dhchap.sh                       # DH-HMAC-CHAP: stock host vs nvmet and iotgt
-testing/run_tls.sh                          # TLS 1.3 PSK: stock host vs nvmet and iotgt
+testing/run_tls.sh                          # TLS 1.3 PSK and --concat: stock host vs nvmet and iotgt
 testing/iotgt_xfstests.sh                   # xfstests -g quick over TCP and RDMA
 ```
 

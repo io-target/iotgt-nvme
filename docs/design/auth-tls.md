@@ -211,7 +211,7 @@ difference, and do the more correct thing where it cannot.
 | Send flags and records (6.16) | keep iotgt's current batched SENDMSG; each send closes a record |
 | close_notify on teardown (6.17) | none, as nvmet |
 | DH-HMAC-CHAP on a TLS queue (6.18) | not asked for, as nvmet: no ATR when the queue has TLS |
-| Secure concatenation before issue #7 (6.19) | non-zero SC_C answered with CONCAT_MISMATCH |
+| Secure concatenation before issue #7 (6.19) | non-zero SC_C answered with CONCAT_MISMATCH; since issue #7 only what nvmet refuses (6.7) |
 
 ### 5.3 Deliberate differences from nvmet
 
@@ -401,8 +401,8 @@ PSK lookup:
   and AES-256-GCM.
 - `G` identities are generated keys from secure concatenation and are
   looked up in iotgt's own table (6.6).
-  As built (issue #6): there is no such table yet, and a `G` identity
-  is refused; it comes with issue #7.
+  As built (issue #7): `concat::GeneratedPsks`, one table per port;
+  a `G` identity is never looked up in the keyring.
 - An unknown identity fails the handshake and closes the connection.
 - Behind a small trait, so unit tests run without root or keyrings.
 
@@ -541,6 +541,33 @@ secret) in ffdhe8192, so all FFDHE work runs on helper threads
 - On the TLS reconnect, no ATR is set (the queue has TLS, 6.6). This
   matches research open question 27 once confirmed in the VM.
 
+As built (issue #7), where it differs from the list above:
+
+- The port's mode is not asked, as nvmet does not ask: on a TLS-only
+  port the host's plaintext connection is closed before any exchange,
+  and on a plain port the exchange succeeds and the handshake fails.
+  `testing/run_tls.sh` compares both with nvmet.
+- The PSK is derived at the Reply. It is stored once the host is
+  authenticated: at the Reply when S2 = 0, which is what the Linux
+  host sends, else at Success2. nvmet calls `nvmet_auth_insert_psk`
+  at the same two points, but at Success2 it has already freed C1, C2
+  and the session key, so it stores a key only for S2 = 0
+  ([`nvmet-comparison.md`](../nvmet-comparison.md)).
+- REPLACETLSPSK arrives on a TLS admin queue, where Connect started no
+  session (6.6): the Negotiate starts one, with the host already
+  authenticated. The new PSK replaces the entry that the queue's last
+  exchange stored, at the first one that of the queue's own generated
+  PSK; a queue that came in with a retained PSK has none to replace
+  then.
+- SHA-512 has no PSK identity: the exchange succeeds and nothing is
+  stored, as with nvmet.
+- No ATR on the TLS reconnect is confirmed: `tests/tls.rs`, and the
+  VM run, where the host logs no `qid 0: authenticated` after the
+  handshake.
+- The code is `auth_exec` (rules, `store_psk`), `dhchap` (derivation)
+  and `concat` (the table); [`architecture.md`](../architecture.md) §5
+  has the as-built description.
+
 ### 6.8 RDMA
 
 DH-HMAC-CHAP runs the same way on RDMA: the work lives in
@@ -644,7 +671,7 @@ and its evidence.
 | 21, 22: nvmet alert parsing and stalls | moot: non-data records end the connection |
 | 23, 24: what the host sees on TLS failures | answered: -110 for an unknown identity or a wrong key, -104 at once for a plaintext host, the same from nvmet and the spike ([record 4.2](auth-tls-spike.md#42-failure-cases)); then issue #6 tests |
 | 26: GnuTLS key_share and HelloRetryRequest | answered: key shares for X25519MLKEM768 and secp256r1; no HelloRetryRequest occurs, and tlshd accepts one ([record 3.6](auth-tls-spike.md#36-tlshd)) |
-| 27: no ATR on the concatenation TLS reconnect | issue #7 |
+| 27: no ATR on the concatenation TLS reconnect | answered by issue #7: none; the host does not authenticate again on the TLS queue (`testing/run_tls.sh`, the `concat-*` cases) |
 
 Settled by this design: 1 (5.3), 2 (5.2), 3 (5.3), 8 (5.3), 18 (the
 keyring holds what nvme-cli derived; the spike confirmed it by a run,

@@ -94,12 +94,6 @@ Open:
   per-port discovery log pages, and port identity in `GET_STATS`. Queue
   threads and the registry need no change: controllers are keyed by
   (subsystem, host), not by port.
-- **Secure channel concatenation** (issue #7): a TLS PSK derived from
-  a DH-HMAC-CHAP exchange, so a host needs only its DH-HMAC-CHAP
-  secret. It needs the exchange on a TLS queue, which is not asked for
-  today, and a store for the generated PSKs (`NVMe1G...` identities,
-  refused today). Design: [`design/auth-tls.md`](design/auth-tls.md)
-  §6.7. It is the last open part of the auth and TLS work.
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.

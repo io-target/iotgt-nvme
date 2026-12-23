@@ -71,7 +71,7 @@ testing/run_affinity.sh                # multi-NUMA guest: spread_cpus placement
 testing/run_rdma_loopback.sh           # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh            # rxe: kernel nvme-rdma host bring-up
 testing/run_dhchap.sh                  # DH-HMAC-CHAP: stock host vs nvmet and iotgt, TCP and rxe
-testing/run_tls.sh                     # TLS 1.3 PSK: stock host vs nvmet and iotgt; tests/tls.rs with kTLS
+testing/run_tls.sh                     # TLS 1.3 PSK and --concat: stock host vs nvmet and iotgt; tests/tls.rs with kTLS
 testing/run_cargo_test.sh --test io_verify   # cargo test as root in the VM; arguments go to cargo test
 ```
 
@@ -112,7 +112,7 @@ cargo run --release --example loadgen -- \
 | Area | Modules |
 |---|---|
 | sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` (DH-HMAC-CHAP messages), `tls_psk` (what a TLS port parses before a handshake: the first 8 bytes, the PSK identity) |
-| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses) with `ffdhe` (the RFC 7919 groups, DH key pairs and shared secrets), `offload` (helper threads for the FFDHE work, awaited on the admin ring), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
+| command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses) with `ffdhe` (the RFC 7919 groups, DH key pairs and shared secrets), `offload` (helper threads for the FFDHE work, awaited on the admin ring), `concat` (the TLS PSKs that secure channel concatenation generated, one table per port), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
 | target model | `subsystem`, `registry`, `event` (`CtrlEvent`) |
 | NVMe side of the harness | `config` (`NvmeConfig`), `nvmet` (the nvmetcli JSON schema), `target` (port model `NvmePort`, qid routing), `ctl` (NVMe control ops as `CtlOps`), `client` (`list`/`stat` renderers) |
 | `tcp` | NVMe/TCP: handshake, PDU recv loop, `NvmeTcpQueue` over its `Queue<Sqe, SendWork>`, `StreamSender` send loop; `tcp::spawn_target()`. `tcp::tls` (feature `tls`, default): the TLS 1.3 PSK accept path before the ICReq (`first`, `psk`, `keyring`, `s2n`, `ktls`; its parsers are the codec module `tls_psk`) |

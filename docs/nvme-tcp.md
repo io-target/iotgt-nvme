@@ -203,7 +203,9 @@ target's log, as a warning that starts `connection setup failed:`.
 | The host closes before 8 bytes | both TLS modes | `the peer closed after <n> bytes` |
 | Fewer than 8 bytes, or an unfinished handshake, at the deadline | both TLS modes | `no complete ICReq within 10s` |
 | An identity the store has no key for | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
-| An identity that is not served: an unknown version or hash, a generated PSK (`G` in place of `R`), not printable ASCII, longer than 521 bytes | both TLS modes | `TLS handshake failed: PSK identity '<identity>': <reason>`. In every text of this table `<identity>` is at most 256 characters, bytes that are not printable escaped; a longer one ends in `... (<n> bytes)` |
+| A ClientHello, from a host that does TLS | a plain port | `a TLS ClientHello on a connection without TLS, closed without an answer`. The target sends the end of stream and discards what the host still sends, for at most 1 s, so the close is not a reset |
+| A generated identity (`G` in place of `R`) that this target has no key for: none was generated, or the hour is over, or the target was restarted | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
+| An identity that is not served: an unknown version or hash, not printable ASCII, longer than 521 bytes | both TLS modes | `TLS handshake failed: PSK identity '<identity>': <reason>`. In every text of this table `<identity>` is at most 256 characters, bytes that are not printable escaped; a longer one ends in `... (<n> bytes)` |
 | The keyring cannot be read | both TLS modes | `TLS handshake failed: PSK lookup for identity '<identity>': <error>` |
 | A key that differs from the host's | both TLS modes | `TLS handshake failed: s2n <error>` |
 | The kernel refuses the kTLS switch | both TLS modes | `TLS handshake done, but no kTLS: <error>` |
