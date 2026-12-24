@@ -9,6 +9,10 @@ FIO_BS="${FIO_BS:-4k}"
 FIO_QD="${FIO_QD:-32}"
 FIO_JOBS="${FIO_JOBS:-4}"
 FIO_SECS="${FIO_SECS:-30}"
+# fio_perf only: confine the sweep to the first FIO_SIZE of the device (e.g.
+# 64g), so an SSD can be filled there first. Reads of blocks that were never
+# written do not touch the flash. Empty = whole device.
+FIO_SIZE="${FIO_SIZE:-}"
 # fio_verify knobs — deliberately separate from the perf knobs: the gate must
 # run at a pressure that reproduces buffer-pool exhaustion (8 jobs x qd64 of
 # mixed-size writes is what surfaced the RDMA write-path DNR failures; 1 job
@@ -85,6 +89,7 @@ fio_perf_one() {
             fio --name=perf --filename="$dev" --rw="$rw" --bs="$bs" \
                 --iodepth="$FIO_QD" --numjobs="$FIO_JOBS" --ioengine=io_uring \
                 --direct=1 --runtime="$FIO_SECS" --time_based --group_reporting \
+                ${FIO_SIZE:+--size="$FIO_SIZE"} \
                 --output-format=terse --terse-version=4 >"$out" 2>/dev/null || true
             c1="$(_cpu_jiffies)"; t1="$(date +%s.%N)"; after="$(_iotgt_io_ticks "$pid")"
             # The group line begins with the terse version ("4;"); ignore any
