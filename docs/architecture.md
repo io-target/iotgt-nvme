@@ -532,7 +532,8 @@ OAES.NS_ATTR, or Linux never enables it.
 (SQES/CQES, AERL, VWC). CAP, VS, KAS and MDTS differ; see
 [`nvmet-gap-analysis.md`](nvmet-gap-analysis.md). Identify Namespace
 reports the backend's `topology()` (library spec §7), like nvmet's
-`nvmet_bdev_set_limits`.
+`nvmet_bdev_set_limits`. Every supported CNS returns 4096 bytes: an SGL of
+another length is refused with DATA_SGL_LEN_INVALID|DNR.
 
 **Supported commands:**
 
