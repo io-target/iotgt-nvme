@@ -54,7 +54,8 @@ fn runtime_namespace_add_remove_with_aer() {
     assert_eq!(cqe.cid.get(), 9, "AER cid");
     assert_eq!(cqe.result.get(), 0x0004_0002, "NS_ATTR_CHANGED notice");
 
-    // Changed-NS log: reports everything changed, then clears.
+    // Changed-NS log: reports everything changed, then clears. A read that
+    // is refused, longer than the target serves, clears nothing.
     let mut sqe = spec::Sqe::zeroed();
     sqe.opcode = spec::admin_opcode::GET_LOG_PAGE;
     sqe.cid.set(10);
@@ -62,6 +63,16 @@ fn runtime_namespace_add_remove_with_aer() {
         .set(u32::from(spec::log_page::CHANGED_NS) | (1023 << 16)); // 4096B
     sqe.dptr.length.set(4096);
     sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    let mut too_long = sqe;
+    too_long
+        .cdw10
+        .set(u32::from(spec::log_page::CHANGED_NS) | (2048 << 16)); // 8196B
+    too_long.dptr.length.set(8196);
+    admin.send_capsule(&too_long, &[]);
+    assert_eq!(
+        admin.recv_response().status.get() >> 1,
+        status::INVALID_FIELD | status::DNR
+    );
     admin.send_capsule(&sqe, &[]);
     let (decoded, payload) = admin.recv_pdu();
     assert!(matches!(decoded.kind, PduKind::C2HData { .. }));

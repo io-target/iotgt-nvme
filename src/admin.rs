@@ -14,6 +14,7 @@ use crate::status;
 use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
+use crate::auth_exec::host_buffer_len;
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
 use crate::subsystem::{PortConfig, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
@@ -391,43 +392,41 @@ fn get_log_page<B: Backend>(
     let numdu = sqe.cdw11.get() & 0xFFFF;
     let len = ((u64::from(numdu) << 16 | u64::from(numdl)) + 1) * 4;
     let offset = u64::from(sqe.cdw13.get()) << 32 | u64::from(sqe.cdw12.get());
+    let refuse = |code| Outcome::status(ctx.cqe(0, cid, code | status::DNR));
+
+    // The host cannot see a short transfer that completes with SUCCESS, so
+    // it gets all it asked for, zeros past the end of the log, or an error.
+    if len > crate::ADMIN_DATA_MAX as u64 {
+        return refuse(status::INVALID_FIELD);
+    }
+    // The transport sends all of it into the buffer the SGL describes.
+    if len != u64::from(host_buffer_len(&sqe.dptr)) {
+        return refuse(status::DATA_SGL_LEN_INVALID);
+    }
+    let mut page = vec![0u8; usize::try_from(len).expect("<= ADMIN_DATA_MAX")];
 
     match lid {
         log_page::DISCOVERY if admin.discovery.get() => {
             let log = build_discovery_log(&ctx.port);
-            let end = offset.saturating_add(len).min(log.len() as u64);
-            let start = offset.min(end);
-            let window = &log[usize::try_from(start).expect("log fits")
-                ..usize::try_from(end).expect("log fits")];
-            let n = fill_slot(ctx, tag, window);
-            Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n)
+            let Some(rest) = usize::try_from(offset).ok().and_then(|at| log.get(at..)) else {
+                return refuse(status::INVALID_FIELD);
+            };
+            let n = page.len().min(rest.len());
+            page[..n].copy_from_slice(&rest[..n]);
         }
         log_page::CHANGED_NS => {
             // 0xFFFFFFFF in the first entry: "more changed than fits";
             // the Linux host rescans everything. Reading clears it.
-            let mut page = [0u8; 4096];
             if admin.ns_changed.replace(false) {
                 page[..4].copy_from_slice(&u32::MAX.to_le_bytes());
             }
-            let n = len.min(4096);
-            #[allow(clippy::cast_possible_truncation)]
-            let n32 = n as u32;
-            let take = usize::try_from(n).expect("<=4096");
-            let written = fill_slot(ctx, tag, &page[..take]);
-            debug_assert_eq!(written, n32);
-            Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n32)
         }
-        log_page::ERROR | log_page::SMART | log_page::FW_SLOT => {
-            // Zero-filled pages: nothing to report yet.
-            let n = len.min(4096);
-            let take = usize::try_from(n).expect("<=4096");
-            ctx.queue.slots().lease_or_owned(tag, take.max(1));
-            ctx.queue.slots().slot(tag).data().as_mut_slice()[..take].fill(0);
-            #[allow(clippy::cast_possible_truncation)]
-            Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n as u32)
-        }
-        _ => Outcome::status(ctx.cqe(0, cid, status::INVALID_LOG_PAGE | status::DNR)),
+        // Zero-filled pages: nothing to report yet.
+        log_page::ERROR | log_page::SMART | log_page::FW_SLOT => {}
+        _ => return refuse(status::INVALID_LOG_PAGE),
     }
+    let n = fill_slot(ctx, tag, &page);
+    Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n)
 }
 
 /// Discovery log: header + one entry per NVM subsystem on this port.
