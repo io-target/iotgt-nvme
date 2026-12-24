@@ -375,7 +375,15 @@ kmsg_section() {
 }
 # Normalized so two targets can be compared: controller number and key
 # serials differ from run to run.
-norm() { sed -E 's/cntlid=[0-9]+/cntlid=N/; s/nvme[0-9]+(n[0-9]+)?/nvmeX\1/g; s/key(id)? [0-9a-f]{6,8}/key <serial>/g; s/PSK [0-9a-f]{6,8}/PSK <serial>/g'; }
+norm() { sed -E 's/cntlid=[0-9]+/cntlid=N/; s/nvme[0-9]+(n[0-9]+)?/nvmeX\1/g; s/key(id)? 0*[1-9a-f][0-9a-f]*\b/key <serial>/g; s/PSK 0*[1-9a-f][0-9a-f]*\b/PSK <serial>/g'; }
+# A key serial is random and mostly printed without leading zeros, so it can
+# be short. Serial 0 means "no key" and must stay visible.
+for s in 3 aeb7b 2f0aeb7b 000aeb7b; do
+	[ "$(norm <<<"TLS key $s, PSK $s")" = "TLS key <serial>, PSK <serial>" ] || fail "norm does not mask key serial $s"
+done
+for s in "key 0, status -13" "PSK 00000000" "key crc mismatch"; do
+	[ "$(norm <<<"$s")" = "$s" ] || fail "norm changes '$s'"
+done
 # A target log without colors and timestamps.
 plain_log() { sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9TZ:.-]+ +//'; }
 
