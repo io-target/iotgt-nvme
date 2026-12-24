@@ -59,6 +59,9 @@ FIO_T_RIOPS=8; FIO_T_RBW=7      # read iops, read bandwidth (KiB/s)
 FIO_T_WIOPS=49; FIO_T_WBW=48    # write iops, write bandwidth (KiB/s)
 FIO_T_UCPU=129; FIO_T_SCPU=130  # fio user / system CPU (%)
 
+# "busy total" jiffies of the whole machine. Busy leaves out idle and iowait.
+_cpu_jiffies() { awk '/^cpu /{ t=0; for(i=2;i<=9;i++) t+=$i; print t-$5-$6, t; exit }' /proc/stat; }
+
 # Perf sweep: randread/randwrite x bs={4k,64k}, one compact line per combo
 # (rw / iops / BW / fio_cpu), honoring FIO_JOBS/FIO_QD/FIO_SECS. Numbers come
 # from fio's terse output (parsed, not scraped). Modeled on
@@ -73,17 +76,17 @@ fio_perf_one() {
     local hz; hz="$(getconf CLK_TCK 2>/dev/null || echo 100)"
     # Only iotgt exposes user-space queue threads to sample; nvmet is in-kernel.
     local pid=""; [ "$1" = iotgt ] && pid="$(cat "${IOTGT_PIDFILE:-}" 2>/dev/null || true)"
-    local bs rw line iops bw ucpu scpu before after t0 t1 iothr lineout
+    local bs rw line iops bw ucpu scpu before after t0 t1 iothr lineout c0 c1
     for bs in 4k 64k; do
         for rw in randread randwrite; do
-            before="$(_iotgt_io_ticks "$pid")"; t0="$(date +%s.%N)"
+            before="$(_iotgt_io_ticks "$pid")"; t0="$(date +%s.%N)"; c0="$(_cpu_jiffies)"
             # `|| true`: a failed fio must fall through to the "no terse output"
             # guard below, not abort the whole sweep under set -e.
             fio --name=perf --filename="$dev" --rw="$rw" --bs="$bs" \
                 --iodepth="$FIO_QD" --numjobs="$FIO_JOBS" --ioengine=io_uring \
                 --direct=1 --runtime="$FIO_SECS" --time_based --group_reporting \
                 --output-format=terse --terse-version=4 >"$out" 2>/dev/null || true
-            t1="$(date +%s.%N)"; after="$(_iotgt_io_ticks "$pid")"
+            c1="$(_cpu_jiffies)"; t1="$(date +%s.%N)"; after="$(_iotgt_io_ticks "$pid")"
             # The group line begins with the terse version ("4;"); ignore any
             # stray output. `|| true`: no match must fall through to the
             # "no terse output" guard below, not abort the sweep under set -e.
@@ -112,7 +115,11 @@ fio_perf_one() {
                           if (mn!="") printf "  io_thr=%s(usr=%.1f%% sys=%.1f%%)", mn, 100*mu/(dt*hz), 100*ms/(dt*hz) }
                 ' <(printf '%s\n' "$before") <(printf '%s\n' "$after"))"
             fi
-            printf '%s%s\n' "$lineout" "$iothr"
+            # Host, fio and target together: the only CPU figure that means
+            # the same for a userspace target and an in-kernel one.
+            printf '%s%s  sys_busy=%s\n' "$lineout" "$iothr" "$(awk -v n="$(getconf _NPROCESSORS_ONLN)" \
+                '{b[NR]=$1; t[NR]=$2} END{printf "%.2fcpus", n*(b[2]-b[1])/(t[2]-t[1])}' \
+                <<<"$c0"$'\n'"$c1")"
         done
     done
     rm -f "$out"
