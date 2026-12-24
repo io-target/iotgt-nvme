@@ -14,6 +14,7 @@ use crate::status;
 use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
+use crate::auth_exec::host_buffer_len;
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
 use crate::subsystem::{PortConfig, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
@@ -83,6 +84,10 @@ fn identify<B: Backend>(
     sqe: &Sqe,
 ) -> Outcome {
     let cid = sqe.cid.get();
+    // The transport sends all 4096 bytes into the buffer the SGL describes.
+    if host_buffer_len(&sqe.dptr) != 4096 {
+        return Outcome::status(ctx.cqe(0, cid, status::DATA_SGL_LEN_INVALID | status::DNR));
+    }
     let which = (sqe.cdw10.get() & 0xFF) as u8;
     match which {
         cns::CONTROLLER => {

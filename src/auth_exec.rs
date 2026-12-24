@@ -1130,7 +1130,7 @@ async fn controller_message<B: Backend>(
 /// The length of the host buffer an SGL descriptor describes. A keyed SGL
 /// data block (RDMA, type 4) has a 24-bit length: the byte after it is the
 /// first byte of the key, not part of the length.
-fn host_buffer_len(sgl: &crate::spec::SglDescriptor) -> u32 {
+pub(crate) fn host_buffer_len(sgl: &crate::spec::SglDescriptor) -> u32 {
     const KEYED_DATA_BLOCK: u8 = 0x4;
     let len = sgl.length.get();
     if sgl.sgl_type >> 4 == KEYED_DATA_BLOCK {

@@ -592,6 +592,43 @@ fn admin_queue_solicits_no_data_set_features() {
     assert_target_alive(addr);
 }
 
+/// Identify returns 4096 bytes, so a host buffer of any other length is
+/// refused before data is sent.
+#[test]
+fn identify_refuses_other_buffer_lengths() {
+    let addr = start_target();
+    let mut admin = enabled_admin(addr);
+    let identify = |cid, cns: u8, len| {
+        let mut sqe = admin_host_data_sqe(spec::admin_opcode::IDENTIFY, cid, u32::from(cns), len);
+        sqe.nsid.set(1);
+        sqe
+    };
+    for cns in [
+        spec::cns::NAMESPACE,
+        spec::cns::CONTROLLER,
+        spec::cns::ACTIVE_NS_LIST,
+        spec::cns::NS_DESC_LIST,
+    ] {
+        for len in [0, 512, 8192] {
+            admin.send_capsule(&identify(3, cns, len), &[]);
+            assert_eq!(
+                expect_response_without_r2t(&mut admin, 3, "Identify"),
+                status::DATA_SGL_LEN_INVALID | status::DNR,
+                "CNS {cns:#x}, SGL of {len} bytes"
+            );
+        }
+    }
+    // An RDMA host's keyed SGL: the byte after the 24-bit length is the key.
+    let mut keyed = identify(4, spec::cns::CONTROLLER, 4096 | 0xAB << 24);
+    keyed.dptr.sgl_type = 0x40;
+    admin.send_capsule(&keyed, &[]);
+    let (decoded, payload) = admin.recv_pdu();
+    assert!(matches!(decoded.kind, PduKind::C2HData { .. }));
+    assert_eq!(payload.len(), 4096, "keyed SGL");
+    assert_eq!(status_of(&mut admin, 4), status::SUCCESS);
+    assert_target_alive(addr);
+}
+
 #[test]
 fn io_queue_dsm_by_r2t() {
     // IO queues still solicit resident host data: a Dataset Management
