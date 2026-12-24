@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -182,10 +183,12 @@ impl<B: Backend> Subsystem<B> {
 
 /// Per-connection generation-validated cache of a subsystem's table:
 /// one atomic generation load per command, an `Arc` refresh only when
-/// the control plane changed the table.
+/// the control plane changed the table. Commands share the cached `Arc`
+/// through an `Rc`: its count is not atomic, while the `Arc`'s is shared
+/// by all IO threads of the subsystem.
 pub struct NsCache<B> {
     generation: Cell<u64>,
-    map: RefCell<Option<NsMap<B>>>,
+    map: RefCell<Option<Rc<NsMap<B>>>>,
 }
 
 impl<B: Backend> Default for NsCache<B> {
@@ -199,10 +202,10 @@ impl<B: Backend> Default for NsCache<B> {
 
 impl<B: Backend> NsCache<B> {
     /// Current table for `subsys`, refreshed if stale.
-    pub fn get(&self, subsys: &Subsystem<B>) -> NsMap<B> {
+    pub fn get(&self, subsys: &Subsystem<B>) -> Rc<NsMap<B>> {
         let generation = subsys.generation();
         if self.generation.get() != generation || self.map.borrow().is_none() {
-            *self.map.borrow_mut() = Some(subsys.snapshot());
+            *self.map.borrow_mut() = Some(Rc::new(subsys.snapshot()));
             self.generation.set(generation);
         }
         self.map.borrow().as_ref().expect("filled above").clone()
@@ -341,10 +344,46 @@ impl<B: Backend> PortConfig<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostTable, format_uuid, namespace_uuid, parse_uuid};
+    use super::{
+        HostTable, Namespace, NsCache, Subsystem, format_uuid, namespace_uuid, parse_uuid,
+    };
     use crate::dhchap::{HashId, HostAuth};
+    use crate::testutil::NoBackend;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn ns_cache_shares_one_arc_among_commands() {
+        let subsys = Subsystem::<NoBackend>::new(
+            "nqn.s".to_owned(),
+            String::new(),
+            String::new(),
+            true,
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let cache = NsCache::default();
+        let first = cache.get(&subsys);
+        let second = cache.get(&subsys);
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "one reference in the subsystem, one in the cache, none per command"
+        );
+        drop(second);
+
+        // A change reaches the next command; one in flight keeps its table.
+        subsys
+            .add_namespace(Namespace {
+                nsid: 1,
+                backend: Arc::new(NoBackend),
+                uuid: [0; 16],
+            })
+            .unwrap();
+        assert!(cache.get(&subsys).contains_key(&1));
+        assert!(!first.contains_key(&1));
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
 
     #[test]
     fn replaced_entry_has_no_other_owner() {

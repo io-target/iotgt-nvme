@@ -524,9 +524,11 @@ disconnect, and reads waiting on a full pool leaked the connection when
 a host vanished mid-burst.
 
 **Namespace table.** It is an `Arc` snapshot behind a generation
-counter. Each connection checks it with one atomic load per command. A
-change fires the Namespace Attribute Changed notification. Identify sets
-OAES.NS_ATTR, or Linux never enables it.
+counter. Each connection checks it with one atomic load per command, and
+its commands share the connection's snapshot through an `Rc`: the `Arc`'s
+atomic count moves only when the table changed. A change fires the
+Namespace Attribute Changed notification. Identify sets OAES.NS_ATTR, or
+Linux never enables it.
 
 **Identify values.** They follow nvmet where interop needs it
 (SQES/CQES, AERL, VWC). CAP, VS, KAS and MDTS differ; see
