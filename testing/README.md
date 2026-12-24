@@ -2,9 +2,9 @@
 
 The VM tests need only [virtme-ng](https://github.com/arighi/virtme-ng)
 (`vng`) on `PATH`; everything else ships with this checkout, so a fresh
-clone runs the acceptance matrix with nothing else to install. The scripts
-that run the target on the host (`run_interop.sh`, `run_vmtest.sh`) need
-`ulimit -l` raised, or root; they say how when it is too low.
+clone runs the acceptance matrix with nothing else to install. No root
+and no raised `ulimit -l` either: the host only builds, and the iotgt
+server runs in the guest, as root.
 The commands below run from the repository root; the scripts find it
 (`Cargo.toml`, `target/`) themselves, from their own location, through
 `common/root.sh`.
@@ -13,9 +13,29 @@ The idea: no disk image. The guest boots a kernel — by default the one
 the host is running — and mounts the host filesystem over 9p, so the
 repo, the binaries you just built, and the test script itself are all
 reachable at their real paths. A test is just a root shell script running
-against your working tree in a throwaway VM. NVMe/TCP tests connect to a
-target on the host at `10.0.2.2`; the RDMA and affinity tests start
-theirs inside the guest.
+against your working tree in a throwaway VM.
+
+```
+default            HOST: cargo build                     VM: iotgt server, nvme connect, fio
+IOTGT_TARGET=host  HOST: iotgt server <-- 10.0.2.2 -->   VM: nvme connect, fio
+```
+
+`run_interop.sh` and `run_vmtest.sh` start the server in the guest, and
+the NVMe/TCP tests reach it over loopback. With `IOTGT_TARGET=host` the
+server stays on the host: the traffic then crosses the VM's network card,
+which loopback does not, and a user who is not root needs `ulimit -l`
+raised (the scripts say how).
+
+A test that uses this server says so in its header, beside
+`# vmtest-desc:`:
+
+```sh
+# vmtest-target: runner
+```
+
+The RDMA, affinity, DH-HMAC-CHAP and TLS tests have no such line: they
+start their own server inside the guest, and get none from the launcher
+there (it would take the port several of them use).
 
 ## Running
 
@@ -24,8 +44,16 @@ theirs inside the guest.
 testing/run_interop.sh
 testing/run_interop.sh iotgt_fio      # just one stage
 
-# one guest test: build iotgt, start it on the host, boot the guest, tear down
+# one guest test: build iotgt, boot the guest, start the server there, run
 testing/run_vmtest.sh testing/vmtest/iotgt_tbkas.sh
+
+# the same with the server on the host (needs `ulimit -l` raised, or root)
+IOTGT_TARGET=host testing/run_interop.sh
+
+# the whole `cargo test` as root in the guest: its IO-queue tests need more
+# locked memory than a normal user has. Arguments go to `cargo test`
+testing/run_cargo_test.sh
+testing/run_cargo_test.sh --test io_verify
 
 # every test in a directory, each in its own VM, with a pass/fail summary
 testing/run_vmtest.sh testing/vmtest/
@@ -65,12 +93,24 @@ as broken.
 | `common/vt.sh` | guest side: the library every test sources — logging, cleanup stack, requirement checks, the exit-code contract |
 | `common/vmtest.sh` | this project's config — what iotgt overrides in the runner's defaults |
 | `common/root.sh` | `iotgt_testing` / `iotgt_top`: the testing dir and the repository root, for host and guest scripts |
+| `common/target.sh` | the server's life cycle for `run_interop.sh` and `run_vmtest.sh`: arguments from the knobs, start, the hot-add and kill watcher, stop, RSS and statistics |
+| `common/with_target.sh` | guest side of those two: starts the server in the guest, runs one test against it |
+| `common/cargo_test.sh` | guest side of `run_cargo_test.sh` |
 | `vmtest/*.sh` | the guest tests |
-| `run_*.sh` | host-side runners: build, start a target, publish markers, launch |
+| `run_*.sh` | host-side runners: build, publish markers, launch (and start the server, with `IOTGT_TARGET=host`) |
 
 Host↔guest signalling goes through marker files under
 `$VMTEST_DATA_DIR/tmp`, not the environment — env does not cross into a
-VM.
+VM. The one exception: the launchers pass the server's knobs with
+`VMTEST_GUEST_ENV`, and only to a test that uses their server.
+
+With the server in the guest its log is `$VMTEST_DATA_DIR/iotgt-interop.log`
+(`iotgt-vmtest.log` for `run_vmtest.sh`; a sweep keeps each test's as
+`target/vmtest-logs/<test>.target.log`), which outlives the VM; the
+backing file of `IOTGT_BACKEND=file` is beside it. With
+`IOTGT_TARGET=host` both are under `target/`. The guest test runs in a
+directory of its own under the guest's `/tmp`, so nothing it writes there,
+such as fio's verify state files, lands in the checkout.
 
 ## Knobs
 
@@ -85,6 +125,12 @@ Every setting has a default and can be overridden per run:
 | `VMTEST_CPUS`, `VMTEST_MEM` | guest sizing (16, 8G) |
 | `VMTEST_NET`, `VMTEST_NET2` | user-mode NICs (both on; NET2 serves the two-NIC tests) |
 | `VMTEST_MASK=0` | stop hiding `$HOME/.ssh` from the guest |
+| `IOTGT_TARGET` | `guest` (default) or `host`: where `run_interop.sh` and `run_vmtest.sh` run the server |
+| `IOTGT_BACKEND`, `IOTGT_FILE_MB` | the server's backend: `memory` (default), `null`, or `file` of that many MiB (256) |
+| `IOTGT_PORT`, `IOTGT_IO_THREADS` | its port (14420) and IO threads (2) |
+| `IOTGT_SEND_ZC=1`, `IOTGT_IO_QUEUE_SIZE`, `IOTGT_RECV_BUF_MB` | `--send-zc`, `--io-queue-size`, `--recv-buf-mb` |
+| `IOTGT_ENABLE_KILL=1` | add the kill/restart stage (M8) |
+| `IOTGT_SOAK_ONLY=N` | `run_interop.sh`: only N reconnects, then fail if the server's RSS is over 32 MB |
 
 `VMTEST_KERNEL` defaults to the distribution kernel the host is running,
 which needs no source tree and no build. To test a kernel under

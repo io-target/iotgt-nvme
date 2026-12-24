@@ -34,6 +34,7 @@ cargo test --test layering             # the sans-IO codec scan
 cargo clippy --all-targets
 cargo fmt
 testing/run_interop.sh                 # VM interop, the primary acceptance test
+testing/run_cargo_test.sh              # the same `cargo test`, as root in the VM
 ```
 
 Lints are set in `Cargo.toml` (`[lints]`): `unsafe_op_in_unsafe_fn` is
@@ -71,11 +72,18 @@ testing/run_rdma_loopback.sh           # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh            # rxe: kernel nvme-rdma host bring-up
 testing/run_dhchap.sh                  # DH-HMAC-CHAP: stock host vs nvmet and iotgt, TCP and rxe
 testing/run_tls.sh                     # TLS 1.3 PSK: stock host vs nvmet and iotgt; tests/tls.rs with kTLS
+testing/run_cargo_test.sh --test io_verify   # cargo test as root in the VM; arguments go to cargo test
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
-`PATH`, and a raised `ulimit -l` where the target runs on the host
-(`run_interop.sh`, `run_vmtest.sh`). `testing/common/runner.sh` boots the VM, `testing/common/vt.sh`
+`PATH`: the host only builds, and `run_interop.sh` and `run_vmtest.sh`
+start the target in the guest, as root, where the NVMe host reaches it
+over loopback (`testing/common/with_target.sh`; a guest test asks for it
+with a `# vmtest-target: runner` header). `IOTGT_TARGET=host` keeps
+the target on the host instead, reached at 10.0.2.2; a user who is not
+root then needs `ulimit -l` raised. `cargo test` on the host needs that
+too: `testing/run_cargo_test.sh` runs it in the guest.
+`testing/common/runner.sh` boots the VM, `testing/common/vt.sh`
 is the in-guest helper library every guest test sources, and
 `testing/common/vmtest.sh` is this project's config (`VMTEST_KERNEL`,
 `VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to share an extra directory into the
@@ -87,7 +95,9 @@ Knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
 (advertised IO MAXCMD ceiling; set below the host's depth, e.g. 64, to
 see the guest kernel clamp to N). The harness
 binds port **14420**, not 4420 — 4420 is often owned by other targets on
-a dev box. Host↔guest signalling goes through the 9p marker
+a dev box (with the target in the guest, nothing binds on the host). The
+target's log is `testing/vmtest/data/iotgt-interop.log`, or under `target/`
+with `IOTGT_TARGET=host`. Host↔guest signalling goes through the 9p marker
 directory, not env vars.
 
 ### Loopback load generator
