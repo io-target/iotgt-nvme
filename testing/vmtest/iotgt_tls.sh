@@ -179,6 +179,14 @@ USER_UID=$(cat "$MARK/tls_uid" 2>/dev/null || echo 1000)
 USER_RING=iotgt-tls-user
 USER_PRIV=(setpriv --reuid "$USER_UID" --regid "$USER_UID" --clear-groups --inh-caps=-all --bounding-set=-all)
 as_user() { "${USER_PRIV[@]}" "$@"; }
+# The binary that user runs: the checkout's, or a copy beside its config file
+# when the checkout is out of its reach (one under /root, say).
+USER_BIN="$BIN"
+if ! as_user test -x "$BIN"; then
+	USER_BIN="$WORK/iotgt-nvme"
+	install -m 755 "$BIN" "$USER_BIN"	# not cp: the binary may be 0700
+	as_user test -x "$USER_BIN" || fail "uid $USER_UID cannot execute $USER_BIN"
+fi
 # ukeys CMD...: CMD as that user in a new session keyring that has @u linked,
 # which is what makes the keyrings under @u "possessed" (and so writable and
 # readable) for CMD. A login session is set up like this by pam_keyinit.
@@ -583,7 +591,7 @@ iotgt_config() {	# MODE FILE
 JSON
 }
 iotgt_start() {	# NAME MODE USER(y|n) EXTRA...
-	local name="$1" mode="$2" user="$3" pre=()
+	local name="$1" mode="$2" user="$3" pre=() bin="$BIN"
 	shift 3
 	iotgt_config "$mode" "$WORK/$name.json"
 	if [ "$user" = y ]; then
@@ -591,13 +599,14 @@ iotgt_start() {	# NAME MODE USER(y|n) EXTRA...
 		# Without CAP_IPC_LOCK the IO buffers count against RLIMIT_MEMLOCK,
 		# whose usual 8 MiB is too small for one IO queue.
 		pre=(prlimit --memlock=unlimited:unlimited "${USER_PRIV[@]}")
+		bin="$USER_BIN"
 		log "[tls] $name: runs as uid $(as_user id -u) gid $(as_user id -g) groups $(as_user id -G), capabilities: $(as_user grep -E '^Cap(Eff|Bnd)' /proc/self/status | tr -s '\t\n' ' ')"
 	fi
 	# nsenter is run directly, not through tgt(): a function put in the
 	# background runs in a subshell, and $! would be that subshell.
 	# `keyctl session`: a session keyring of its own, without the user
 	# keyring, which is what a systemd service gets by default.
-	nsenter --net="/run/netns/$NS" "${pre[@]}" keyctl session "tgt-$name" "$BIN" --transport tcp \
+	nsenter --net="/run/netns/$NS" "${pre[@]}" keyctl session "tgt-$name" "$bin" --transport tcp \
 		--config "$WORK/$name.json" --io-threads 4 --control-socket "/tmp/iotgt-tls-$name.sock" "$@" \
 		>"$WORK/$name.log" 2>&1 &
 	IOTGT_PID=$!
@@ -975,7 +984,7 @@ if sel startup; then
 	chown "$USER_UID" "$LOOP"
 	startup_case "an ordinary user with the default keyring" \
 		"the keyring '.nvme' that holds the PSKs cannot be found or searched" \
-		"${USER_PRIV[@]}" keyctl session tgt-startup "$BIN" --transport tcp --config "$WORK/startup.json" \
+		"${USER_PRIV[@]}" keyctl session tgt-startup "$USER_BIN" --transport tcp --config "$WORK/startup.json" \
 		--control-socket /tmp/iotgt-tls-startup.sock
 	chown 0 "$LOOP"
 	log "[tls] startup: not run: a TLS port without kernel TLS (the tls module cannot be unloaded here once nvme-tcp holds it; tests/nvmet_config.rs covers the refusal with a failing probe)"
