@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: iotgt NVMe/TCP M4-M8 matrix (target on host)
+# vmtest-desc: iotgt NVMe/TCP M4-M8 matrix
+# vmtest-target: runner
 # vmtest-requires: root nvme-cli fio
 #
 #   testing/run_interop.sh                 # the default test

@@ -1,10 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 # vmtest-desc: iotgt NVMe/TCP traffic-based keep-alive (CTRATT.TBKAS)
+# vmtest-target: runner
 # vmtest-requires: root nvme-cli
 #
-# Guest-side traffic-based keep-alive (CTRATT.TBKAS) check against an
-# iotgt target on the host. Self-contained: run it by path, e.g.
+# Guest-side traffic-based keep-alive (CTRATT.TBKAS) check against the
+# iotgt target of the launcher. Self-contained: run it by path, e.g.
 #
 #   testing/run_interop.sh "$PWD/testing/vmtest/iotgt_tbkas.sh"
 #

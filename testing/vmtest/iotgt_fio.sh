@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: iotgt NVMe/TCP fio data-integrity verify (target on host)
+# vmtest-desc: iotgt NVMe/TCP fio data-integrity verify
+# vmtest-target: runner
 # vmtest-requires: root nvme-cli fio
 #
 #   testing/run_interop.sh "$PWD/testing/vmtest/iotgt_fio.sh"

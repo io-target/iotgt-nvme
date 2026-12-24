@@ -159,3 +159,44 @@ target_stat() {
     echo "--- target stats after run ---"
     "$TARGET_BIN" stat --socket "$TARGET_SOCK" 2>&1 || true
 }
+
+# Where the server runs, from IOTGT_TARGET: `guest` (default), in the VM
+# beside the NVMe host, or `host`, on the machine that boots the VM. Prints
+# the mode; status 2 for any other value.
+target_mode() {
+    case "${IOTGT_TARGET:-guest}" in
+    guest | host) echo "${IOTGT_TARGET:-guest}" ;;
+    *)
+        echo "IOTGT_TARGET must be guest or host (got '${IOTGT_TARGET}')" >&2
+        return 2
+        ;;
+    esac
+}
+
+# target_wanted TEST: the guest test uses the launcher's server. It says so
+# with a header line, `# vmtest-target: runner`. A test without it starts
+# its own server, or needs none: in the guest it gets no server from the
+# launcher (theirs would take the port, 14420, that several of them use)
+# and none of its knobs.
+target_wanted() {
+    grep -q '^# vmtest-target:[[:space:]]*runner[[:space:]]*$' "$1" 2>/dev/null
+}
+
+# target_guest_env NAME [KNOB...]: what with_target.sh needs in the guest,
+# as the NAME=VALUE pairs of VMTEST_GUEST_ENV; the knobs of target_args,
+# and any KNOB named. Environment does not cross into the VM by itself.
+# Status 1 for a knob with whitespace in its value, which that list cannot
+# carry.
+target_guest_env() {
+    local v out="IOTGT_ADDR=127.0.0.1 IOTGT_TARGET_NAME=$1 IOTGT_PORT=$TARGET_PORT"
+    shift
+    for v in IOTGT_BACKEND IOTGT_FILE_MB IOTGT_IO_THREADS IOTGT_SEND_ZC \
+        IOTGT_IO_QUEUE_SIZE IOTGT_RECV_BUF_MB "$@"; do
+        [ -n "${!v:-}" ] || continue
+        case "${!v}" in
+        *[[:space:]]*) echo "$v must not contain whitespace" >&2; return 1 ;;
+        esac
+        out="$out $v=${!v}"
+    done
+    echo "$out"
+}
