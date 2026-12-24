@@ -539,7 +539,7 @@ another length is refused with DATA_SGL_LEN_INVALID|DNR.
 
 | Class | Commands |
 |-------|----------|
-| Admin | Identify CNS 0x00–0x03; Get Features (NUM_QUEUES, KATO, async event config, VWC); Set Features (NUM_QUEUES, KATO, async event config, host ID); Keep Alive; AER; Get Log Page (error, SMART, FW slot, changed NS, discovery) |
+| Admin | Identify CNS 0x00–0x03; Get Features (NUM_QUEUES, KATO, async event config, VWC); Set Features (NUM_QUEUES, KATO, async event config, host ID); Keep Alive; AER; Get Log Page (error, SMART, FW slot, changed NS, discovery): returns exactly the bytes NUMD asks for, zeros past the end of the log. More than `ADMIN_DATA_MAX` (8 KiB), or a discovery log offset past its end, is refused with INVALID_FIELD\|DNR; an SGL of another length with DATA_SGL_LEN_INVALID\|DNR |
 | Fabrics | Connect; Property Get / Set (CAP, VS, CC, CSTS); Authentication Send / Receive (admin queue only) |
 | IO | Read, Write, Flush, Write Zeroes, DSM deallocate (ONCS). VWC is always present |
 
