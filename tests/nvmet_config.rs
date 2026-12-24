@@ -326,15 +326,20 @@ fn binary_refuses_a_tls_port_it_cannot_serve() {
     assert!(no_ktls || no_keyring, "stderr: {stderr}");
 }
 
-/// A free TCP port on loopback: bound once and released, for a config
-/// that must name its port.
+/// A loopback address that no other test of this file listens on. They
+/// run at the same time and take ephemeral ports of `127.0.0.1`.
+#[cfg(feature = "tls")]
+const QUIET_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 2);
+
+/// A free TCP port of [`QUIET_ADDR`]: bound once and released, for a
+/// config that must name its port. The socket never listens: a child
+/// that another test forks meanwhile holds a copy of it until its exec,
+/// and a copy that listens takes connections after the release.
 #[cfg(feature = "tls")]
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((QUIET_ADDR, 0).into()).unwrap();
+    socket.local_addr().unwrap().port()
 }
 
 /// A target is served by one process per port. A TLS port that cannot
@@ -355,7 +360,7 @@ fn binary_refuses_every_port_when_one_tls_port_cannot_be_served() {
     let json = format!(
         r#"{{
           "ports": [
-            {{ "addr": {{ "adrfam": "ipv4", "traddr": "127.0.0.1", "trsvcid": "{plain}",
+            {{ "addr": {{ "adrfam": "ipv4", "traddr": "{QUIET_ADDR}", "trsvcid": "{plain}",
                           "trtype": "tcp" }},
                "portid": 1, "subsystems": [ "{NQN}" ] }},
             {{ "addr": {{ "adrfam": "ipv4", "traddr": "127.0.0.1", "trsvcid": "0",
@@ -388,7 +393,7 @@ fn binary_refuses_every_port_when_one_tls_port_cannot_be_served() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut exited: Option<std::process::ExitStatus> = None;
     loop {
-        let serving = std::net::TcpStream::connect(("127.0.0.1", plain)).is_ok();
+        let serving = std::net::TcpStream::connect((QUIET_ADDR, plain)).is_ok();
         if serving || Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
