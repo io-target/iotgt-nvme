@@ -1,10 +1,18 @@
 #!/bin/bash
 # shellcheck disable=SC2034  # the TARGET_* variables are read by common/target.sh
-# Host-side interop runner: build iotgt, start it on 127.0.0.1:4420,
-# run the vmtest VM test against it (guest reaches us at 10.0.2.2:4420),
-# tear down. Usage: testing/run_interop.sh [test-name]
+# Interop runner: build iotgt on the host, boot the vmtest VM, and run a
+# guest test against the server. Usage: testing/run_interop.sh [test-name]
+#
+# The server runs in the guest, beside the NVMe host, which reaches it over
+# loopback: it is root there, so the locked-memory limit of the user who
+# runs this does not matter, and the host only builds. IOTGT_TARGET=host
+# keeps the server on the host instead (the guest reaches it at 10.0.2.2):
+# the traffic then crosses the VM's network card, and a user who is not
+# root needs `ulimit -l` raised.
 set -eu
 
+. "$(dirname "$0")/common/target.sh"   # the server's life cycle
+MODE="$(target_mode)" || exit 2
 . "$(dirname "$0")/common/root.sh"
 TESTING="$(iotgt_testing)"
 TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
@@ -36,25 +44,31 @@ else
 fi
 # Dedicated port: 4420 is the canonical NVMe port and may be owned by
 # other targets on a dev box (kernel nvmet, etc.).
-. "$TESTING/common/target.sh"     # the server's life cycle
 TARGET_BIN="$TOP/target/release/iotgt-nvme"
 TARGET_PORT="${IOTGT_PORT:-14420}"
-TARGET_LOG="$TOP/target/iotgt-interop.log"
-TARGET_BACKING="$TOP/target/iotgt-backing.img"
+if [ "$MODE" = host ]; then
+    TARGET_LOG="$TOP/target/iotgt-interop.log"
+    TARGET_BACKING="$TOP/target/iotgt-backing.img"
+    TARGET_SOCK="$TOP/target/iotgt-interop.sock"
+    TARGET_PID_FILE="$TOP/target/iotgt-interop.pid"
+    iotgt_need_memlock || exit 1
+else
+    # The server's files are the guest's: with_target.sh names them, and
+    # chooses this path for the log.
+    TARGET_LOG="$VMTEST_DATA_DIR/iotgt-interop.log"
+    GUEST_ENV="$(target_guest_env interop IOTGT_SOAK_ONLY)" || exit 1
+fi
 target_args || exit 1
-
-iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
-TARGET_SOCK="$TOP/target/iotgt-interop.sock"
 TARGET_MARKERS="$VMTEST_DATA_DIR/tmp"
-TARGET_PID_FILE="$TOP/target/iotgt-interop.pid"
 MARKER_DIR="$TARGET_MARKERS"
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or kill nothing and leave a target squatting
-# the port for every run after.
+# the port for every run after. With the server in the guest, two runs
+# would still share the marker directory.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
     echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2
@@ -66,7 +80,7 @@ flock -n 9 || {
 # Installed before anything starts so an early failure cannot leak. The
 # stale pid file of a run that was killed is dropped first, so that cleanup
 # cannot kill an unrelated process that got its pid.
-rm -f "$TARGET_PID_FILE"
+[ "$MODE" != host ] || rm -f "$TARGET_PID_FILE"
 cleanup() {
     target_stop
     # Drop the checkout marker so a later manual vmtest run cannot pick
@@ -93,6 +107,26 @@ echo "$T_IO_URING" > "$MARKER_DIR/iotgt_tiou"
 
 # Opt-in for the guest's kill/recovery test.
 [ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
+
+if [ "$MODE" = guest ]; then
+    RC=0
+    if target_wanted "$TEST_SCRIPT"; then
+        # with_target.sh starts the server in the guest, runs the test and
+        # prints the same figures; its status is the run's. The path is
+        # made absolute: the test runs in a directory of its own.
+        echo "starting VM test $TEST_NAME, server in the guest"
+        VMTEST_GUEST_ENV="${VMTEST_GUEST_ENV:+$VMTEST_GUEST_ENV }$GUEST_ENV" \
+            "$RUN_VM" "$TESTING/common/with_target.sh" \
+            "$(cd "$(dirname "$TEST_SCRIPT")" && pwd)/$(basename "$TEST_SCRIPT")" || RC=$?
+        echo "target log: $TARGET_LOG"
+    else
+        # No `# vmtest-target: runner` header: the test brings its own
+        # server, or needs none.
+        echo "starting VM test $TEST_NAME (it does not use the runner's server)"
+        "$RUN_VM" "$TEST_SCRIPT" || RC=$?
+    fi
+    exit $RC
+fi
 
 target_up || exit 1
 echo "iotgt up (pid $TARGET_PID); starting VM test $TEST_NAME"

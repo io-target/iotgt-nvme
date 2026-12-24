@@ -1,17 +1,20 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: iotgt NVMe/TCP t/io_uring throughput probe (target on host)
+# vmtest-desc: iotgt NVMe/TCP t/io_uring throughput probe
+# vmtest-target: runner
 # vmtest-requires: root nvme-cli
 #
-# Launch from the host runner, which starts the target and boots the VM:
+# Launch from the host runner, which boots the VM and starts the target:
+# in the guest by default, so this measures loopback. IOTGT_TARGET=host
+# puts the target on the host and the VM's network card in the path, which
+# is what the numbers from before that default were measured on.
 #
 #   T_IO_URING=/path/to/fio/t/io_uring \
 #   IOTGT_BACKEND=null IOTGT_IO_THREADS=16 \
 #       testing/run_interop.sh iotgt_bench
 #
-# env does not cross into the guest, so the host runner publishes the
-# listen port and the t/io_uring path through the 9p marker dir; this
-# test reads them back. Tunables:
+# The host runner publishes the listen port and the t/io_uring path
+# through the 9p marker dir; this test reads them back. Tunables:
 #   IOTGT_NR_IO_QUEUES  nvme connect --nr-io-queues  (default 16)
 #   TIOU_ARGS            t/io_uring args              (default -p0 -b4096 -r15)
 #   T_IO_URING           probe path, when run by hand inside the guest

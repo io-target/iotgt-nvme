@@ -1,13 +1,17 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# vmtest-desc: iotgt NVMe/TCP recv-ring A/B perf probe (target on host)
+# vmtest-desc: iotgt NVMe/TCP recv-ring A/B perf probe
+# vmtest-target: runner
 # vmtest-requires: root nvme-cli fio
 #
-# Connects to the host iotgt target with a single IO queue and runs a
+# Connects to the runner's iotgt target with a single IO queue and runs a
 # fixed fio perf matrix (no verify), writing per-run JSON into the 9p
-# shared dir so the HOST can parse iops/bw/clat. The host drives the ring
-# ON vs OFF distinction by restarting the target between boots (the
-# --recv-ring-mb knob); this guest test is identical across both arms:
+# shared dir so the HOST can parse iops/bw/clat. The target is in the guest
+# by default, so this measures loopback; IOTGT_TARGET=host puts it on the
+# host and the VM's network card in the path, which is what the numbers
+# from before that default were measured on. The ring ON vs OFF arms are
+# two runs with a different target (the IOTGT_RECV_BUF_MB knob); this guest
+# test is identical across both arms:
 #
 #   testing/run_interop.sh iotgt_recvab                    # ring off
 #   IOTGT_RECV_BUF_MB=64 testing/run_vmtest.sh \

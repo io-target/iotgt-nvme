@@ -16,10 +16,13 @@
 # libraries under testing/common/ are sourced by an entry
 # script, and a directory sweep must not try to execute one.
 #
-# Like run_interop.sh, this stands up a host-side iotgt target for the
-# guest to connect to at 10.0.2.2:$PORT and publishes the marker files
-# the guest reads (env does not cross into the VM). Tests that run their
-# own target inside the guest (affinity, rdma_*, spdk) simply ignore it.
+# Like run_interop.sh, this gives a test an iotgt server if its header asks
+# for one (`# vmtest-target: runner`): in the test's own VM, reached over
+# loopback. Tests that run their own target inside the guest (affinity,
+# rdma_*, spdk) have no such header and get none. With IOTGT_TARGET=host
+# there is one server on the host for the whole run, reached at
+# 10.0.2.2:$IOTGT_PORT; a user who is not root then needs `ulimit -l`
+# raised, and the tests with their own target simply ignore it.
 #
 # run_interop.sh is deliberately untouched: it drives the M4-M8 interop
 # matrix with its own soak mode and RSS gate. This one is the general
@@ -27,11 +30,13 @@
 #
 # Knobs: IOTGT_BACKEND=memory|null|file, IOTGT_FILE_MB, IOTGT_PORT,
 #   IOTGT_IO_THREADS, IOTGT_SEND_ZC=1, IOTGT_IO_QUEUE_SIZE,
-#   IOTGT_RECV_BUF_MB, IOTGT_ENABLE_KILL=1; VM config in
+#   IOTGT_RECV_BUF_MB, IOTGT_ENABLE_KILL=1, IOTGT_TARGET=guest|host; VM config in
 #   testing/common/vmtest.sh (VMTEST_KERNEL, VMTEST_RWDIR,
 #   VMTEST_NUMA_NODES).
 set -eu
 
+. "$(dirname "$0")/common/target.sh"   # the server's life cycle
+MODE="$(target_mode)" || exit 2
 . "$(dirname "$0")/common/root.sh"
 TESTING="$(iotgt_testing)"
 TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
@@ -76,25 +81,31 @@ else
     TESTS=("$TARGET_ARG")
 fi
 
-. "$TESTING/common/target.sh"     # the server's life cycle
 TARGET_BIN="$TOP/target/release/iotgt-nvme"
 TARGET_PORT="${IOTGT_PORT:-14420}"
-TARGET_LOG="$TOP/target/iotgt-vmtest.log"
-TARGET_SOCK="$TOP/target/iotgt-vmtest.sock"
-TARGET_PID_FILE="$TOP/target/iotgt-vmtest.pid"
-TARGET_BACKING="$TOP/target/iotgt-vmtest-backing.img"
 TARGET_MARKERS="$VMTEST_DATA_DIR/tmp"
 MARKER_DIR="$TARGET_MARKERS"
+if [ "$MODE" = host ]; then
+    TARGET_LOG="$TOP/target/iotgt-vmtest.log"
+    TARGET_SOCK="$TOP/target/iotgt-vmtest.sock"
+    TARGET_PID_FILE="$TOP/target/iotgt-vmtest.pid"
+    TARGET_BACKING="$TOP/target/iotgt-vmtest-backing.img"
+    iotgt_need_memlock || exit 1
+else
+    # The server's files are the guest's: with_target.sh names them, and
+    # chooses this path for the log.
+    TARGET_LOG="$VMTEST_DATA_DIR/iotgt-vmtest.log"
+    GUEST_ENV="$(target_guest_env vmtest)" || exit 1
+fi
 target_args || exit 1
-
-iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or, worse, kill nothing and leave a target
 # squatting 14420 for every run after. Fail with a plain message instead
-# of an "Address already in use" thirty seconds later.
+# of an "Address already in use" thirty seconds later. With the server in
+# the guest, two runs would still share the marker directory.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
     echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2
@@ -105,7 +116,7 @@ flock -n 9 || {
 # port and poisons the next run. Installed before anything starts. The
 # stale pid file of a run that was killed is dropped first, so that cleanup
 # cannot kill an unrelated process that got its pid.
-rm -f "$TARGET_PID_FILE"
+[ "$MODE" != host ] || rm -f "$TARGET_PID_FILE"
 cleanup() {
     target_stop
     # iotgt_rdma_test_bin is published by a vmtest-prepare step; leaving
@@ -122,8 +133,29 @@ echo "$TARGET_PORT" > "$MARKER_DIR/iotgt_port"
 echo "$TOP" > "$MARKER_DIR/iotgt_top"
 [ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
 
-target_up || exit 1
-echo "iotgt up (pid $TARGET_PID); ${#TESTS[@]} test(s) to run"
+if [ "$MODE" = host ]; then
+    target_up || exit 1
+    echo "iotgt up (pid $TARGET_PID); ${#TESTS[@]} test(s) to run"
+else
+    echo "${#TESTS[@]} test(s) to run; a test that asks for the runner's server gets it in its guest"
+fi
+
+# run_test TEST [args...]: boot the VM for one test. In the guest, a test
+# that asks for the runner's server is run by with_target.sh, which starts
+# it; the server's knobs go only to such a test. The path is made absolute:
+# the test runs in a directory of its own there.
+run_test() {
+    local t="$1"; shift
+    # No log of an earlier test is taken for this one's.
+    [ "$MODE" != guest ] || rm -f "$TARGET_LOG"
+    if [ "$MODE" = guest ] && target_wanted "$t"; then
+        VMTEST_GUEST_ENV="${VMTEST_GUEST_ENV:+$VMTEST_GUEST_ENV }$GUEST_ENV" \
+            "$RUN_VM" "$TESTING/common/with_target.sh" \
+            "$(cd "$(dirname "$t")" && pwd)/$(basename "$t")" "$@"
+    else
+        "$RUN_VM" "$t" "$@"
+    fi
+}
 
 # Sweeping a directory, each test's output goes to its own file rather
 # than the console. Not just for tidiness: vmtest's VM writes its console
@@ -173,12 +205,17 @@ for t in "${TESTS[@]}"; do
     # appends it. PIPESTATUS keeps the test's own exit code.
     set +e
     if [ -n "$LOG_DIR" ]; then
-        "$RUN_VM" "$t" "$@" 2>&1 | cat >> "$LOG_DIR/$name.log"
+        run_test "$t" "$@" 2>&1 | cat >> "$LOG_DIR/$name.log"
     else
-        "$RUN_VM" "$t" "$@" 2>&1 | cat
+        run_test "$t" "$@" 2>&1 | cat
     fi
     trc=${PIPESTATUS[0]}
     set -e
+    # In a sweep the next test's server starts the same log afresh: keep
+    # this one's beside the test's output.
+    if [ -n "$LOG_DIR" ] && [ "$MODE" = guest ] && [ -f "$TARGET_LOG" ]; then
+        cp "$TARGET_LOG" "$LOG_DIR/$name.target.log"
+    fi
     if [ $trc -eq 0 ]; then
         echo "=== OK   ${t#$TOP/}"
     elif [ $trc -eq 4 ]; then
@@ -204,8 +241,10 @@ fi
 
 if [ -n "$LOG_DIR" ]; then
     echo "per-test logs: ${LOG_DIR#$TOP/}/"
-else
+elif [ "$MODE" = host ]; then
     echo "--- target log ---"
     tail -30 "$TARGET_LOG"
+elif [ -f "$TARGET_LOG" ]; then
+    echo "target log: $TARGET_LOG"
 fi
 exit $RC
