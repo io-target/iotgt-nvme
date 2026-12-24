@@ -1,6 +1,7 @@
 #!/bin/bash
 # Guest-side M4 interop test: nvme discover/connect/identify/disconnect
-# against an iotgt target running on the host (slirp: 10.0.2.2).
+# against the iotgt target of the launcher: in this guest (IOTGT_ADDR is
+# 127.0.0.1 then), or on the host (slirp: 10.0.2.2, the default here).
 #
 # A sourced library, not a runnable test: expects lib/common.sh helpers
 # and config already loaded. Entry points live in testing/vmtest/

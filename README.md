@@ -34,7 +34,8 @@ path:
 - root (`CAP_IPC_LOCK`), or an `RLIMIT_MEMLOCK` (`ulimit -l`) above the
   data buffers of all connections: a queue whose buffers io_uring cannot
   register is refused. The usual 8 MiB is too small for one IO queue
-  with the default `--queue-buf-mb 8`. `cargo test` needs it raised too
+  with the default `--queue-buf-mb 8`. `cargo test` needs it raised too;
+  `testing/run_cargo_test.sh` runs it as root in a VM instead
 - Rust ≥ 1.91 stable
 - for the `rdma` feature (default-on; the NVMe/RDMA transport, which
   turns on `iotgt/rdma`): the rdma-core headers (`libibverbs-dev`,
@@ -150,6 +151,7 @@ $W down
 
 ```sh
 cargo test                                  # codec, fuzz, in-process integration suites
+testing/run_cargo_test.sh                   # the same as root in a VM: no `ulimit -l` to raise
 testing/run_interop.sh                      # VM: discover/connect, fio --verify, fs stage
 testing/run_interop.sh iotgt_fio            # only the fio data-integrity stage
 testing/run_vmtest.sh testing/vmtest/       # every guest test

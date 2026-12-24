@@ -43,6 +43,7 @@ VMTEST_DATA_DIR="${VMTEST_DATA_DIR:-$(iotgt_testing)/vmtest/data}"
 VMTEST_NUMA_NODES="${VMTEST_NUMA_NODES:-4}"
 
 # A second user-mode NIC for the two-NIC tests; the first is on by default
-# and is how every NVMe/TCP test reaches the host target at 10.0.2.2.
+# and is how an NVMe/TCP test reaches a target on the host, at 10.0.2.2
+# (IOTGT_TARGET=host).
 VMTEST_NET2="${VMTEST_NET2:-1}"
 

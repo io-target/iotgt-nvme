@@ -606,6 +606,7 @@ test VM is not a useful target benchmark.
 
 ```sh
 cargo test                              # unit + in-process tests (incl. io_verify)
+testing/run_cargo_test.sh               # VM: the same as root, no `ulimit -l` to raise
 testing/run_interop.sh                  # VM: discover/connect, fio --verify, fsck
 testing/run_interop.sh iotgt_fio        # only the fio data-integrity stage
 testing/run_dhchap.sh                   # VM: DH-HMAC-CHAP, nvmet against iotgt
@@ -613,9 +614,13 @@ testing/run_tls.sh                      # VM: TLS 1.3 PSK, nvmet against iotgt
 sudo testing/capture-nvmet-fixtures.sh  # optional: kernel-nvmet pcap fixtures
 ```
 
-`run_interop.sh` runs the target on the host and the initiator in a
-virtme-ng guest, on port **14420** (4420 is often taken on a dev box).
-Host knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
+`run_interop.sh` builds on the host and runs the target and the
+initiator in one virtme-ng guest, over loopback, on port **14420**. The
+target is root there, so the `RLIMIT_MEMLOCK` of the user does not
+matter. `IOTGT_TARGET=host` runs the target on the host instead (4420 is
+often taken on a dev box, hence the port): the traffic then crosses the
+guest's network card, and a user who is not root needs `ulimit -l`
+raised. Knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
 (kill/recovery), `IOTGT_SOAK_ONLY=N` (N reconnects, then check RSS is
 flat), `IOTGT_SEND_ZC=1`, `IOTGT_IO_QUEUE_SIZE=N`,
 `IOTGT_RECV_BUF_MB=N`, `IOTGT_IO_THREADS=N`, `IOTGT_PORT=N`.
