@@ -96,6 +96,9 @@
 #   discover        `nvme discover` against each port mode: the treq and
 #                   sectype the host prints must be the same for both targets
 #   user            sha256 and sha384 against iotgt_user: same as nvmet
+#   held-open       nvmet twice with the sha256 key, a process keeping the
+#                   namespace open for 3 s past the first disconnect, as udev
+#                   may after fio: the host must show the same both times
 #   startup         iotgt refuses to start on a TLS port when the keyring
 #                   named by --tls-keyring does not exist, and as an ordinary
 #                   user with the default keyring (`.nvme` is root's)
@@ -232,6 +235,7 @@ SECRETS=()	# key material, only ever used by leak_check
 HOSTKEY=()	# HOSTKEY[i]: serial of host i's key in $HOST_RING
 SUMMARY=()	# "case|nvmet|iotgt|verdict", for the table at the end
 FAILED=0
+HOLD_NS=""	# seconds a process keeps the namespace open past run_case's disconnect
 
 # ---- cleanup ---------------------------------------------------------------
 nvmet_down() {
@@ -373,6 +377,10 @@ nvme_ctrl() {	# controller name (nvmeN) for $NQN, if any
 	done
 	return 1
 }
+# Is the host's subsystem for $NQN still in sysfs? It outlives its controller
+# for as long as a process has the namespace or /dev/nvmeN open, and keeps
+# controller instance 0 until then.
+nvme_subsys() { grep -qxF "$NQN" /sys/class/nvme-subsystem/*/subsysnqn 2>/dev/null; }
 # kmsg_section TAG MARKER: the kernel log after the line "TAG MARKER", up to
 # the next line that starts with "TAG ".
 kmsg_section() {
@@ -449,9 +457,17 @@ run_case() {
 			if [ "$ns" = yes ] && fio_verify "/dev/$dev"; then renew+=("fio --verify after them: pass"); else renew+=("fio --verify after them: FAIL"); fi
 		fi
 	fi
+	if [ -n "$HOLD_NS" ] && [ "$ns" = yes ]; then
+		# Opened here, not by the background job, which could be too late.
+		exec 7<"/dev/$dev"; sleep "$HOLD_NS" <&7 & exec 7<&-
+	fi
 	nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
-	for _ in $(seq 1 40); do nvme_ctrl >/dev/null || break; sleep 0.25; done
+	[ -z "$HOLD_NS" ] || nvme_subsys || fail "$t $name: the subsystem was not held past the disconnect"
+	# Also for the subsystem: a connect that finds it gets instance 1, and
+	# nvme-cli says what it scanned.
+	for _ in $(seq 1 40); do nvme_ctrl >/dev/null || nvme_subsys || break; sleep 0.25; done
 	nvme_ctrl >/dev/null && fail "$t $name: controller did not go away"
+	nvme_subsys && fail "$t $name: subsystem did not go away"
 	echo "$tag end" > /dev/kmsg
 	kmsg_section "$tag" begin > "$out.kmsg"
 	{
@@ -641,6 +657,8 @@ target_up() {
 	nvmet)       nvmet_start nvmet tls ;;
 	nvmet_opt)   nvmet_start nvmet_opt opt ;;
 	nvmet_plain) nvmet_start nvmet_plain plain ;;
+	# held-open: a name of its own, so that nvmet's tlshd log stays for leak_check
+	nvmet_held)  nvmet_start nvmet_held tls ;;
 	iotgt)       iotgt_start iotgt tls n --tls-keyring .nvme;  keyring_found iotgt .nvme ProcKeys ;;
 	# no --tls-keyring: the default
 	iotgt_opt)   iotgt_start iotgt_opt opt n;                  keyring_found iotgt_opt .nvme ProcKeys ;;
@@ -964,6 +982,16 @@ if sel user; then
 		IFS='|' read -r name hi mode ki secret want <<<"$c"
 		log ""; check_same nvmet iotgt_user "$name" "$want" "user: $name"
 	done
+fi
+
+# The connect after a disconnect that left the namespace open (issue #42).
+if sel held-open; then
+	log ""; log "======== target: nvmet (TLS-only port), connected again after a disconnect with the namespace still open ========"
+	target_up nvmet_held
+	HOLD_NS=3 run_case nvmet_held held-open 0 tls 0 ""
+	run_case nvmet_again held-open 0 tls 0 ""
+	target_down nvmet_held
+	log ""; check_same nvmet_held nvmet_again held-open connected "held-open (nvmet twice)"
 fi
 
 # Startup refusals of a TLS port.
