@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2034  # the TARGET_* variables are read by common/target.sh
 # Generic runner for the guest tests in testing/vmtest/.
 #
 #   testing/run_vmtest.sh testing/vmtest/iotgt_tbkas.sh
@@ -75,29 +76,19 @@ else
     TESTS=("$TARGET_ARG")
 fi
 
-PORT="${IOTGT_PORT:-14420}"
-LOG="$TOP/target/iotgt-vmtest.log"
-CTL_SOCK="$TOP/target/iotgt-vmtest.sock"
-PID_FILE="$TOP/target/iotgt-vmtest.pid"
-MARKER_DIR="$VMTEST_DATA_DIR/tmp"
+. "$TESTING/common/target.sh"     # the server's life cycle
+TARGET_BIN="$TOP/target/release/iotgt-nvme"
+TARGET_PORT="${IOTGT_PORT:-14420}"
+TARGET_LOG="$TOP/target/iotgt-vmtest.log"
+TARGET_SOCK="$TOP/target/iotgt-vmtest.sock"
+TARGET_PID_FILE="$TOP/target/iotgt-vmtest.pid"
+TARGET_BACKING="$TOP/target/iotgt-vmtest-backing.img"
+TARGET_MARKERS="$VMTEST_DATA_DIR/tmp"
+MARKER_DIR="$TARGET_MARKERS"
+target_args || exit 1
 
 iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
-
-BACKEND_ARGS=()
-case "${IOTGT_BACKEND:-memory}" in
-memory) BACKEND_ARGS=(--backend memory) ;;
-null) BACKEND_ARGS=(--backend null) ;;
-file)
-    BACKING="$TOP/target/iotgt-vmtest-backing.img"
-    truncate -s "${IOTGT_FILE_MB:-256}M" "$BACKING"
-    BACKEND_ARGS=(--backend "$BACKING")
-    ;;
-*) echo "unknown IOTGT_BACKEND" >&2; exit 1 ;;
-esac
-ZC_ARGS=(); [ "${IOTGT_SEND_ZC:-0}" = "1" ] && ZC_ARGS=(--send-zc)
-IOQS_ARGS=(); [ -n "${IOTGT_IO_QUEUE_SIZE:-}" ] && IOQS_ARGS=(--io-queue-size "$IOTGT_IO_QUEUE_SIZE")
-RECV_BUF_ARGS=(); [ -n "${IOTGT_RECV_BUF_MB:-}" ] && RECV_BUF_ARGS=(--recv-buf-mb "$IOTGT_RECV_BUF_MB")
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
@@ -106,31 +97,20 @@ RECV_BUF_ARGS=(); [ -n "${IOTGT_RECV_BUF_MB:-}" ] && RECV_BUF_ARGS=(--recv-buf-m
 # of an "Address already in use" thirty seconds later.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
-    echo "another host-target run is in progress (lock: target/iotgt-hosttarget.lock)" >&2
+    echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2
     exit 2
 }
 
 # Kill the target (and watcher) however we exit: a survivor squats the
-# port and poisons the next run. Installed before anything starts, and
-# the stale pid file is dropped first so cleanup cannot kill a reused pid.
-rm -f "$PID_FILE"
-WATCHER_PID=""
-TARGET_PID=""
+# port and poisons the next run. Installed before anything starts. The
+# stale pid file of a run that was killed is dropped first, so that cleanup
+# cannot kill an unrelated process that got its pid.
+rm -f "$TARGET_PID_FILE"
 cleanup() {
-    # Kill by the pid we remember AND by whatever the file says. Neither
-    # alone is enough: the file can vanish (and then `[ -s ]` silently
-    # skips the kill, leaking the target), while the watcher's kill/restart
-    # path replaces the process and records the new pid only in the file.
-    # Killing the same pid twice is harmless; missing one is not.
-    local filed
-    filed=$(cat "$PID_FILE" 2>/dev/null || true)
-    for _p in "$TARGET_PID" "$filed"; do
-        [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
-    done
-    [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null || true
+    target_stop
     # iotgt_rdma_test_bin is published by a vmtest-prepare step; leaving
     # it behind would let a later direct run silently use a stale harness.
-    rm -f "$PID_FILE" "$MARKER_DIR/iotgt_top" "$MARKER_DIR/iotgt_rdma_test_bin"
+    rm -f "$MARKER_DIR/iotgt_top" "$MARKER_DIR/iotgt_rdma_test_bin"
 }
 trap cleanup EXIT
 trap 'exit 129' INT TERM
@@ -138,56 +118,11 @@ trap 'exit 129' INT TERM
 mkdir -p "$MARKER_DIR"
 rm -f "$MARKER_DIR/iotgt_want_ns2" "$MARKER_DIR/iotgt_want_kill" \
     "$MARKER_DIR/iotgt_kill_enabled"
-echo "$PORT" > "$MARKER_DIR/iotgt_port"
+echo "$TARGET_PORT" > "$MARKER_DIR/iotgt_port"
 echo "$TOP" > "$MARKER_DIR/iotgt_top"
 [ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
-: > "$LOG"
 
-start_target() {
-    "$TOP/target/release/iotgt-nvme" --listen "0.0.0.0:$PORT" \
-        --io-threads "${IOTGT_IO_THREADS:-2}" --control-socket "$CTL_SOCK" \
-        "${BACKEND_ARGS[@]}" "${ZC_ARGS[@]}" "${IOQS_ARGS[@]}" "${RECV_BUF_ARGS[@]}" \
-        >>"$LOG" 2>&1 &
-    echo $! >"$PID_FILE"
-}
-start_target
-TARGET_PID=$(cat "$PID_FILE")
-
-# Watcher: serves guest-driven events — hot-add and kill/restart.
-#
-# It tracks the target in a variable rather than re-reading the pid file
-# each pass: deriving liveness from the file meant a vanished file read as
-# "target gone", so the watcher exited and silently stopped serving the
-# hot-add — the guest then failed M7 with no indication why on the host.
-(
-    cur=$TARGET_PID
-    while :; do
-        sleep 0.5
-        if [ -f "$MARKER_DIR/iotgt_want_ns2" ]; then
-            rm -f "$MARKER_DIR/iotgt_want_ns2"
-            "$TOP/target/release/iotgt-nvme" ctl --socket "$CTL_SOCK" \
-                '{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":32}}' ||
-                echo "ctl hot-add failed" >>"$LOG"
-        fi
-        if [ -f "$MARKER_DIR/iotgt_want_kill" ]; then
-            rm -f "$MARKER_DIR/iotgt_want_kill"
-            echo "watcher: kill -9 target" >>"$LOG"
-            kill -9 "$cur" 2>/dev/null || true
-            sleep 2
-            start_target
-            cur=$(cat "$PID_FILE" 2>/dev/null || true)
-            echo "watcher: target restarted (pid $cur)" >>"$LOG"
-        fi
-        kill -0 "$cur" 2>/dev/null || exit 0
-    done
-) &
-WATCHER_PID=$!
-
-for _ in $(seq 50); do
-    grep -q "listening" "$LOG" 2>/dev/null && break
-    kill -0 $TARGET_PID 2>/dev/null || { cat "$LOG"; echo "target died"; exit 1; }
-    sleep 0.1
-done
+target_up || exit 1
 echo "iotgt up (pid $TARGET_PID); ${#TESTS[@]} test(s) to run"
 
 # Sweeping a directory, each test's output goes to its own file rather
@@ -271,6 +206,6 @@ if [ -n "$LOG_DIR" ]; then
     echo "per-test logs: ${LOG_DIR#$TOP/}/"
 else
     echo "--- target log ---"
-    tail -30 "$LOG"
+    tail -30 "$TARGET_LOG"
 fi
 exit $RC

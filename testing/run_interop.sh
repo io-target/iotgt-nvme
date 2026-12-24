@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2034  # the TARGET_* variables are read by common/target.sh
 # Host-side interop runner: build iotgt, start it on 127.0.0.1:4420,
 # run the vmtest VM test against it (guest reaches us at 10.0.2.2:4420),
 # tear down. Usage: testing/run_interop.sh [test-name]
@@ -35,41 +36,20 @@ else
 fi
 # Dedicated port: 4420 is the canonical NVMe port and may be owned by
 # other targets on a dev box (kernel nvmet, etc.).
-PORT="${IOTGT_PORT:-14420}"
-LOG="$TOP/target/iotgt-interop.log"
+. "$TESTING/common/target.sh"     # the server's life cycle
+TARGET_BIN="$TOP/target/release/iotgt-nvme"
+TARGET_PORT="${IOTGT_PORT:-14420}"
+TARGET_LOG="$TOP/target/iotgt-interop.log"
+TARGET_BACKING="$TOP/target/iotgt-backing.img"
+target_args || exit 1
 
 iotgt_need_memlock || exit 1
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 
-# IOTGT_BACKEND=memory (default) | null | file
-BACKEND_ARGS=()
-case "${IOTGT_BACKEND:-memory}" in
-memory) BACKEND_ARGS=(--backend memory) ;;
-null) BACKEND_ARGS=(--backend null) ;;
-file)
-    BACKING="$TOP/target/iotgt-backing.img"
-    truncate -s "${IOTGT_FILE_MB:-256}M" "$BACKING"
-    BACKEND_ARGS=(--backend "$BACKING")
-    ;;
-*) echo "unknown IOTGT_BACKEND"; exit 1 ;;
-esac
-
-# IOTGT_SEND_ZC=1: start the target with --send-zc (loopback-copy
-# path inside the VM net; exercises notification-gated tag reuse).
-ZC_ARGS=()
-[ "${IOTGT_SEND_ZC:-0}" = "1" ] && ZC_ARGS=(--send-zc)
-
-# IOTGT_IO_QUEUE_SIZE=N: advertise N as the IO MAXCMD ceiling
-# (--io-queue-size). Unset → the binary default (128). Set below the
-# host's requested depth (e.g. 64) to see the guest kernel clamp to N.
-IOQS_ARGS=()
-[ -n "${IOTGT_IO_QUEUE_SIZE:-}" ] && IOQS_ARGS=(--io-queue-size "$IOTGT_IO_QUEUE_SIZE")
-RECV_BUF_ARGS=()
-[ -n "${IOTGT_RECV_BUF_MB:-}" ] && RECV_BUF_ARGS=(--recv-buf-mb "$IOTGT_RECV_BUF_MB")
-
-CTL_SOCK="$TOP/target/iotgt-interop.sock"
-MARKER_DIR="$VMTEST_DATA_DIR/tmp"
-PID_FILE="$TOP/target/iotgt-interop.pid"
+TARGET_SOCK="$TOP/target/iotgt-interop.sock"
+TARGET_MARKERS="$VMTEST_DATA_DIR/tmp"
+TARGET_PID_FILE="$TOP/target/iotgt-interop.pid"
+MARKER_DIR="$TARGET_MARKERS"
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
@@ -77,32 +57,21 @@ PID_FILE="$TOP/target/iotgt-interop.pid"
 # the port for every run after.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
-    echo "another host-target run is in progress (lock: target/iotgt-hosttarget.lock)" >&2
+    echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2
     exit 2
 }
 
 # Kill the target (and watcher) however the script exits: a surviving
 # target squats the port and poisons the next harness or bench run.
-# Installed before anything starts so an early failure cannot leak;
-# the stale PID file from a previous run is dropped first so cleanup
-# can never kill an unrelated reused pid.
-rm -f "$PID_FILE"
-WATCHER_PID=""
-TARGET_PID=""
+# Installed before anything starts so an early failure cannot leak. The
+# stale pid file of a run that was killed is dropped first, so that cleanup
+# cannot kill an unrelated process that got its pid.
+rm -f "$TARGET_PID_FILE"
 cleanup() {
-    # Kill by the pid we remember AND by whatever the file says. Neither
-    # alone is enough: the file can vanish (and then `[ -s ]` silently
-    # skips the kill, leaking the target), while the watcher's kill/restart
-    # path replaces the process and records the new pid only in the file.
-    local filed
-    filed=$(cat "$PID_FILE" 2>/dev/null || true)
-    for _p in "$TARGET_PID" "$filed"; do
-        [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
-    done
-    [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null || true
+    target_stop
     # Drop the checkout marker so a later manual vmtest run cannot pick
     # up a stale path (run_affinity.sh does the same).
-    rm -f "$PID_FILE" "$MARKER_DIR/iotgt_top" "$MARKER_DIR/iotgt_tiou"
+    rm -f "$MARKER_DIR/iotgt_top" "$MARKER_DIR/iotgt_tiou"
 }
 trap cleanup EXIT
 # Fatal signals bypass the EXIT trap unless turned into an exit.
@@ -112,65 +81,20 @@ mkdir -p "$MARKER_DIR"
 rm -f "$MARKER_DIR/iotgt_want_ns2" "$MARKER_DIR/iotgt_want_kill" \
     "$MARKER_DIR/iotgt_kill_enabled" "$MARKER_DIR/iotgt_soak_only"
 # Tell the guest which port we serve on (env does not cross into the VM).
-echo "$PORT" > "$MARKER_DIR/iotgt_port"
+echo "$TARGET_PORT" > "$MARKER_DIR/iotgt_port"
 # Publish this checkout to the guest test wrappers (same 9p marker
 # mechanism as run_affinity.sh) so they never need a hardcoded path.
 echo "$TOP" > "$MARKER_DIR/iotgt_top"
 # Publish the t/io_uring probe path the same way (only iotgt_bench reads it).
 echo "$T_IO_URING" > "$MARKER_DIR/iotgt_tiou"
-# Fresh log: the startup gate below greps it for the listener line.
-: > "$LOG"
 # IOTGT_SOAK_ONLY=N: reconnect-leak mode — the guest only runs N
 # connect/disconnect cycles, and we assert the target RSS stays flat.
 [ -n "${IOTGT_SOAK_ONLY:-}" ] && echo "$IOTGT_SOAK_ONLY" > "$MARKER_DIR/iotgt_soak_only"
 
-start_target() {
-    "$TOP/target/release/iotgt-nvme" --listen "0.0.0.0:$PORT" --io-threads "${IOTGT_IO_THREADS:-2}" \
-        --control-socket "$CTL_SOCK" "${BACKEND_ARGS[@]}" "${ZC_ARGS[@]}" "${IOQS_ARGS[@]}" "${RECV_BUF_ARGS[@]}" >>"$LOG" 2>&1 &
-    echo $! >"$PID_FILE"
-}
-start_target
-TARGET_PID=$(cat "$PID_FILE")
-
 # Opt-in for the guest's kill/recovery test.
 [ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
 
-# Watcher: serves guest-driven events — M7 hot-add and M8 kill/restart.
-#
-# It tracks the target in a variable rather than re-reading the pid file
-# each pass: deriving liveness from the file meant a vanished file read as
-# "target gone", so the watcher exited and silently stopped serving the
-# hot-add — the guest then failed M7 with no indication why on the host.
-(
-    cur=$TARGET_PID
-    while :; do
-        sleep 0.5
-        if [ -f "$MARKER_DIR/iotgt_want_ns2" ]; then
-            rm -f "$MARKER_DIR/iotgt_want_ns2"
-            "$TOP/target/release/iotgt-nvme" ctl --socket "$CTL_SOCK" \
-                '{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":32}}' ||
-                echo "ctl hot-add failed" >>"$LOG"
-        fi
-        if [ -f "$MARKER_DIR/iotgt_want_kill" ]; then
-            rm -f "$MARKER_DIR/iotgt_want_kill"
-            echo "watcher: kill -9 target" >>"$LOG"
-            kill -9 "$cur" 2>/dev/null || true
-            sleep 2
-            start_target
-            cur=$(cat "$PID_FILE" 2>/dev/null || true)
-            echo "watcher: target restarted (pid $cur)" >>"$LOG"
-        fi
-        kill -0 "$cur" 2>/dev/null || exit 0
-    done
-) &
-WATCHER_PID=$!
-
-# Wait for the listener.
-for _ in $(seq 50); do
-    if grep -q "listening" "$LOG" 2>/dev/null; then break; fi
-    kill -0 $TARGET_PID 2>/dev/null || { cat "$LOG"; echo "target died"; exit 1; }
-    sleep 0.1
-done
+target_up || exit 1
 echo "iotgt up (pid $TARGET_PID); starting VM test $TEST_NAME"
 
 set +e
@@ -178,26 +102,8 @@ set +e
 RC=$?
 set -e
 
-# The file first (the watcher's restart path records the live pid only
-# there), falling back to the one we started -- otherwise a missing file
-# turns the IOTGT_SOAK_ONLY RSS gate below into a silent no-op.
-FINAL_PID=$(cat "$PID_FILE" 2>/dev/null || true)
-[ -n "$FINAL_PID" ] || FINAL_PID=$TARGET_PID
-if [ -n "$FINAL_PID" ] && [ -r "/proc/$FINAL_PID/status" ]; then
-    RSS_KB=$(awk '/VmRSS/{print $2}' "/proc/$FINAL_PID/status")
-    echo "--- target RSS after run: $RSS_KB kB ---"
-    if [ -n "${IOTGT_SOAK_ONLY:-}" ] && [ "$RSS_KB" -gt 32768 ]; then
-        echo "FAIL: RSS not flat after reconnect soak ($RSS_KB kB > 32 MB)"
-        RC=1
-    fi
-fi
-# Per-queue counters, informational: the fio stage's --fsync pass shows
-# up as Flush commands when the pool is still alive (idle teardown drops
-# the counters after 30 s without connections; the kill stage restarts the
-# process). FUA writes flush inside the write path and are not counted.
-# The hard VWC gate is the guest-side write_cache/fua sysfs check.
-echo "--- target stats after run ---"
-"$TOP/target/release/iotgt-nvme" stat --socket "$CTL_SOCK" 2>&1 || true
+target_rss_check || RC=1
+target_stat
 echo "--- target log ---"
-tail -50 "$LOG"
+tail -50 "$TARGET_LOG"
 exit $RC
