@@ -32,10 +32,11 @@ the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
 targets, and the 128 KiB / 70/30 mix workloads (see
 [`benchmark-plan.md`](benchmark-plan.md)).
 
-Also open, owed for issue #6: TLS throughput against kernel nvmet TLS on
-real hardware, and a check on the same rig that plaintext connections
-lost nothing to the TLS work. The TLS path has only been run in the
-test VM so far.
+TLS throughput against kernel nvmet TLS, owed for issue #6, was measured
+on the same rig with `TLS=1` on `testing/two_nic/realwire_tcp.sh` (one
+run, numbers in PR #29): iotgt is 23% to 45% ahead of nvmet in the four
+fio workloads, with SHA-256 and with SHA-384 keys, and its plaintext
+numbers are within 5% of the README tables.
 
 ## 3. Protocol/robustness backlog
 
@@ -69,8 +70,7 @@ Done:
   kernel keyring, the handshake in the target and the records in kernel
   TLS ([`nvme-tcp.md`](nvme-tcp.md#tls-control-thread-before-the-icreq),
   [`usage.md`](usage.md#tls-on-nvmetcp)). `testing/run_tls.sh` compares
-  it with kernel nvmet. Still owed for issue #6: the throughput
-  measurement in section 2.
+  it with kernel nvmet; the throughput measurement is in section 2.
 
 Open:
 
