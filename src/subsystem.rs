@@ -326,7 +326,9 @@ pub struct PortConfig<B> {
     pub hosts: Arc<HostTable>,
     /// The TLS PSKs that secure channel concatenation generated on this
     /// port: stored by the admin thread at the end of an exchange, read
-    /// at the TLS handshake that offers a generated identity.
+    /// at the TLS handshake that offers a generated identity and at the
+    /// Connect that follows, withdrawn
+    /// when `hosts` gets another key for the host.
     pub generated_psks: Arc<crate::concat::GeneratedPsks>,
 }
 

@@ -108,7 +108,9 @@ impl fmt::Display for SecretError {
 impl std::error::Error for SecretError {}
 
 /// A parsed `DHHC-1` secret: the key bytes and the optional transform hash.
-#[derive(Clone)]
+/// Its `==` is not constant time: it is for two configured secrets, never
+/// for a value from the wire.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secret {
     key: Zeroizing<Vec<u8>>,
     transform: Option<HashId>,

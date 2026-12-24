@@ -9,8 +9,10 @@
 //! of one hour (`nvme_tls_psk_refresh`). This target writes to no kernel
 //! keyring: its copy lives in a [`GeneratedPsks`] table, one per port,
 //! for the same hour. The admin thread fills it at the end of an exchange
-//! and the control thread reads it at a TLS handshake, so a mutex guards
-//! it; neither is the IO path.
+//! and the control thread reads it at a TLS handshake, as every queue does
+//! at its Connect, so a mutex guards it; none of that is the IO path. A PSK stands for the DH-HMAC-CHAP key that
+//! authenticated its host, so a change of that key ends it early
+//! ([`GeneratedPsks::withdraw`]).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -63,8 +65,22 @@ impl GeneratedPsks {
     /// the subsystem and hash, the one that would expire first goes: a
     /// controller still using it keeps its connections, and generates a
     /// new key at its next reset, as the Linux host does at every reset.
-    pub fn insert(&self, identity: String, key: Zeroizing<Vec<u8>>, now: Instant) {
+    ///
+    /// Stores nothing and returns false when `current`, which says whether
+    /// the host still has the DH-HMAC-CHAP key of the exchange, is false.
+    /// It runs under the table's lock: a [`withdraw`](Self::withdraw) that
+    /// follows the key's change cannot come between it and the insert.
+    pub fn insert_if(
+        &self,
+        identity: String,
+        key: Zeroizing<Vec<u8>>,
+        now: Instant,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !current() {
+            return false;
+        }
         entries.retain(|_, entry| entry.expires > now);
         let same_owner = |other: &&String| owner(other) == owner(&identity) && **other != identity;
         if entries.keys().filter(same_owner).count() >= MAX_PER_HOST {
@@ -84,6 +100,15 @@ impl GeneratedPsks {
                 expires: now + LIFETIME,
             },
         );
+        true
+    }
+
+    /// Drops every key of the host `hostnqn`, at any subsystem and with
+    /// any hash. Call it after the host's DH-HMAC-CHAP key has changed.
+    pub fn withdraw(&self, hostnqn: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // `NVMe1G<hh> <hostnqn> <subsysnqn> <digest>`
+        entries.retain(|identity, _| identity.split(' ').nth(1) != Some(hostnqn));
     }
 
     /// Drops the key under `identity`, if there is one.
@@ -125,6 +150,13 @@ mod tests {
 
     fn key(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(bytes.to_vec())
+    }
+
+    impl GeneratedPsks {
+        /// An insert for a host whose key has not changed.
+        fn insert(&self, identity: String, key: Zeroizing<Vec<u8>>, now: Instant) {
+            assert!(self.insert_if(identity, key, now, || true));
+        }
     }
 
     #[test]
@@ -217,6 +249,32 @@ mod tests {
         table.insert(ID.to_owned(), key(&KEY), t0);
         table.remove(ID);
         table.remove("never there");
+        assert!(table.lookup(ID, t0).is_none());
+    }
+
+    #[test]
+    fn a_withdrawn_host_loses_all_its_keys_and_no_other_host_does() {
+        let table = GeneratedPsks::new();
+        let t0 = Instant::now();
+        let gone = [ID, "NVMe1G02 host subsys digest", "NVMe1G01 host subsys2 d"];
+        let kept = ["NVMe1G01 host2 subsys digest", "NVMe1G01 other host digest"];
+        for id in gone.iter().chain(&kept) {
+            table.insert((*id).to_owned(), key(&KEY), t0);
+        }
+        table.withdraw("host");
+        for id in gone {
+            assert!(table.lookup(id, t0).is_none(), "{id}");
+        }
+        for id in kept {
+            assert!(table.lookup(id, t0).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_not_stored_when_its_check_fails() {
+        let table = GeneratedPsks::new();
+        let t0 = Instant::now();
+        assert!(!table.insert_if(ID.to_owned(), key(&KEY), t0, || false));
         assert!(table.lookup(ID, t0).is_none());
     }
 

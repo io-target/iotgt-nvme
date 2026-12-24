@@ -514,9 +514,14 @@ Rules:
   drops its own copy at every reset and runs the exchange again, so
   `nvme reset /dev/nvmeX` recovers. Its automatic reconnect after a
   lost connection does the same.
-- A generated key is not withdrawn when the host's DH-HMAC-CHAP key
-  changes (`SET_HOST_DHCHAP`): it serves the TLS handshake until its
-  hour is over, as with kernel nvmet.
+- When `SET_HOST_DHCHAP` changes or clears the host's `key`, the target
+  withdraws every key generated with the old one, and refuses a new
+  connection with one of them. Controllers that are connected stay, and
+  generate a key with the host's new secret at their next reset. A Linux
+  host that was just connecting keeps offering the withdrawn key: there,
+  `nvme disconnect` and connect again. After a
+  key has leaked, set a new one: a host whose `key` is cleared is not
+  asked to authenticate at all.
 - A write of `0` to the host's sysfs `tls_configured_key` runs the
   exchange again, over the TLS connection, and then resets the
   controller. On the target the new key replaces the one that
@@ -572,8 +577,9 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
   fixed error text that never quotes it. New Connects and every new
   Negotiate use the settings; a running exchange finishes with the ones
   it started with, and a controller whose key was cleared keeps its
-  current settings. The reply reports `key` / `ctrl_key` as booleans,
-  never the secrets. Each port process has its own host table, and a
+  current settings. With a `key` that is no longer the host's, neither
+  gets a [generated TLS key](#a-tls-key-from-the-dh-hmac-chap-exchange).
+  The reply reports `key` / `ctrl_key` as booleans, never the secrets. Each port process has its own host table, and a
   request changes only the table of the port whose socket it reaches;
   its reply is about that port alone. With several ports in the file,
   send one `SET_HOST_DHCHAP` to each port's socket: `<socket>` for the

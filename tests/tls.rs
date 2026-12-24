@@ -865,7 +865,18 @@ use iotgt_nvme::ffdhe::DhGroup;
 /// which has a DH-HMAC-CHAP key with `hash` and `group`: the port of
 /// `nvme connect --concat`. The retained PSKs are `store`'s.
 fn concat_target(hash: HashId, group: DhGroup, store: &Arc<MemoryPskStore>) -> SocketAddr {
-    target_with(TlsMode::TlsOrPlain, store, |c| {
+    concat_target_ctl(hash, group, store).0
+}
+
+/// [`concat_target`] and its control socket.
+fn concat_target_ctl(
+    hash: HashId,
+    group: DhGroup,
+    store: &Arc<MemoryPskStore>,
+) -> (SocketAddr, std::path::PathBuf) {
+    let socket = common::ctl_socket();
+    let addr = target_with(TlsMode::TlsOrPlain, store, |c| {
+        c.control_socket = Some(socket.clone());
         let subsys = &mut c.proto.subsystems[0];
         subsys.allow_any_host = false;
         subsys.allowed_hosts = vec![HOSTNQN.to_owned()];
@@ -874,19 +885,25 @@ fn concat_target(hash: HashId, group: DhGroup, store: &Arc<MemoryPskStore>) -> S
         c.proto.hosts = Arc::new(iotgt_nvme::subsystem::HostTable::new(
             [(HOSTNQN.to_owned(), Arc::new(auth))].into(),
         ));
-    })
+    });
+    (addr, socket)
 }
 
 /// The first half of `nvme connect --concat`: a plaintext admin queue
 /// that is asked to authenticate, and the exchange that generates a TLS
 /// PSK. The host then drops that queue, as here.
 fn generate_psk(addr: SocketAddr) -> ConcatPsk {
+    generate_psk_with(addr, common::KEY_XX00)
+}
+
+/// [`generate_psk`] of a host that holds `key`.
+fn generate_psk_with(addr: SocketAddr, key: &str) -> ConcatPsk {
     let mut admin = Client::handshake(addr, false, false);
     let cqe = admin.connect_admin(NQN, 60_000, 1);
     cntlid_of(&cqe);
     assert_ne!(cqe.result.get() & iotgt_nvme::fabrics::CONNECT_ATR, 0);
     admin
-        .concat_exchange(common::KEY_XX00, 7, common::NEWTLSPSK)
+        .concat_exchange(key, 7, common::NEWTLSPSK)
         .expect("the exchange succeeds")
         .expect("a PSK")
 }
@@ -1093,4 +1110,93 @@ fn a_keyed_host_reauthenticates_on_a_tls_queue() {
     let cqe = admin.auth_send(&common::success2_msg(7), 4);
     assert_eq!(cqe.status.get() >> 1, invalid);
     assert_eq!(admin.keep_alive(5), status::SUCCESS);
+}
+
+/// Changes [`HOSTNQN`]'s DH-HMAC-CHAP settings on a running target.
+fn set_host(socket: &std::path::Path, field: &str, value: &str) {
+    let request = serde_json::json!({ "op": "SET_HOST_DHCHAP", "hostnqn": HOSTNQN, field: value });
+    let reply = common::ctl(socket, &request.to_string());
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+/// A host's generated PSKs stand for the DH-HMAC-CHAP key that
+/// authenticated it: a new key withdraws them (issue #34), so nobody who
+/// only had the old key opens another connection. An exchange with the
+/// new key gives a PSK again.
+#[test]
+fn a_changed_host_key_withdraws_the_generated_psks() {
+    let (addr, socket) = concat_target_ctl(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let old = generate_psk(addr);
+    // The same key again, and the other settings, withdraw nothing.
+    set_host(&socket, "key", common::KEY_XX00);
+    set_host(&socket, "ctrl_key", common::KEY_XX02);
+    TlsStream::connect(addr, generated(&old), POLICY).expect("the PSK is still served");
+
+    set_host(&socket, "key", common::KEY_XX01);
+    refused(addr, generated(&old));
+    let new = generate_psk_with(addr, common::KEY_XX01);
+    TlsStream::connect(addr, generated(&new), POLICY).expect("a PSK of the new key");
+}
+
+/// The key changes between the Challenge and the Reply: the exchange
+/// still ends with the key it started with, but its PSK is not served.
+#[test]
+fn an_exchange_that_the_host_key_change_overtook_gives_no_served_psk() {
+    let (addr, socket) = concat_target_ctl(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let mut admin = Client::handshake(addr, false, false);
+    cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    let negotiate = common::negotiate_msg(7, common::NEWTLSPSK, &[1, 2, 3], &[1, 2, 3, 4, 5]);
+    let cqe = admin.auth_send(&negotiate, 2);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    let (_, challenge) = admin.auth_receive(4096, 3);
+    set_host(&socket, "key", common::KEY_XX01);
+    let reply = common::host_reply_sc(common::KEY_XX00, &challenge, 7, true, 0, common::NEWTLSPSK);
+    let cqe = admin.auth_send(&reply.msg, 4);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    let (_, success1) = admin.auth_receive(4096, 5);
+    assert_eq!(success1[1], iotgt_nvme::auth::auth_id::SUCCESS1);
+    refused(addr, generated(&reply.psk.expect("a PSK")));
+}
+
+/// A host whose key was cleared keeps its live controller and may
+/// authenticate there with the old key, but gets no served PSK from it.
+#[test]
+fn a_cleared_host_key_generates_no_served_psk() {
+    let (addr, socket) = concat_target_ctl(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let mut admin = Client::handshake(addr, false, false);
+    cntlid_of(&admin.connect_admin(NQN, 60_000, 1));
+    let mut exchange = |t_id| {
+        admin
+            .concat_exchange(common::KEY_XX00, t_id, common::NEWTLSPSK)
+            .expect("the exchange succeeds")
+            .expect("a PSK")
+    };
+    let before = exchange(7);
+    set_host(&socket, "key", "");
+    refused(addr, generated(&before));
+    let after = exchange(8);
+    refused(addr, generated(&after));
+}
+
+/// The key changes after a TLS handshake with a generated PSK and before
+/// the Connect on that connection, which is then refused. A controller
+/// that is already connected stays, but takes no new IO queue.
+#[test]
+fn a_host_key_change_refuses_the_connect_of_an_older_handshake() {
+    if !ktls("a_host_key_change_refuses_the_connect_of_an_older_handshake") {
+        return;
+    }
+    let (addr, socket) = concat_target_ctl(HashId::Sha256, DhGroup::Ffdhe2048, &store());
+    let psk = generate_psk(addr);
+    let mut live = tls_client(addr, generated(&psk), POLICY);
+    let cntlid = cntlid_of(&live.connect_admin(NQN, 60_000, 1));
+    live.enable_controller(2);
+    let mut admin = tls_client(addr, generated(&psk), POLICY);
+    let mut io = tls_client(addr, generated(&psk), POLICY);
+    set_host(&socket, "key", common::KEY_XX01);
+    let cqe = admin.connect_admin(NQN, 60_000, 1);
+    assert_eq!(cqe.status.get() >> 1, status::AUTH_REQUIRED | status::DNR);
+    let cqe = io.connect_io(1, cntlid, 1);
+    assert_eq!(cqe.status.get() >> 1, status::AUTH_REQUIRED | status::DNR);
+    assert_eq!(live.keep_alive(3), status::SUCCESS);
 }

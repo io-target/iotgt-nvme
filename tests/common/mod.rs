@@ -686,11 +686,8 @@ pub fn open_keyed_target(key: &str, hash: iotgt_nvme::dhchap::HashId) -> std::ne
     )
 }
 
-/// A target whose subsystem admits [`HOSTNQN`] and the hosts in `hosts`
-/// (ACL on), with a control socket: the address and the socket's path.
-pub fn auth_target_with_ctl(
-    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
-) -> (std::net::SocketAddr, std::path::PathBuf) {
+/// A path for a target's control socket that no other test uses.
+pub fn ctl_socket() -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let socket = std::env::temp_dir().join(format!(
         "iotgt-auth-ctl-{}-{}.sock",
@@ -698,6 +695,15 @@ pub fn auth_target_with_ctl(
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_file(&socket);
+    socket
+}
+
+/// A target whose subsystem admits [`HOSTNQN`] and the hosts in `hosts`
+/// (ACL on), with a control socket: the address and the socket's path.
+pub fn auth_target_with_ctl(
+    hosts: std::collections::BTreeMap<String, std::sync::Arc<iotgt_nvme::dhchap::HostAuth>>,
+) -> (std::net::SocketAddr, std::path::PathBuf) {
+    let socket = ctl_socket();
     let addr = table_target_ctl(hosts, true, Some(socket.clone()));
     (addr, socket)
 }

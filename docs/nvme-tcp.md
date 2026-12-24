@@ -204,7 +204,7 @@ target's log, as a warning that starts `connection setup failed:`.
 | Fewer than 8 bytes, or an unfinished handshake, at the deadline | both TLS modes | `no complete ICReq within 10s` |
 | An identity the store has no key for | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
 | A ClientHello, from a host that does TLS | a plain port | `a TLS ClientHello on a connection without TLS, closed without an answer`. The target sends the end of stream and discards what the host still sends, for at most 1 s, so the close is not a reset |
-| A generated identity (`G` in place of `R`) that this target has no key for: none was generated, or the hour is over, or the target was restarted | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
+| A generated identity (`G` in place of `R`) that this target has no key for: none was generated, or the hour is over, or the host's DH-HMAC-CHAP key was changed, or the target was restarted | both TLS modes | `TLS handshake failed: no PSK for identity '<identity>'` |
 | An identity that is not served: an unknown version or hash, not printable ASCII, longer than 521 bytes | both TLS modes | `TLS handshake failed: PSK identity '<identity>': <reason>`. In every text of this table `<identity>` is at most 256 characters, bytes that are not printable escaped; a longer one ends in `... (<n> bytes)` |
 | The keyring cannot be read | both TLS modes | `TLS handshake failed: PSK lookup for identity '<identity>': <error>` |
 | A key that differs from the host's | both TLS modes | `TLS handshake failed: s2n <error>` |
@@ -220,11 +220,12 @@ as from kernel nvmet (`testing/run_tls.sh` compares the two targets).
 
 The Connect runs on the queue thread (`fabrics_exec::connect`). On a
 TLS connection it has the host NQN of the PSK identity
-(`ConnCtx::tls_peer()`), and three rules use it.
+(`ConnCtx::tls_peer()`), and four rules use it.
 
 | Rule | Applies to | Result when broken |
 |------|-----------|--------------------|
 | The host NQN in the Connect must be the host NQN of the PSK identity | admin and IO queues, the discovery subsystem too | CONNECT_INVALID_HOST\|DNR, and one warning with both NQNs: `connect refused: the TLS PSK was made for another host` |
+| A generated PSK must still be served: it may have been withdrawn (the host's DH-HMAC-CHAP key changed), replaced or expired since the handshake | admin and IO queues, the discovery subsystem too | AUTH_REQUIRED\|DNR, and one warning: `connect refused: the generated TLS PSK is no longer valid` |
 | An IO queue is TLS if and only if its admin queue is | IO queues (`Registry::install_io_queue`) | CONNECT_INVALID_PARAM\|DNR |
 | A host with a DH-HMAC-CHAP key is not asked to authenticate | the admin queue of a TLS connection | nothing is refused: the Connect response has no ATR bit, no command is gated, and IO queues may connect at once |
 

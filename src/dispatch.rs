@@ -34,7 +34,8 @@ pub struct TlsPeer {
     /// The whole identity when the PSK is a generated one (secure
     /// channel concatenation, `NVMe1G...`): the entry of this port's
     /// [`GeneratedPsks`](crate::concat::GeneratedPsks) that a new
-    /// generated PSK of the connection replaces.
+    /// generated PSK of the connection replaces, and that Connect needs
+    /// to be there still.
     pub generated_identity: Option<String>,
 }
 
