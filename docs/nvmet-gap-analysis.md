@@ -70,6 +70,7 @@ does not repeat that.
 - **iotgt:** CMIC ANA bit clear, `anagrpid = 0`, no ANA log
   (`N/admin.rs`). The nvmetcli parser drops `ana_groups`. Every path is
   "optimized" forever.
+- **Plan:** [`design/ana.md`](design/ana.md).
 
 ### 3. Controller error handling and lifecycle
 
