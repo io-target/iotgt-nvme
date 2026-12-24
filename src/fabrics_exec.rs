@@ -89,6 +89,23 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
         );
         return Outcome::status(ctx.cqe(0, cid, status::CONNECT_INVALID_HOST | status::DNR));
     }
+    // A generated PSK must still be served: it may have been withdrawn
+    // since the handshake (`GeneratedPsks::withdraw`), and nothing after
+    // this asks the host for its new key. DNR: this PSK is never served
+    // again.
+    if let Some(identity) = ctx.tls_peer().and_then(|t| t.generated_identity.as_ref())
+        && ctx
+            .port
+            .generated_psks
+            .lookup(identity, std::time::Instant::now())
+            .is_none()
+    {
+        warn!(
+            qid = ctx.queue.qid(),
+            hostnqn, "connect refused: the generated TLS PSK is no longer valid"
+        );
+        return Outcome::status(ctx.cqe(0, cid, status::AUTH_REQUIRED | status::DNR));
+    }
 
     match &ctx.role {
         Role::Admin(admin) => {
@@ -445,6 +462,38 @@ mod tests {
 
         let io = tls_io(&registry, cntlid, HOST);
         assert_eq!(cntlid_of(&execute(&io, &connect_sqe(0))), cntlid);
+    }
+
+    /// A generated PSK that was withdrawn between the TLS handshake and
+    /// the Connect opens neither a controller nor an IO queue.
+    #[test]
+    fn a_withdrawn_psk_fails_the_connect() {
+        let registry = Registry::new(1, 0xffef);
+        let generated = |ctx: Rc<ConnCtx<NoBackend>>| {
+            let identity = format!("NVMe1G01 {HOST} {SUBSYS} digest");
+            let key = zeroize::Zeroizing::new(vec![0xA5; 32]);
+            let now = std::time::Instant::now();
+            let table = &ctx.port.generated_psks;
+            assert!(table.insert_if(identity.clone(), key, now, || true));
+            let mut peer = tls_peer(HOST);
+            peer.generated_identity = Some(identity);
+            ctx.set_tls_peer(peer);
+            ctx
+        };
+        let admin = generated(keyed_admin(&registry));
+        let cntlid = cntlid_of(&execute(&admin, &connect_sqe(0)));
+
+        let late = generated(keyed_admin(&registry));
+        late.port.generated_psks.withdraw(HOST);
+        let (status, log) = connect_logged(&late);
+        assert_eq!(status, status::AUTH_REQUIRED | status::DNR);
+        assert!(log.contains("no longer valid"), "{log}");
+        assert_eq!(registry.len(), 1, "no controller created");
+
+        let io = generated(io_ctx_of(&registry, connect_data(SUBSYS, cntlid)));
+        io.port.generated_psks.withdraw(HOST);
+        assert_eq!(connect_logged(&io).0, status::AUTH_REQUIRED | status::DNR);
+        assert_eq!(registry.snapshot()[0].queues.len(), 1, "no queue installed");
     }
 
     /// nvmet asks no host to authenticate in-band on a TLS queue

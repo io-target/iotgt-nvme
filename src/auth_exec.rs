@@ -1029,7 +1029,9 @@ fn session_for_negotiate<B: Backend>(
 /// TLS handshake of the host's next connection finds it. On a TLS queue
 /// (REPLACETLSPSK) it replaces the PSK that the queue's last exchange
 /// stored, or at the first one the queue's own, if that was a generated
-/// one: the host revokes its copy of the old key too.
+/// one: the host revokes its copy of the old key too. Stores nothing when
+/// the host's DH-HMAC-CHAP key is no longer the one of the exchange: that
+/// key may have leaked, and its change withdraws the PSKs made with it.
 fn store_psk<B: Backend>(ctx: &ConnCtx<B>, cntlid: u16, session: &mut Session) {
     let Some(ConcatPsk { identity, key }) = session.take_psk() else {
         return;
@@ -1041,12 +1043,23 @@ fn store_psk<B: Backend>(ctx: &ConnCtx<B>, cntlid: u16, session: &mut Session) {
             table.remove(old);
         }
     }
+    let hosts = &ctx.port.hosts;
+    let hostnqn = nqn_str(&ctx.connect_data.hostnqn);
+    let stored = table.insert_if(identity.clone(), key, Instant::now(), || {
+        hosts
+            .get(hostnqn)
+            .is_some_and(|host| host.key == session.host.key)
+    });
     info!(
         cntlid,
         identity = %crate::tls_psk::logged(identity.as_bytes()),
-        "secure concatenation: TLS PSK generated"
+        "secure concatenation: {}",
+        if stored {
+            "TLS PSK generated"
+        } else {
+            "TLS PSK not stored, the host's DH-HMAC-CHAP key has changed"
+        }
     );
-    table.insert(identity, key, Instant::now());
 }
 
 /// AUTH_RECEIVE (fabrics `0x06`): the controller's next message, by step,

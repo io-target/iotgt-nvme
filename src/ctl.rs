@@ -177,9 +177,10 @@ impl NvmeCtl {
     }
 
     /// `SET_HOST_DHCHAP`: applies the present fields to the host's entry in
-    /// the port's table, all or nothing. Neither the request's values nor
-    /// the secrets reach the reply, an error or the log, and the values
-    /// are zeroed when the request is done.
+    /// the port's table, all or nothing. A changed or cleared `key`
+    /// withdraws the TLS PSKs generated with the old one. Neither the
+    /// request's values nor the secrets reach the reply, an error or the
+    /// log, and the values are zeroed when the request is done.
     fn set_host_dhchap(
         &self,
         hostnqn: &str,
@@ -194,15 +195,20 @@ impl NvmeCtl {
             .into_iter()
             .filter_map(|(n, v)| v.map(|v| (n.to_owned(), v)))
             .collect();
+        let mut key_changed = false;
         let updated = self.port.hosts.update(hostnqn, |cur| {
             let new = cur.with_attrs(&attrs)?;
             if new.ctrl_key.is_some() && new.key.is_none() {
                 return Err("dhchap ctrl_key without key".to_owned());
             }
+            key_changed = new.key != cur.key;
             Ok(new)
         });
         match updated {
             Ok(new) => {
+                if key_changed {
+                    self.port.generated_psks.withdraw(hostnqn);
+                }
                 info!(
                     hostnqn,
                     fields = names.join(","),
