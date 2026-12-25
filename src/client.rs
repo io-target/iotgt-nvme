@@ -394,12 +394,17 @@ fn render_ctrl_list(data: &serde_json::Value) -> String {
                 } else {
                     format!("{} MiB", bytes >> 20)
                 };
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "    ns {}: {size} ({}B blocks)",
                     ns["nsid"],
                     1u64 << shift
                 );
+                // A server that predates ANA groups sends neither field.
+                if let Some(state) = ns["ana_state"].as_str() {
+                    let _ = write!(out, ", ANA group {} {state}", ns["ana_grpid"]);
+                }
+                out.push('\n');
             }
         }
     }
@@ -535,6 +540,20 @@ mod tests {
         let out = super::render_ctrl_list(&data);
         assert!(out.contains("port :::14420\n"), "{out}");
         assert!(out.contains("ns 7: 2 GiB (4096B blocks)\n"), "{out}");
+    }
+
+    #[test]
+    fn render_ctrl_list_shows_the_ana_group() {
+        let mut port = sample_port();
+        let ns = &mut port["subsystems"][0]["namespaces"][0];
+        ns["ana_grpid"] = 2.into();
+        ns["ana_state"] = "inaccessible".into();
+        let data = serde_json::json!({ "pid": 1, "ports": [port], "controllers": [] });
+        let out = super::render_ctrl_list(&data);
+        assert!(
+            out.contains("B blocks), ANA group 2 inaccessible\n"),
+            "{out}"
+        );
     }
 
     #[test]
