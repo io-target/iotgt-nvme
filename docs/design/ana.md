@@ -348,8 +348,8 @@ shape of `run_dhchap.sh`): a stock Linux host and nvme-cli. Every case
 runs on **TCP and rxe**, and against **kernel nvmet and iotgt** except
 where it says iotgt only; the script compares what the host shows, for
 the groups that have namespaces. Two ports, one subsystem, a
-file-backed namespace. Since issue #57 the script runs S1-S4 and R1-R6
-against nvmet alone; the steps of §8 add iotgt to it.
+file-backed namespace. The script runs R1-R6 against nvmet alone until
+step 4 of §8 adds iotgt to them.
 
 | # | Case | Expect |
 |---|---|---|
