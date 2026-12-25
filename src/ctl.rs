@@ -1,7 +1,7 @@
 //! NVMe control ops (`ADD_NAMESPACE`, `REMOVE_NAMESPACE`,
-//! `LIST_NAMESPACE`, `LIST_CONTROLLER`, `SET_HOST_DHCHAP`) and the NVMe
-//! fields of `GET_STATS`, plugged into the neutral server as [`CtlOps`]
-//! (built by [`crate::target::ctl_ops`]).
+//! `LIST_NAMESPACE`, `LIST_CONTROLLER`, `SET_ANA_STATE`,
+//! `SET_HOST_DHCHAP`) and the NVMe fields of `GET_STATS`, plugged into the
+//! neutral server as [`CtlOps`] (built by [`crate::target::ctl_ops`]).
 //!
 //! Namespace mutations go through the subsystem's versioned table (IO
 //! threads pick them up via their generation caches) and nudge
@@ -52,6 +52,11 @@ enum NvmeRequest {
         subsysnqn: Option<String>,
     },
     LIST_CONTROLLER,
+    /// Changes the ANA state of a group on this port, listed or not.
+    SET_ANA_STATE {
+        grpid: u32,
+        state: String,
+    },
     /// Changes a host's DH-HMAC-CHAP settings; absent fields stay, an empty
     /// string clears a secret or resets the hash or group.
     SET_HOST_DHCHAP {
@@ -112,6 +117,7 @@ const OPS: &[&str] = &[
     "REMOVE_NAMESPACE",
     "LIST_NAMESPACE",
     "LIST_CONTROLLER",
+    "SET_ANA_STATE",
     "SET_HOST_DHCHAP",
 ];
 
@@ -237,9 +243,10 @@ impl NvmeCtl {
         }
     }
 
-    /// Runs `change` on a namespace table and, if it succeeds, raises the
-    /// change count of the ANA log, both under the port's lock.
-    fn change_namespaces(&self, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    /// Runs `change` on a namespace table or the ANA states and, if it
+    /// succeeds, raises the change count of the ANA log, both under the
+    /// port's lock.
+    fn change_ana_log(&self, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let mut chgcnt = self.port.ana_chgcnt.lock().expect("ANA lock poisoned");
         change()?;
         *chgcnt += 1;
@@ -290,7 +297,7 @@ impl NvmeCtl {
                     uuid: crate::subsystem::namespace_uuid(&subsys.nqn, nsid),
                     anagrpid: ana_grpid,
                 };
-                if let Err(err) = self.change_namespaces(|| subsys.add_namespace(ns)) {
+                if let Err(err) = self.change_ana_log(|| subsys.add_namespace(ns)) {
                     return Response::err(err);
                 }
                 info!(nsid, subsys = %subsys.nqn, "namespace added");
@@ -305,7 +312,7 @@ impl NvmeCtl {
                     Ok(subsys) => subsys,
                     Err(response) => return response,
                 };
-                if let Err(err) = self.change_namespaces(|| subsys.remove_namespace(nsid)) {
+                if let Err(err) = self.change_ana_log(|| subsys.remove_namespace(nsid)) {
                     return Response::err(err);
                 }
                 info!(nsid, subsys = %subsys.nqn, "namespace removed");
@@ -322,6 +329,22 @@ impl NvmeCtl {
                 let table = subsys.snapshot();
                 let list: Vec<_> = table.values().map(|ns| self.ns_json(ns)).collect();
                 Response::ok(Some(json!({ "namespaces": list })))
+            }
+            NvmeRequest::SET_ANA_STATE { grpid, state } => {
+                let changed = ana::check_grpid(grpid).and_then(|()| {
+                    let new = ana::state_from_name(&state)
+                        .ok_or_else(|| format!("unknown ANA state '{state}'"))?;
+                    // The state it already has is a change too, as in nvmet.
+                    self.change_ana_log(|| {
+                        self.port.ana.set(grpid, new);
+                        Ok(())
+                    })
+                });
+                if let Err(err) = changed {
+                    return Response::err(err);
+                }
+                info!(ana_grpid = grpid, %state, "ANA state changed");
+                Response::ok(None)
             }
             NvmeRequest::LIST_CONTROLLER => self.list_controller(),
         }

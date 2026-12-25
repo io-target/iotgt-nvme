@@ -490,3 +490,67 @@ fn an_added_namespace_is_in_its_group() {
     assert_eq!(shown, want);
     let _ = std::fs::remove_file(&socket);
 }
+
+/// `SET_ANA_STATE` on the control socket; the reply.
+fn set_state(socket: &std::path::Path, grpid: u32, state: &str) -> serde_json::Value {
+    let request = format!(r#"{{"op":"SET_ANA_STATE","grpid":{grpid},"state":"{state}"}}"#);
+    ctl(socket, &request)
+}
+
+/// The change count of the log, and the state of group `grpid` if it has it.
+fn log_state(admin: &mut Client, sqe: &Sqe, grpid: u32) -> (u64, Option<u8>) {
+    let page = admin.get_log(sqe);
+    let groups = host_parse(&page).unwrap();
+    let state = groups.iter().find(|g| g.0 == grpid).map(|g| g.1);
+    (u64::from_le_bytes(page[..8].try_into().unwrap()), state)
+}
+
+#[test]
+fn set_ana_state_opens_and_closes_a_group() {
+    let (mut admin, mut io, socket) = states_target();
+    let read = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+
+    // Refused, and nothing changes.
+    let before = admin.get_log(&read);
+    for (grpid, state, message) in [
+        (0, "optimized", "ANA group 0 is reserved"),
+        (33, "optimized", "ANA group 33 is above the limit of 32"),
+        (1, "open", "unknown ANA state 'open'"),
+    ] {
+        let resp = set_state(&socket, grpid, state);
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(resp["error"].as_str().unwrap().contains(message), "{resp}");
+    }
+    assert_eq!(admin.get_log(&read), before);
+
+    // The port does not list group 6, which namespace 6 uses, nor group 9,
+    // which no namespace uses. The state a group already has counts too.
+    assert_eq!(io_statuses(&mut io, 6), [0x302; 5]);
+    assert_eq!(log_state(&mut admin, &read, 9), (0, None));
+    for (chgcnt, grpid, name, state, code) in [
+        (1, 3, "optimized", state::OPTIMIZED, status::SUCCESS),
+        (2, 6, "optimized", state::OPTIMIZED, status::SUCCESS),
+        (3, 6, "optimized", state::OPTIMIZED, status::SUCCESS),
+        (4, 1, "inaccessible", state::INACCESSIBLE, 0x302),
+        (5, 1, "persistent-loss", state::PERSISTENT_LOSS, 0x301),
+        (6, 1, "change", state::CHANGE, 0x303),
+        (7, 1, "non-optimized", state::NON_OPTIMIZED, status::SUCCESS),
+    ] {
+        let resp = set_state(&socket, grpid, name);
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(
+            log_state(&mut admin, &read, grpid),
+            (chgcnt, Some(state)),
+            "group {grpid} {name}"
+        );
+        // Namespace n is in group n.
+        assert_eq!(
+            io_statuses(&mut io, grpid),
+            [code; 5],
+            "group {grpid} {name}"
+        );
+    }
+    assert_eq!(set_state(&socket, 9, "optimized")["ok"], true);
+    assert_eq!(log_state(&mut admin, &read, 9), (8, Some(state::OPTIMIZED)));
+    let _ = std::fs::remove_file(&socket);
+}
