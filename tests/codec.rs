@@ -276,3 +276,13 @@ fn connect_capsule_layout_matches_spec_offsets() {
     assert_eq!(&bytes[16..18], &[0xFF, 0xFF]); // cntlid at 16
     assert_eq!(&bytes[256..260], b"nqn."); // subsysnqn at 256
 }
+
+/// The values nvmet sends (`IPO_IATTR_CONNECT_DATA`) and the Linux host
+/// decodes (`nvmf_log_connect_error`).
+#[test]
+fn connect_invalid_param_result_matches_nvmet() {
+    use iotgt_nvme::status::connect_invalid_param_result;
+
+    assert_eq!(connect_invalid_param_result(true, 256), 0x0001_0100); // subsysnqn
+    assert_eq!(connect_invalid_param_result(true, 16), 0x0001_0010); // cntlid
+}

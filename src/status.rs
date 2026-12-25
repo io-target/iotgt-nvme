@@ -43,8 +43,9 @@ pub const AUTH_REQUIRED: u16 = 0x191;
 /// Do Not Retry bit.
 pub const DNR: u16 = 0x4000;
 
-/// IATTR/IPO encoding for CONNECT_INVALID_PARAM result DW0: byte offset
-/// of the offending field in the Connect command or data.
+/// Result DW0 for CONNECT_INVALID_PARAM: IPO (bits 15:0) is the byte offset
+/// of the offending field, IATTR (bit 16) is set if that offset is in the
+/// Connect data and clear if it is in the command.
 pub fn connect_invalid_param_result(in_data: bool, offset: u16) -> u32 {
-    (u32::from(offset) << 16) | u32::from(in_data)
+    (u32::from(in_data) << 16) | u32::from(offset)
 }
