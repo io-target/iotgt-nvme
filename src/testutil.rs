@@ -66,6 +66,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         subsystems: BTreeMap::new(),
         hosts: Arc::default(),
         generated_psks: Arc::default(),
+        ana_chgcnt: Default::default(),
     })
 }
 
@@ -101,6 +102,7 @@ fn port_exporting(
         subsystems: BTreeMap::from([(subsystem.nqn.clone(), Arc::new(subsystem))]),
         hosts: Arc::default(),
         generated_psks: Arc::default(),
+        ana_chgcnt: Default::default(),
     }
 }
 

@@ -49,6 +49,7 @@ pub mod log_page {
     pub const SMART: u8 = 0x02;
     pub const FW_SLOT: u8 = 0x03;
     pub const CHANGED_NS: u8 = 0x04;
+    pub const ANA: u8 = 0x0C;
     pub const DISCOVERY: u8 = 0x70;
 }
 

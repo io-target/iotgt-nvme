@@ -2,7 +2,7 @@
 //! multi-controller (Identify Controller) and NMIC shared (Identify
 //! Namespace) — so the host's multipath layer builds a namespace head
 //! plus a per-controller path device (`/dev/nvmeXcYnZ`). ANA is *not*
-//! advertised (no ANA log page).
+//! advertised.
 
 mod common;
 
@@ -32,7 +32,7 @@ fn advertises_multipath_caps() {
         cmic::MULTI_CTRL,
         "CMIC must advertise multi-controller so the host enables multipath"
     );
-    // ANA (CMIC bit 3) must stay clear — we serve no ANA log page.
+    // ANA (CMIC bit 3) must stay clear.
     assert_eq!(ctrl.cmic & (1 << 3), 0, "ANA must not be advertised");
 
     let ns = admin.identify(spec::cns::NAMESPACE, 1, 4);

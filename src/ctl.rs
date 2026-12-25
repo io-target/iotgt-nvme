@@ -226,6 +226,15 @@ impl NvmeCtl {
         }
     }
 
+    /// Runs `change` on a namespace table and, if it succeeds, raises the
+    /// change count of the ANA log, both under the port's lock.
+    fn change_namespaces(&self, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut chgcnt = self.port.ana_chgcnt.lock().expect("ANA lock poisoned");
+        change()?;
+        *chgcnt += 1;
+        Ok(())
+    }
+
     fn execute(&self, request: NvmeRequest) -> Response {
         match request {
             NvmeRequest::SET_HOST_DHCHAP {
@@ -268,7 +277,7 @@ impl NvmeCtl {
                     // runtime adds always take the derived identity.
                     uuid: crate::subsystem::namespace_uuid(&subsys.nqn, nsid),
                 };
-                if let Err(err) = subsys.add_namespace(ns) {
+                if let Err(err) = self.change_namespaces(|| subsys.add_namespace(ns)) {
                     return Response::err(err);
                 }
                 info!(nsid, subsys = %subsys.nqn, "namespace added");
@@ -282,7 +291,7 @@ impl NvmeCtl {
                     Ok(subsys) => subsys,
                     Err(response) => return response,
                 };
-                if let Err(err) = subsys.remove_namespace(nsid) {
+                if let Err(err) = self.change_namespaces(|| subsys.remove_namespace(nsid)) {
                     return Response::err(err);
                 }
                 info!(nsid, subsys = %subsys.nqn, "namespace removed");

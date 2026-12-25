@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use iotgt::engine::backend::Backend;
 
@@ -342,6 +342,11 @@ pub struct PortConfig<B> {
     /// Connect that follows, withdrawn
     /// when `hosts` gets another key for the host.
     pub generated_psks: Arc<crate::concat::GeneratedPsks>,
+    /// Change count of the ANA log. A namespace op holds the lock over the
+    /// change of the table and the count, and a log read over both reads,
+    /// so no log has the new namespaces with the old count. Taken before a
+    /// subsystem's table lock, and never on an IO thread.
+    pub ana_chgcnt: Mutex<u64>,
 }
 
 impl<B: Backend> PortConfig<B> {
