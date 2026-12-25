@@ -108,7 +108,7 @@ Plain Tokio, one task per accepted socket (`handshake.rs`,
 
   | Limit | Up to | Log |
   |-------|-------|-----|
-  | 10 s (`NvmeConfig::icreq_timeout`) | a complete ICReq, the TLS handshake included | `no complete ICReq within 10s` |
+  | 10 s (`NvmeConfig::icreq_timeout`, `--icreq-timeout-secs`) | a complete ICReq, the TLS handshake included | `no complete ICReq within 10s` |
   | 120 s (`TargetConfig::handshake_timeout`, `--connect-timeout-secs`) | a successful Connect | `handshake not finished within 120s` |
 
   The second is longer because Linux sets up all its IO queues, one after
