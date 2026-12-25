@@ -170,6 +170,15 @@ The guest rootfs is your host filesystem, so `$HOME/.ssh` is masked out
 of it by default — an unprivileged user+mount namespace overmounts it
 before qemu starts, which holds even against a remount inside the guest.
 
+## Several runs at once
+
+Runs from different checkouts do not disturb each other. In one checkout,
+each run needs a `VMTEST_DATA_DIR` of its own: it holds the markers, the
+records and a lock, and a second run in it ends at once with exit code 2.
+An open `runner.sh --shell` counts as a run.
+`run_interop.sh` and `run_vmtest.sh` also share files under `target/`, so
+only one of these two runs in a checkout.
+
 ## Reusing it elsewhere
 
 `common/runner.sh` and `common/vt.sh` know nothing about iotgt — copy

@@ -24,13 +24,13 @@ TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build --release
+cargo build --release 7>&-
 [ -x "$TOP/target/release/iotgt-nvme" ] || { echo "FAIL: iotgt-nvme release binary not built"; exit 1; }
 
 # The kTLS tests of tests/tls.rs skip where the `tls` module is not loaded,
 # which a host without root cannot change: the guest runs the test binary
 # built here. Its path is the one cargo reports.
-TEST_BIN=$(cargo test --test tls --no-run --message-format=json | python3 -c '
+TEST_BIN=$(cargo test --test tls --no-run --message-format=json 7>&- | python3 -c '
 import json, sys
 for line in sys.stdin:
     try:

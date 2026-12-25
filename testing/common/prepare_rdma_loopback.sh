@@ -20,7 +20,7 @@ cd "$TOP"
 
 BINS="${IOTGT_RDMA_TEST_BIN:-}"
 if [ -z "$BINS" ]; then
-    BINS=$(cargo test -p iotgt-nvme --no-run --message-format=json |
+    BINS=$(cargo test -p iotgt-nvme --no-run --message-format=json 7>&- 9>&- |
         jq -r 'select(.executable != null and .target.kind == ["lib"]) | .executable' | tail -1)
     [ -n "$BINS" ] || {
         echo "FAIL: no iotgt-nvme lib test binary built" >&2

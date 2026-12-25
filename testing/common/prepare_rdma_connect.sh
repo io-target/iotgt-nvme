@@ -7,7 +7,7 @@ set -eu
 . "$(dirname "$0")/root.sh"
 TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
-cargo build -p iotgt-nvme
+cargo build -p iotgt-nvme 7>&- 9>&-
 [ -x "$TOP/target/debug/iotgt-nvme" ] || {
     echo "FAIL: iotgt-nvme binary not built" >&2
     exit 1

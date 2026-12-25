@@ -23,13 +23,13 @@ TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo test --no-run "$@"
+cargo test --no-run "$@" 7>&-
 
 # cargo takes a lock in the target directory and writes there even when
 # nothing is rebuilt, so the guest needs it shared for writing. The rest of
 # the checkout stays as the guest sees it: writes to it are dropped with the
 # VM.
-TARGET_DIR="$(cargo metadata --format-version 1 --no-deps |
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps 7>&- |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 [ -d "$TARGET_DIR" ] || { echo "FAIL: no target directory at $TARGET_DIR" >&2; exit 1; }
 

@@ -79,7 +79,7 @@ if [ "${1:-}" != "--guest" ]; then
 	RDMA_BIN=-
 	if [ "$MODE" = iotgt ]; then
 		echo "[host] building targets ($PROFILE)"
-		cargo build $PROFILE_FLAG -p iotgt-nvme
+		cargo build $PROFILE_FLAG -p iotgt-nvme 7>&-
 		TCP_BIN="$TOP/target/$PROFILE/iotgt-nvme"
 		RDMA_BIN="$TOP/target/$PROFILE/iotgt-nvme"
 		for b in "$TCP_BIN" "$RDMA_BIN"; do

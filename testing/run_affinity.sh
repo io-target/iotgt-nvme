@@ -11,7 +11,7 @@ TESTING="$(iotgt_testing)"
 TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme 7>&-
 
 # Tell the guest which checkout (and thus which binary) to use; env
 # does not cross into the VM, the 9p marker directory does. Honour a
