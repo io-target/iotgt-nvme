@@ -201,6 +201,8 @@ fn list_controller_reports_queues_and_namespaces() {
     assert_eq!(subsystems.len(), 1);
     assert_eq!(subsystems[0]["nqn"], NQN);
     assert_eq!(subsystems[0]["namespaces"][0]["nsid"], 1);
+    assert_eq!(subsystems[0]["namespaces"][0]["ana_grpid"], 1);
+    assert_eq!(subsystems[0]["namespaces"][0]["ana_state"], "optimized");
 
     // Admin connect (Client::connect uses kato 60s on qid 0) + one IO queue.
     let mut admin = Client::handshake(addr, false, false);
@@ -237,6 +239,7 @@ fn list_controller_reports_queues_and_namespaces() {
     );
     assert_eq!(c["namespaces"].as_array().unwrap().len(), 1);
     assert_eq!(c["namespaces"][0]["nsid"], 1);
+    assert_eq!(c["namespaces"][0]["ana_state"], "optimized");
     // Port section is present in the connected state too.
     assert_eq!(resp["data"]["ports"][0]["subsystems"][0]["nqn"], NQN);
 

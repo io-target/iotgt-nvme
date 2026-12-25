@@ -441,3 +441,52 @@ fn identify_and_log_show_the_groups() {
     }
     let _ = std::fs::remove_file(&socket);
 }
+
+#[test]
+fn an_added_namespace_is_in_its_group() {
+    let (mut admin, mut io, socket) = states_target();
+    // Group 9 is not listed. An op that is refused changes nothing.
+    for (nsid, grpid, ok, want) in [
+        (7, 2, true, states_log(1, &[(7, 2)], false)),
+        (8, 0, false, states_log(1, &[(7, 2)], false)),
+        (8, 33, false, states_log(1, &[(7, 2)], false)),
+        (8, 9, true, states_log(2, &[(7, 2), (8, 9)], false)),
+    ] {
+        let request = format!(
+            r#"{{"op":"ADD_NAMESPACE","nsid":{nsid},"ana_grpid":{grpid},"backend":{{"type":"memory","size_mb":8}}}}"#
+        );
+        let resp = ctl(&socket, &request);
+        assert_eq!(resp["ok"], ok, "{resp}");
+        let page = admin.get_log(&ana_sqe(0, u32::try_from(want.len()).unwrap()));
+        assert_eq!(page, want, "nsid {nsid}, group {grpid}");
+    }
+    for (nsid, grpid, code) in [(7, 2, status::SUCCESS), (8, 9, 0x302)] {
+        assert_eq!(identify_ns(&mut admin, nsid).anagrpid.get(), grpid);
+        assert_eq!(io_statuses(&mut io, nsid), [code; 5], "nsid {nsid}");
+    }
+
+    let list = ctl(&socket, r#"{"op":"LIST_NAMESPACE"}"#);
+    let shown: Vec<(u64, &str)> = list["data"]["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ns| {
+            (
+                ns["ana_grpid"].as_u64().unwrap(),
+                ns["ana_state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let want = [
+        (1, "optimized"),
+        (2, "non-optimized"),
+        (3, "inaccessible"),
+        (4, "persistent-loss"),
+        (5, "change"),
+        (6, "inaccessible"),
+        (2, "non-optimized"),
+        (9, "inaccessible"),
+    ];
+    assert_eq!(shown, want);
+    let _ = std::fs::remove_file(&socket);
+}

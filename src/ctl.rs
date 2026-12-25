@@ -14,9 +14,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::ana;
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
 use crate::subsystem::{Namespace, PortConfig, Subsystem, check_nsid};
+use crate::target::warn_unlisted;
 use iotgt::backend::AnyBackend;
 use iotgt::control::config::BackendConfig;
 use iotgt::control::server::{CtlOps, Response, build_backend};
@@ -37,6 +39,8 @@ enum NvmeRequest {
         subsysnqn: Option<String>,
         nsid: u32,
         backend: BackendConfig,
+        #[serde(default = "default_grpid")]
+        ana_grpid: u32,
     },
     REMOVE_NAMESPACE {
         #[serde(default)]
@@ -61,6 +65,11 @@ enum NvmeRequest {
         #[serde(default)]
         dhgroup: Option<String>,
     },
+}
+
+/// The ANA group of a namespace that names none, as in nvmet.
+fn default_grpid() -> u32 {
+    1
 }
 
 /// A request string that may hold a secret: its `Debug` prints nothing of
@@ -153,16 +162,18 @@ impl CtlOps for NvmeCtl {
     }
 }
 
-/// Namespace JSON body shared by `LIST_NAMESPACE` and `LIST_CONTROLLER`.
-fn ns_json(ns: &Namespace<AnyBackend>) -> serde_json::Value {
-    json!({
-        "nsid": ns.nsid,
-        "blocks": ns.backend.nr_blocks(),
-        "block_shift": ns.backend.block_shift(),
-    })
-}
-
 impl NvmeCtl {
+    /// Namespace JSON body shared by `LIST_NAMESPACE` and `LIST_CONTROLLER`.
+    fn ns_json(&self, ns: &Namespace<AnyBackend>) -> serde_json::Value {
+        json!({
+            "nsid": ns.nsid,
+            "blocks": ns.backend.nr_blocks(),
+            "block_shift": ns.backend.block_shift(),
+            "ana_grpid": ns.anagrpid,
+            "ana_state": ana::state_name(self.port.ana.state(ns.anagrpid)),
+        })
+    }
+
     fn resolve(&self, subsysnqn: Option<&str>) -> Result<&Arc<Subsystem<AnyBackend>>, Response> {
         match subsysnqn {
             Some(nqn) => self
@@ -256,12 +267,13 @@ impl NvmeCtl {
                 subsysnqn,
                 nsid,
                 backend,
+                ana_grpid,
             } => {
                 let subsys = match self.resolve(subsysnqn.as_deref()) {
                     Ok(subsys) => subsys,
                     Err(response) => return response,
                 };
-                if let Err(err) = check_nsid(nsid) {
+                if let Err(err) = check_nsid(nsid).and_then(|()| ana::check_grpid(ana_grpid)) {
                     return Response::err(err);
                 }
                 let backend = match build_backend(&backend, self.port.recv_buf_bytes > 0) {
@@ -276,12 +288,13 @@ impl NvmeCtl {
                     // uuid in this payload: only the config file can pin one;
                     // runtime adds always take the derived identity.
                     uuid: crate::subsystem::namespace_uuid(&subsys.nqn, nsid),
-                    anagrpid: 1,
+                    anagrpid: ana_grpid,
                 };
                 if let Err(err) = self.change_namespaces(|| subsys.add_namespace(ns)) {
                     return Response::err(err);
                 }
                 info!(nsid, subsys = %subsys.nqn, "namespace added");
+                warn_unlisted(&self.port.ana, &subsys.nqn, nsid, ana_grpid);
                 (self.notify)(CtrlEvent::NsChanged {
                     subsys: subsys.nqn.as_str().into(),
                 });
@@ -307,7 +320,7 @@ impl NvmeCtl {
                     Err(response) => return response,
                 };
                 let table = subsys.snapshot();
-                let list: Vec<_> = table.values().map(|ns| ns_json(ns)).collect();
+                let list: Vec<_> = table.values().map(|ns| self.ns_json(ns)).collect();
                 Response::ok(Some(json!({ "namespaces": list })))
             }
             NvmeRequest::LIST_CONTROLLER => self.list_controller(),
@@ -323,7 +336,13 @@ impl NvmeCtl {
                 let namespaces: Vec<_> = self
                     .port
                     .subsystem(&entry.subsys_nqn)
-                    .map(|subsys| subsys.snapshot().values().map(|ns| ns_json(ns)).collect())
+                    .map(|subsys| {
+                        subsys
+                            .snapshot()
+                            .values()
+                            .map(|ns| self.ns_json(ns))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let n = self.io_thread_groups.len();
                 let queues: Vec<_> = entry
@@ -363,7 +382,11 @@ impl NvmeCtl {
             .subsystems
             .values()
             .map(|subsys| {
-                let namespaces: Vec<_> = subsys.snapshot().values().map(|ns| ns_json(ns)).collect();
+                let namespaces: Vec<_> = subsys
+                    .snapshot()
+                    .values()
+                    .map(|ns| self.ns_json(ns))
+                    .collect();
                 json!({ "nqn": subsys.nqn, "namespaces": namespaces })
             })
             .collect();

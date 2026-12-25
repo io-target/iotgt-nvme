@@ -172,12 +172,14 @@ pub fn route_of(qid: u16) -> Route {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_port, route_of};
+    use super::{build_port, ctl_ops, route_of};
     use crate::ana::state;
     use crate::config::{TargetConfig, single_memory};
     use crate::subsystem::TransportType;
     use crate::testutil::logged;
     use iotgt::harness::Route;
+    use serde_json::json;
+    use std::sync::Arc;
 
     /// Builds the port of `cfg`; its log, or the error.
     fn build(cfg: &TargetConfig) -> Result<String, String> {
@@ -200,6 +202,19 @@ mod tests {
         );
         cfg.proto.ana_states[5] = state::INACCESSIBLE;
         assert_eq!(build(&cfg).unwrap(), "", "listed");
+
+        // And one that is added later.
+        let port = build_port(&cfg, cfg.listen, TransportType::Tcp).unwrap();
+        let ops = ctl_ops(&Arc::new(port), Box::new(|_| {}), &[]);
+        for (nsid, grpid, warned) in [(2, 5, false), (3, 6, true)] {
+            let request = json!({
+                "op": "ADD_NAMESPACE", "nsid": nsid, "ana_grpid": grpid,
+                "backend": { "type": "memory", "size_mb": 1 },
+            });
+            let log = logged(|| drop(ops.handle("ADD_NAMESPACE", request)));
+            assert!(log.contains("namespace added"), "{log}");
+            assert_eq!(log.contains("nsid=3 ana_grpid=6"), warned, "{log}");
+        }
     }
 
     #[test]
