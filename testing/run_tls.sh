@@ -12,10 +12,9 @@
 #   testing/run_tls.sh discover wire      # only those stages
 #
 # The guest needs nvme-cli, ktls-utils (tlshd), keyutils and fio; they come
-# from the host's root filesystem. The load of this machine decides how long
-# a handshake takes: the host gives up on one after 10 s, so under a heavy
-# load cases fail that have nothing to do with the target. The record says
-# what the load was.
+# from the host's root filesystem. A TLS handshake may take 60 s, for a
+# busy machine; other steps have shorter limits. The record says what the
+# load was.
 set -euo pipefail
 
 . "$(dirname "$0")/common/root.sh"
@@ -52,7 +51,6 @@ echo "$TEST_BIN" > "$MARK/tls_test_bin"
 uid=$(id -u); [ "$uid" != 0 ] || uid=1000
 echo "$uid" > "$MARK/tls_uid"
 cut -d' ' -f1-3 /proc/loadavg > "$MARK/tls_host_load"
-awk '$1 > 15 { print "[tls] WARNING: 1-minute load average " $1 ": TLS handshakes may time out on the host side" }' /proc/loadavg
 
 rc=0
 "$RUN_VM" "$TESTING/vmtest/iotgt_tls.sh" "$@" || rc=$?
