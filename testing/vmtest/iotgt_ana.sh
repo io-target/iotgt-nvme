@@ -1,5 +1,5 @@
 #!/bin/bash
-# vmtest-desc: ANA reference run: the stock Linux host against kernel nvmet,
+# vmtest-desc: ANA: the stock Linux host against kernel nvmet and iotgt-nvme,
 #              one subsystem on two ports, over TCP and soft-RoCE
 # vmtest-requires: root nvme-cli fio jq
 #
@@ -7,6 +7,11 @@
 # own target: port A (trsvcid 4420) and port B (4421) serve one subsystem, and
 # the ANA states are written before the subsystem is linked, so that the host
 # sees the start states when it connects. The host connects to A first.
+#
+# The static cases, s1 to s4, run against kernel nvmet and then against
+# iotgt-nvme with an nvmetcli-format file of the same model; what the host shows
+# must be the same (see `shown`). The other cases change states at run time,
+# which iotgt cannot do yet, and run against nvmet alone.
 #
 # "Port A is used" means that the counters of its path disk (nvmeXcYnZ) grew,
 # "port B is idle" that those of its path disk did not move at all.
@@ -17,12 +22,13 @@
 # testing/capture-ana-fixtures.sh starts.
 #
 # The namespaces are loop devices over tmpfs files: the guest root has no
-# O_DIRECT.
+# O_DIRECT. The iotgt release binary must be built on the host first.
 set -euo pipefail
 
 . "$(dirname "$0")/../common/root.sh"
 TESTING="$(iotgt_testing)"
 FIXTURES="$(iotgt_top)/tests/fixtures/ana"
+BIN="$(iotgt_top)/target/release/iotgt-nvme"
 
 RESULT="${VMTEST_DATA_DIR:-/tmp}/ana_result.txt"
 : > "$RESULT"
@@ -36,17 +42,21 @@ SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
 DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5)
 NAMED_CASES=(r6 fixture s4)
+IOTGT_CASES=(s1 s2 s3 s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
 FIO_OUT="$WORK/fio.out"
 FIO_PID=""
+IOTGT_LOG="$WORK/iotgt.log"
+IOTGT_PID=""
 LOOPS=()
-TR="" IP="" CASE=""
+TR="" IP="" CASE="" TGT=nvmet
 
 fail() {
-	log "[ana] $TR $CASE: FAIL ($*)"
+	log "[ana] $TGT $TR $CASE: FAIL ($*)"
 	log "  --- paths"; grep -H . /sys/block/nvme*c*n*/ana_state 2>/dev/null | tee -a "$RESULT" || true
 	log "  --- fio"; tail -30 "$FIO_OUT" 2>/dev/null | tee -a "$RESULT" || true
+	[ "$TGT" = nvmet ] || { log "  --- iotgt"; tail -30 "$IOTGT_LOG" 2>/dev/null | tee -a "$RESULT" || true; }
 	log "  --- kernel log"; { section begin || true; } | tail -60 | tee -a "$RESULT"
 	log "[ana] RESULT: FAIL"
 	exit 1
@@ -54,10 +64,10 @@ fail() {
 
 # ---- kernel log ---------------------------------------------------------
 # mark NAME: put a marker of this case into the kernel log.
-mark() { echo "ana-$TR-$CASE $1" > /dev/kmsg; }
+mark() { echo "ana-$TGT-$TR-$CASE $1" > /dev/kmsg; }
 # section NAME: the kernel log since that marker; fails if the marker is gone.
 section() {
-	dmesg -t | awk -v start="ana-$TR-$CASE $1" '
+	dmesg -t | awk -v start="ana-$TGT-$TR-$CASE $1" '
 		$0 == start { on = 1; next } on; END { exit !on }'
 }
 # dmesg_clean [requeue]: no error of the host since the case began. With
@@ -112,6 +122,47 @@ nvmet_down() {
 	for d in "$SUB"/namespaces/*; do [ ! -d "$d" ] || rmdir "$d"; done
 	[ ! -d "$SUB" ] || rmdir "$SUB"
 }
+# iotgt_up GROUPS STATE...: the model of nvmet_up from an nvmetcli-format file;
+# one process for each port, the second a child of the first.
+iotgt_up() {
+	local nsid=0 grp p s g state ports="" groups namespaces=""
+	for grp in $1; do
+		nsid=$((nsid + 1))
+		namespaces+="${namespaces:+, }{\"nsid\": $nsid, \"enable\": 1, \"ana_grpid\": $grp, \"device\": {\"path\": \"${LOOPS[$nsid - 1]}\"}}"
+	done
+	shift
+	for p in A B; do
+		groups=""
+		for s in "$@"; do
+			IFS=: read -r s g state <<<"$s"
+			[ "$s" != "$p" ] || groups+="${groups:+, }{\"grpid\": $g, \"ana\": {\"state\": \"$state\"}}"
+		done
+		ports+="${ports:+, }{\"portid\": ${PORTID[$p]}, \"subsystems\": [\"$NQN\"], \"ana_groups\": [$groups],
+			\"addr\": {\"trtype\": \"$TR\", \"adrfam\": \"ipv4\", \"traddr\": \"$IP\", \"trsvcid\": \"${SVCID[$p]}\"}}"
+	done
+	cat > "$WORK/iotgt.json" <<-JSON
+		{ "ports": [$ports],
+		  "subsystems": [{"nqn": "$NQN", "attr": {"allow_any_host": "1"}, "namespaces": [$namespaces]}] }
+	JSON
+	[ -x "$BIN" ] || fail "$BIN is missing (build on the host: cargo build --release)"
+	"$BIN" --transport "$TR" --config "$WORK/iotgt.json" --io-threads 2 \
+		--control-socket "$WORK/iotgt.sock" > "$IOTGT_LOG" 2>&1 &
+	IOTGT_PID=$!
+	for _ in $(seq 1 150); do
+		[ "$(grep -c '^iotgt.* listening on ' "$IOTGT_LOG")" != 2 ] || return 0
+		sleep 0.1
+	done
+	fail "iotgt does not listen on both ports"
+}
+iotgt_down() {
+	[ -n "$IOTGT_PID" ] || return 0
+	kill "$IOTGT_PID" 2>/dev/null || true
+	wait "$IOTGT_PID" 2>/dev/null || true
+	IOTGT_PID=""
+	# Port B's process ends after its parent, and nvmet needs its port next.
+	for _ in $(seq 1 100); do pgrep -f "$WORK/iotgt.json" >/dev/null || return 0; sleep 0.1; done
+	fail "iotgt's process of port B did not end"
+}
 
 # ---- host ---------------------------------------------------------------
 # ctrl PORT: name (nvmeN) of the controller connected to that port.
@@ -165,11 +216,11 @@ disconnect_all() {
 	for _ in $(seq 1 40); do ctrl A >/dev/null || ctrl B >/dev/null || return 0; sleep 0.25; done
 	fail "a controller did not go away"
 }
-# start GROUPS STATE...: the target as nvmet_up says, the host connected to
+# start GROUPS STATE...: the target $TGT as nvmet_up says, the host connected to
 # both ports and showing these states.
 start() {
 	local nsid=0 grp s p g state
-	nvmet_up "$@"
+	"${TGT}_up" "$@"
 	connect_both
 	for grp in $1; do
 		nsid=$((nsid + 1))
@@ -196,7 +247,7 @@ fio_on() {
 	"${FIO[@]}" --filename="$(head_dev "$nsid")" > "$FIO_OUT" 2>&1 || fail "fio on namespace $nsid"
 	read -r r2 w2 <<<"$(sectors "$used" "$nsid")"
 	r=$((r2 - r)) w=$((w2 - w))
-	log "[ana] $TR $CASE: namespace $nsid on port $used: $w sectors written, $r read"
+	log "[ana] $TGT $TR $CASE: namespace $nsid on port $used: $w sectors written, $r read"
 	# 32 MiB written, and as much read back by --verify.
 	[ "$w" -ge 65536 ] && [ "$r" -ge 65536 ] || fail "namespace $nsid: IO is missing on port $used"
 	[ "$(sectors "$idle" "$nsid")" = "$before" ] || fail "namespace $nsid: IO went to port $idle"
@@ -226,7 +277,7 @@ window() {
 	sleep 2
 	a=$(($(ios A) - a)); b=$(($(ios B) - b))
 	fio_alive
-	log "[ana] $TR $CASE: 2 s: $a IOs on port A, $b on port B"
+	log "[ana] $TGT $TR $CASE: 2 s: $a IOs on port A, $b on port B"
 	case "$1" in
 	A) [ "$a" -gt 0 ] && [ "$b" = 0 ] ;;
 	B) [ "$b" -gt 0 ] && [ "$a" = 0 ] ;;
@@ -248,9 +299,27 @@ switch_to() {
 # ---- cases --------------------------------------------------------------
 id_ctrl() { nvme id-ctrl "/dev/$(ctrl "$1")" -o json | jq -r ".$2"; }
 id_ns() { nvme id-ns "/dev/$(ctrl "$1")" -n 1 -o json | jq -r ".$2"; }
+# shown: what the host shows of ANA on both ports, for the comparison of the two
+# targets. The rest of the log and ANAGRPMAX differ: nvmet has 128 groups and
+# iotgt 32, and nvmet's log also has the groups of other ports.
+shown() {
+	local p d
+	for p in A B; do
+		nvme id-ctrl "/dev/$(ctrl "$p")" -o json |
+			jq -c --arg port "$p" '{$port, ana: (.cmic / 8 % 2 | floor), nn, mnan, anacap, anatt}'
+		for d in "/sys/class/nvme/$(ctrl "$p")"/nvme*n*; do
+			[ -e "$d/nsid" ] || continue
+			echo "port $p nsid $(cat "$d/nsid")" \
+				"$(cat "$d/ana_grpid" "$d/ana_state" 2>/dev/null | xargs)" \
+				"$(nvme id-ns "/dev/$(ctrl "$p")" -n "$(cat "$d/nsid")" -o json |
+					jq -c '{anagrpid, nsze, nuse}')"
+		done
+	done | sort	# the host may number the disks in another order
+}
 
 case_s1() {
-	local p f got json
+	local p f got json groups=128
+	[ "$TGT" = nvmet ] || groups=32
 	start "1" A:1:optimized B:1:non-optimized
 	for p in A B; do
 		json=$(nvme ana-log "/dev/$(ctrl "$p")" -o json)
@@ -260,10 +329,12 @@ case_s1() {
 	# Section 3.2 of the plan.
 	got=""
 	for f in cmic oaes nn mnan anacap anatt anagrpmax nanagrpid; do got+="$f=$(id_ctrl A $f) "; done
-	log "[ana] $TR $CASE: identify: $got"
-	(($(id_ctrl A cmic) & 8)) && (($(id_ctrl A oaes) & 1 << 11)) &&
-		[[ "$got" == *" nn=1024 mnan=1024 anacap=31 anatt=10 anagrpmax=128 nanagrpid=128 " ]] ||
+	log "[ana] $TGT $TR $CASE: identify: $got"
+	(($(id_ctrl A cmic) & 8)) &&
+		[[ "$got" == *" nn=1024 mnan=1024 anacap=31 anatt=10 anagrpmax=$groups nanagrpid=$groups " ]] ||
 		fail "Identify Controller"
+	# iotgt has no ANA change notice yet: no state can change.
+	[ "$TGT" = iotgt ] || (($(id_ctrl A oaes) & 1 << 11)) || fail "OAES"
 	fio_on 1 A B
 	dmesg_clean
 }
@@ -355,14 +426,14 @@ no_path() {
 		window A
 		fio_ok
 		dmesg_clean requeue
-		log "[ana] $TR $CASE: $1: IO waited until port A was back"
+		log "[ana] $TGT $TR $CASE: $1: IO waited until port A was back"
 		lines='no usable path - requeuing I/O'
 	else
 		! wait "$FIO_PID" || fail "fio passed without a usable path"
 		FIO_PID=""
 		grep -q 'Input/output error' "$FIO_OUT" || fail "fio did not end with an IO error"
 		host_state A optimized
-		log "[ana] $TR $CASE: $1: IO failed at once"
+		log "[ana] $TGT $TR $CASE: $1: IO failed at once"
 		lines='no available path - failing I/O'
 	fi
 	section "$1" | grep "$lines" >/dev/null || fail "not in the kernel log: $lines"
@@ -387,7 +458,7 @@ case_r6() {
 		sleep 0.1
 	done
 	secs=$((SECONDS - begin))
-	log "[ana] $TR $CASE: ANATT timeout after $secs s"
+	log "[ana] $TGT $TR $CASE: ANATT timeout after $secs s"
 	[ "$secs" -ge 19 ] && [ "$secs" -lt 40 ] || fail "expected the reset after 2 x ANATT = 20 s"
 	window B
 	host_state A optimized
@@ -432,10 +503,10 @@ capture() {
 		echo "$key ${hex:0:want * 2}" >> "$WORK/fixture"
 	done
 	cp "$WORK/fixture" "$out"
-	log "[ana] $TR $CASE: wrote $out"
+	log "[ana] $TGT $TR $CASE: wrote $out"
 }
 case_fixture() {
-	[ "$TR" = tcp ] || { log "[ana] $TR $CASE: the log does not depend on the transport"; return 0; }
+	[ "$TR" = tcp ] || { log "[ana] $TGT $TR $CASE: the log does not depend on the transport"; return 0; }
 	[ -w "$FIXTURES" ] || fail "$FIXTURES is not writable (run testing/capture-ana-fixtures.sh)"
 	start "1" A:1:optimized
 	capture one-group.txt "1 optimized 1"
@@ -455,7 +526,7 @@ load_modules() {
 case_s4() {
 	local p dev
 	load_modules N || fail "cannot reload nvme_core: it must be a module"
-	nvmet_up "1" A:1:optimized B:1:non-optimized
+	"${TGT}_up" "1" A:1:optimized B:1:non-optimized
 	connect_both
 	for p in A B; do
 		dev="/dev/$(ctrl "$p")n1"
@@ -465,8 +536,9 @@ case_s4() {
 	! compgen -G '/sys/block/nvme*c*n*' || fail "the host uses multipath"
 	! compgen -G '/sys/block/nvme*/ana_state' || fail "the host uses ANA"
 	dmesg_clean
+	shown > "$WORK/shown.$TGT"
 	disconnect_all
-	nvmet_down
+	"${TGT}_down"
 	load_modules Y || fail "cannot reload nvme_core"
 }
 
@@ -475,6 +547,7 @@ cleanup() {
 	set +e
 	[ -n "$FIO_PID" ] && kill "$FIO_PID" 2>/dev/null
 	nvme disconnect -n "$NQN" >/dev/null 2>&1
+	[ -z "$IOTGT_PID" ] || kill "$IOTGT_PID"
 	nvmet_down 2>/dev/null
 	local l
 	for l in "${LOOPS[@]}"; do losetup -d "$l"; done
@@ -512,12 +585,22 @@ done
 for TR in tcp rdma; do
 	if [ "$TR" = tcp ]; then IP=127.0.0.1; else IP="$RXE_IP"; fi
 	for CASE in "${CASES[@]}"; do
-		mark begin
-		: > "$FIO_OUT"
-		"case_$CASE"
-		disconnect_all
-		nvmet_down
-		log "[ana] $TR $CASE: PASS"
+		for TGT in nvmet iotgt; do
+			[ "$TGT" = nvmet ] || [[ " ${IOTGT_CASES[*]} " == *" $CASE "* ]] || continue
+			mark begin
+			: > "$FIO_OUT"
+			"case_$CASE"
+			# s4 has done this before it loaded the modules again.
+			[[ " s1 s2 s3 " != *" $CASE "* ]] || shown > "$WORK/shown.$TGT"
+			disconnect_all
+			"${TGT}_down"
+			if [ "$TGT" = iotgt ]; then
+				diff -u "$WORK/shown.nvmet" "$WORK/shown.iotgt" | tee -a "$RESULT" ||
+					fail "the host shows something else than with nvmet"
+				tee -a "$RESULT" < "$WORK/shown.iotgt"
+			fi
+			log "[ana] $TGT $TR $CASE: PASS"
+		done
 	done
 done
 log "[ana] RESULT: PASS${ONLY[*]:+ (only: ${ONLY[*]})}"
