@@ -10,8 +10,18 @@ it, and how to test it.
   `v2.11-58-g79b201f6`.
 - **Path shorthand:** N = `src`, K = `drivers/nvme/target`,
   H = `drivers/nvme/host`, P = nvmetcli's `nvme.py`.
-- **Nothing was run.** Every fact below is from reading source. A line
-  marked *(inferred)* is a conclusion, not a quoted line.
+- **How the facts were found:** from reading source. A line marked
+  *(inferred)* is a conclusion, not a quoted line. Issue #57 then ran
+  the cases of §9 against kernel nvmet with `testing/run_ana.sh`: S1-S4
+  and R1-R6 on Linux 7.3.7-200.fc44, S1-S3 and R1-R5 also on
+  7.1.10-100.fc43 and on the tree above, with nvme-cli 2.16. What that
+  corrected or added is marked *(run, <kernel>)*; the Get Log Page
+  commands were read once by hand, from the `nvme_setup_cmd` trace event. The run confirmed the values of
+  Identify Controller and NUSE of an `inaccessible` group (§3.2), the
+  layout, order, RGO and change counts of §3.3, and from §4 that the host
+  finds ANA, picks a path (policy `numa`), moves IO and resets a
+  controller that stays in `change`. Statements about iotgt itself were
+  not run.
 - **Decided 2026-12-25:** the maintainer accepted every recommendation
   of §6.3 and §7. Two defects found on the way are fixed on `main`
   since the trees were read (issue #39, issue #40); the rows that named
@@ -90,8 +100,8 @@ per group, 32 bytes + 4 per NSID:
 | RGO (LSP bit 0) | set: `nnsids` = 0 and no NSIDs | K/admin-cmd.c:503 |
 | Change count | one global u64. Every state store and every `ana_grpid` store adds 1. The header and every descriptor carry the same value | K/core.c:55, K/configfs.c:760, 2073, K/admin-cmd.c:512, 603 |
 | Length check | the SGL length must equal NUMD, else SGL Data Invalid with DNR. This holds for every log page | K/admin-cmd.c:650, K/core.c:1469-1483 |
-| Length | the whole transfer (NUMD) is zeroed first, then filled. A buffer that is too short gets a cut log whose `ngrps` still counts all groups | K/admin-cmd.c:578, 592-601, 611 |
-| LPO | not read: the log always starts at byte 0 | *(inferred: no `lpo` in K/admin-cmd.c:563-615)* |
+| Length | the whole transfer (NUMD) is zeroed first, then filled (since 7.4, Linux commit 29b8758b4700; before, the tail may hold old memory). A buffer that is too short gets a cut log whose `ngrps` still counts all groups | K/admin-cmd.c:578, 592-601, 611 |
+| LPO | not read: the log always starts at byte 0 | no `lpo` in K/admin-cmd.c:563-615. *(run, 7.3.7)*: a read of 8208 bytes in 4 KiB pieces, the default of `nvme get-log`, gets the header again at bytes 4096 and 8192 |
 | RAE | without RAE the read clears the "notice sent" mask | K/admin-cmd.c:605, K/nvmet.h:572-578 |
 
 ### 3.4 Notification and state change
@@ -119,14 +129,14 @@ per group, 32 bytes + 4 per NSID:
 | Checks MNAN | **MNAN = 0 or MNAN > NN → "Invalid MNAN value", controller setup fails** | H/multipath.c:1602-1607, H/core.c:3790 |
 | Sizes its buffer | 16 + NANAGRPID × 32 + MNAN × 4 bytes, once per Identify Controller | H/multipath.c:1614-1616 |
 | Log larger than MDTS | "ANA log page size larger than MDTS", "disabling ANA support", and it goes on without ANA | H/multipath.c:1617-1622 |
-| Reads the log | one Get Log Page of the whole buffer, offset 0, LSP 0 (no RGO), no RAE. A failure fails controller setup | H/multipath.c:1011-1012, 1632-1634, H/core.c:3500-3505 |
+| Reads the log | one Get Log Page of the whole buffer, offset 0, LSP 0 (no RGO), no RAE. A failure fails controller setup. *(run, 7.3.7)*: 8208 bytes from nvmet, read twice per connect: at setup and after the namespace scan | H/multipath.c:1011-1012, 1632-1634, H/core.c:3500-3505 |
 | Parses it | refuses (WARN, `-EINVAL`): group id 0 or > ANAGRPMAX, state 0 or > 0xF, a descriptor past the buffer | H/multipath.c:892-915 |
 | NSID order | expects ascending NSIDs in a descriptor | *(inferred from the merge loop, H/multipath.c:986-1001)* |
 | Re-reads it | on the ANA notice; on any ANA status of an IO; after every namespace scan; when a new namespace's group is not in its copy | H/core.c:5038-5041, H/multipath.c:162-165, H/core.c:4792-4794, H/multipath.c:1521-1524 |
 | Group not in the log | the path stays "ana-pending" and is not used | H/multipath.c:328-329, 1519-1525 |
 | Picks a path | optimized first; non-optimized only when no optimized path is left (all three IO policies); the other states never | H/multipath.c:357-372, 416-432, 456-470 |
-| On `0x301`/`0x302`/`0x303` | fails the request over to another path and re-reads the log | H/core.c:421-424, H/nvme.h:860-876, H/multipath.c:147-176 |
-| No usable path | IO waits if a path is in `change`, resetting or reconnecting, or if `delayed_removal_secs` is set (default 0). Otherwise, as with all paths `inaccessible`, it **fails at once**: "no available path - failing I/O" | H/multipath.c:517-564, 596-607 |
+| On `0x301`/`0x302`/`0x303` | fails the request over to another path and re-reads the log. Not readahead and other fail-fast requests: they end with an "I/O Error (sct 0x3 / sc 0x3)" in the log *(run, 7.3.7: udev probing the disk during `change`)* | H/core.c:413-416, 421-424, H/nvme.h:860-876, H/multipath.c:147-176 |
+| No usable path | IO waits if a path is in `change`, resetting or reconnecting, or if `delayed_removal_secs` is set (default 0). Otherwise, as with all paths `inaccessible`, it **fails at once** from Linux 7.4 on *(run, 7.4)*: "no available path - failing I/O". **Up to 7.3 it waits** *(run, 7.1.10 and 7.3.7)*: a live controller counts as a path in any ANA state, so with all paths `inaccessible` or `persistent-loss` IO stays queued ("no usable path - requeuing I/O") until a path is usable again, without an error and without a time limit | H/multipath.c:517-564, 596-607; changed by Linux commit 0374b39b72fe |
 | Short log transfer | not noticed on TCP: the check for short data covers only `REQ_OP_READ`. The tail of the buffer stays old | H/tcp.c:693-702 |
 | CMIC | kept from the first controller of the subsystem. ANA is not picked up until all its controllers are gone | H/core.c:3408, H/multipath.c:1596 |
 | `change` lasts too long | one timer per controller, 2 × ANATT seconds, then "ANATT timeout, resetting controller" | H/multipath.c:1034-1037, 1065-1071 |
@@ -217,9 +227,9 @@ that port B is open only from its own log read on B, which B's notice
 starts (H/core.c:5038-5041), so some time after the reply. An
 ANA error on port A makes it read A's log only (H/multipath.c:162-165).
 If A is closed right after B was opened, A's read can end first: the
-host then sees both paths `inaccessible` and fails IO
-(H/multipath.c:535-539, 604-606). nvmet has the same race. `change` on A
-does not remove it, only moves it to the step from `change` to
+host then sees both paths `inaccessible` and, from Linux 7.4 on, fails IO
+(H/multipath.c:535-539, 604-606; older hosts keep it, §4). nvmet has the
+same race. `change` on A does not remove it, only moves it to the step from `change` to
 `inaccessible`. So the switch waits for the host (decision 7).
 
 `ADD_NAMESPACE` and `REMOVE_NAMESPACE` change the log, so they raise the
@@ -230,7 +240,8 @@ that mutex. Else a log could have the new namespaces with the old count.
 The ANA mutex is always taken before the table's lock. This is for tools
 only, the Linux host does not use the count (§4): nvme-cli asks for an
 atomic read with 10 retries (nvme-cli `nvme.c:639`), which can only work
-if the count moves *(inferred)*.
+if the count moves *(inferred)*. For a log with one group,
+`nvme ana-log` sent one read of 4 KiB with RAE set *(run, 7.3.7)*.
 
 ### 6.3 Other choices
 
@@ -261,7 +272,7 @@ accepted all of them on 2026-12-25.
 | 4 | Config schema | nvmetcli's as it is (§3.1). `ana_groups` and `ana_grpid`, ignored until now, take effect | an own schema |
 | 5 | Targets built from flags, without a file | group 1 `optimized`, ANA advertised | no ANA |
 | 6 | Run-time interface | `ctl '{"op":"SET_ANA_STATE","grpid":1,"state":"inaccessible"}'` on the port's socket; `list` shows the states | a new subcommand |
-| 7 | Switching two ports | the operator sends one `ctl` to each socket. The order matters: **open the new path, wait until every host shows it as `optimized` for every namespace of the group (`ana_state` in sysfs), then close the old one**. If a host never shows it, the old path stays open. Without the wait, or in the reverse order, a host can see no usable path for a moment, and IO fails at once (§4, §6.2). If both must not be open together, set the old path to `change` first, so that new IO waits, and let its running IO end (§6.2) before the new path opens. The wait before `inaccessible` stays; the old path may be in `change` for at most 2 × ANATT (§4). A switch is over when every host shows the old path as `inaccessible`: only then start the next one, or its wait can pass on an old `optimized` | a coordinator in the parent |
+| 7 | Switching two ports | the operator sends one `ctl` to each socket. The order matters: **open the new path, wait until every host shows it as `optimized` for every namespace of the group (`ana_state` in sysfs), then close the old one**. If a host never shows it, the old path stays open. Without the wait, or in the reverse order, a host can see no usable path for a moment, and from Linux 7.4 on IO fails at once (§4, §6.2). If both must not be open together, set the old path to `change` first, so that new IO waits, and let its running IO end (§6.2) before the new path opens. The wait before `inaccessible` stays; the old path may be in `change` for at most 2 × ANATT (§4). A switch is over when every host shows the old path as `inaccessible`: only then start the next one, or its wait can pass on an old `optimized` | a coordinator in the parent |
 | 8 | A changed state over a restart | not kept: the file decides at start. A port that was closed and then restarts comes back as the file says, so whoever drives the failover changes the file or sends the op again | a state file |
 | 9 | Failover between two iotgt targets | honour `attr.cntlid_min/max` and document the recipe (step 5); shared storage is the user's. Step 5 may land before steps 2-4 if a TCP + RDMA user needs it first | leave out |
 | 10 | ANATT and the `change` state | 10 s; only the operator sets `change` | iotgt sets `change` during a switch |
@@ -281,8 +292,8 @@ updates `docs/architecture.md`, and `docs/usage.md` and
 | # | PR | Files | Done when |
 |---|---|---|---|
 | 1 | **Fix: NN = MNAN = 1024; refuse NSID > 1024.** Identify Namespace of an unused NSID up to 1024 stays all-zero | N/admin.rs, N/identify.rs, N/ctl.rs, N/config.rs (`validate_subsystems`), tests/namespaces.rs | Identify shows 1024 for both before and after `ADD_NAMESPACE`; NSID 1025 is refused in the file and by `ctl`; guest: `nvme id-ctrl` agrees |
-| 2 | **Advertise ANA; every namespace in group 1, `optimized`.** New codec module `N/ana.rs` (states, log builder, RGO). Identify fields of §3.2 with ANAGRPMAX = NANAGRPID = 32, log page 0x0C with the length rules of §6.3. CMIC.ANA and the log must come together, or the host refuses the controller. The port's ANA mutex with the change count, which `ADD_NAMESPACE` and `REMOVE_NAMESPACE` raise (§6.2). OAES bit 11 waits for step 4 | N/ana.rs, N/admin.rs, N/identify.rs (fields now inside `rsvd322`), N/spec.rs, N/lib.rs, N/subsystem.rs, N/ctl.rs, the `PortConfig` literals, tests/layering.rs, tests/ana.rs (new), tests/multipath_caps.rs, testing/common/iotgt_connect.sh, the capture script and fixture of §9, CLAUDE.md (codec list) | the builder passes the host's parser rules; guest: `run_interop.sh` passes; the multipath check in `iotgt_connect.sh`, which it runs, now also requires `ana_state` = `optimized` on every path |
-| 3 | **Groups and states from the file, and the IO check.** `Namespace.anagrpid`, the port's state array, `ana_groups` and `ana_grpid` in the parser, `ana_grpid` in `ADD_NAMESPACE`, statuses `0x301`-`0x303`, NUSE, the state in `list` and `LIST_NAMESPACE`. Parsing and enforcing come together, so `list` never shows a state that is not served | N/subsystem.rs, N/config.rs, N/nvmet.rs, N/target.rs, N/io.rs, N/status.rs, N/admin.rs, N/ctl.rs, N/client.rs, struct literals in N/testutil.rs, N/tcp/connection.rs, N/rdma/target.rs and tests/namespaces.rs; testing/run_ana.sh, testing/vmtest/iotgt_ana.sh (new), testing/README.md | parser tests; tests/ana.rs static cases; guest cases S1-S4; no allocation on the IO path (a count as in N/dispatch.rs:465-476) |
+| 2 | **Advertise ANA; every namespace in group 1, `optimized`.** New codec module `N/ana.rs` (states, log builder, RGO). Identify fields of §3.2 with ANAGRPMAX = NANAGRPID = 32, log page 0x0C with the length rules of §6.3. CMIC.ANA and the log must come together, or the host refuses the controller. The port's ANA mutex with the change count, which `ADD_NAMESPACE` and `REMOVE_NAMESPACE` raise (§6.2). OAES bit 11 waits for step 4 | N/ana.rs, N/admin.rs, N/identify.rs (fields now inside `rsvd322`), N/spec.rs, N/lib.rs, N/subsystem.rs, N/ctl.rs, the `PortConfig` literals, tests/layering.rs, tests/ana.rs (new), tests/multipath_caps.rs, testing/common/iotgt_connect.sh, CLAUDE.md (codec list) | the builder passes the host's parser rules; guest: `run_interop.sh` passes; the multipath check in `iotgt_connect.sh`, which it runs, now also requires `ana_state` = `optimized` on every path |
+| 3 | **Groups and states from the file, and the IO check.** `Namespace.anagrpid`, the port's state array, `ana_groups` and `ana_grpid` in the parser, `ana_grpid` in `ADD_NAMESPACE`, statuses `0x301`-`0x303`, NUSE, the state in `list` and `LIST_NAMESPACE`. Parsing and enforcing come together, so `list` never shows a state that is not served | N/subsystem.rs, N/config.rs, N/nvmet.rs, N/target.rs, N/io.rs, N/status.rs, N/admin.rs, N/ctl.rs, N/client.rs, struct literals in N/testutil.rs, N/tcp/connection.rs, N/rdma/target.rs and tests/namespaces.rs; testing/run_ana.sh and testing/vmtest/iotgt_ana.sh (they run nvmet since issue #57; add iotgt), testing/README.md | parser tests; tests/ana.rs static cases; guest cases S1-S4; no allocation on the IO path (a count as in N/dispatch.rs:465-476) |
 | 4 | **Change a state at run time.** `SET_ANA_STATE`, `CtrlEvent::AnaChanged`, OAES bit 11 (NVM controllers only: OAES is set for discovery controllers too, N/admin.rs:176) and in the AEC default (N/dispatch.rs:201, as nvmet: else a change before the host's Set Features sends no notice), the notice with mask and RAE, §6.2's order, a log line per change. Keep one pending notice at most, as `fire_ns_changed` does | N/ctl.rs, N/event.rs, N/dispatch.rs, N/admin.rs, tests/ana.rs, tests/control.rs, testing/vmtest/iotgt_ana.sh, docs/usage.md (switch recipe of decision 7), gap analysis and roadmap (close gap 2) | the run-time cases of tests/ana.rs; guest cases R1-R6 and K1 on both transports |
 | 5 | **cntlids for failover across targets.** Honour `attr.cntlid_min/max`: take **one** overlap of the ranges of all subsystems the file exports, refuse one with fewer cntlids than the file has ports (an empty one too; `Registry::new` would panic on an empty slice), then cut it over **all** TCP and RDMA ports of the file. An overlap per port would not do: two ports with different overlaps can hand out the same cntlid. Recipe "two targets, one subsystem" | N/nvmet.rs, N/config.rs, tests/multi_port.rs, testing/vmtest/iotgt_ana.sh, docs/usage.md | unit: the slices of all ports are disjoint for mixed transports and mixed ranges, and an overlap that is empty or smaller than the port count is refused; guest cases T1, T2 |
 
@@ -297,7 +308,7 @@ come with step 4.
 | Test | Step |
 |---|---|
 | Log builder against a Rust copy of the host's parser checks and size formula (§4), random group and namespace sets | 2 |
-| Log builder against a log captured from kernel nvmet in the VM, in the way of `testing/capture-dhchap-fixtures.sh`, kept in `tests/fixtures/ana/`. Compare only the header and the descriptors, without the change count | 2 |
+| Log builder against a log captured from kernel nvmet in the VM, by `testing/capture-ana-fixtures.sh`, kept in `tests/fixtures/ana/` (both exist since issue #57). Compare only the header and the descriptors, without the change count | 2 |
 | `tests/layering.rs`: `ana` is sans-IO | 2 |
 | Get Log Page, a table over edge values: LPO at the end (zeros) and past it (Invalid Field), NUMD 0, NUMD above 8 KiB, SGL length other than NUMD. No decoder is added, so `tests/decoder_fuzz.rs` stays as it is | 2 |
 | nvmetcli parser: defaults of §3.1, both namespace forms, id 0 and > 32 refused, unknown state name refused | 3 |
@@ -324,19 +335,20 @@ shape of `run_dhchap.sh`): a stock Linux host and nvme-cli. Every case
 runs on **TCP and rxe**, and against **kernel nvmet and iotgt** except
 where it says iotgt only; the script compares what the host shows, for
 the groups that have namespaces. Two ports, one subsystem, a
-file-backed namespace.
+file-backed namespace. Since issue #57 the script runs S1-S4 and R1-R6
+against nvmet alone; the steps of §8 add iotgt to it.
 
 | # | Case | Expect |
 |---|---|---|
 | S1 | port A optimized, port B non-optimized | `/sys/block/nvme*c*n*/ana_state` and `nvme ana-log` agree; IO counters grow on A only |
 | S2 | two namespaces in groups 1 and 2, states crossed on A and B | each namespace uses its own port |
 | S3 | A inaccessible from the start | host uses B; no error |
-| S4 | `nvme_core.multipath=N`: read-only at run time, so a second boot or a module reload | connect works, two block devices, no ANA use |
+| S4 | `nvme_core.multipath=N`: read-only at run time, so a module reload; run only when named | connect works, two block devices, no ANA use |
 | R1 | **failover under `fio --verify`**: start A optimized, B inaccessible; during the run B → optimized, **wait until the host's `ana_state` of B is `optimized`**, then A → inaccessible | fio ends with 0 errors; counters move to B; dmesg has no IO error and no ANATT line |
 | R2 | fail back during IO, once the host shows A as `inaccessible`: A → optimized, the same wait for A, then B → inaccessible. Then to B again, with A → `change` first (decision 7) | the same |
 | R3 | preferred path: IO on A, both optimized; A → non-optimized | IO moves to B without any error status |
-| R4 | A → `change` for 5 s with B live; then both `change` for 5 s, then back | IO goes on; in the second part it waits and resumes, no error |
-| R5 | both ports inaccessible; then `persistent-loss` | fio fails with IO errors; "no available path" in dmesg |
+| R4 | A → `change` for 5 s with B live, then back; then both `change` for 5 s, then back. A goes back in between so that it stays well below 2 × ANATT, where the host resets the controller | IO goes on; in the second part it waits and resumes, no error |
+| R5 | both ports `inaccessible`; then both `persistent-loss` | depends on the host (§4). From Linux 7.4 on: fio fails with IO errors, "no available path" in dmesg. Up to 7.3: IO waits, "no usable path" in dmesg, and fio ends with 0 errors once A is `optimized` again. The script accepts either, checks it to the end and prints which it saw |
 | R6 | `change` kept for > 2 × ANATT | "ANATT timeout, resetting controller"; slow, run only when named |
 | K1 | iotgt only: kill one iotgt port process during fio (no ANA signal) | IO continues on the other path, as before ANA |
 | T1 | iotgt only: two separate targets, cntlid ranges 1-100 and 101-200 (step 5) | one multipath device, R1 passes across them |
@@ -377,13 +389,13 @@ Linux (ESXi, Windows, the SPDK initiator); dm-multipath.
 
 ## 12. Not checked
 
-- No kernel nvmet or iotgt run was made for this file; the guest cases
-  of §9 are the check.
+- No iotgt run was made for this file; the guest cases of §9 are the
+  check. nvmet and the Linux host were run (issue #57), but only for what
+  those cases look at: not the AEN mask, RAE, the length check or
+  `ana_grpid` changes at run time.
 - The nvmetcli JSON shapes come from its dump code, not from a saved
   file of a live nvmet.
-- How libnvme reads the ANA log (chunk size, LPO): its source is not on
-  this machine. nvme-cli passes RAE = true (nvme-cli `nvme.c:638`).
 - Two processes writing one file with O_DIRECT (the library's file
   backend) under failover: expected to be safe because the host sends a
   block to one path at a time, but only case R1 will show it.
-- Hosts other than Linux, and Linux older than this tree.
+- Hosts other than Linux, and Linux older than 7.1.
