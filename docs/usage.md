@@ -92,6 +92,7 @@ vs module parameters).
 | `ports[].addr.treq`, `ports[].addr.tsas` | what the port accepts; see [Port security](#port-security) |
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
+| `ports[].ana_groups` | the ANA state of each group on this port: a list of `{"grpid": N, "ana": {"state": "<state>"}}`, N from 1 to 32. States: `optimized`, `non-optimized`, `inaccessible`, `persistent-loss`, `change` (for less than 20 s: a Linux host then resets the controller). A group that is not listed is `inaccessible`, but group 1 is `optimized`. A file with another id or state is refused, also one that nvmet takes, which has 128 groups. See [Two targets, one subsystem](#two-targets-one-subsystem) |
 | `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
 | `hosts[].dhchap` | DH-HMAC-CHAP settings for a host: `key`, `ctrl_key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
@@ -100,12 +101,13 @@ vs module parameters).
 | `namespaces[].nsid` | 1..=1024. nvmet also takes a higher one; iotgt refuses a file that enables one |
 | `namespaces[].device.path` | required: file or block device |
 | `namespaces[].device.uuid` | fixes the host-visible UUID (else derived from NQN + nsid) |
+| `namespaces[].ana_grpid` | the ANA group of the namespace, 1 to 32 (default `1`) |
 | `namespaces[].enable` | `0` hides the namespace (default `1`) |
 
 Ignored, like nvmetcli's error-skipping restore: `hosts` (except
-DH-HMAC-CHAP settings), `param.*`, ANA groups, referrals, PI
-tuning, `nguid`. Config namespaces are always device-backed (as in the
-kernel); for `memory` / `null` use `--backend` or `ADD_NAMESPACE`.
+DH-HMAC-CHAP settings), `param.*`, referrals, PI tuning, `nguid`.
+Config namespaces are always device-backed (as in the kernel); for
+`memory` / `null` use `--backend` or `ADD_NAMESPACE`.
 
 ### Port security
 
@@ -206,7 +208,7 @@ Each port is served by its own process. The parent keeps the lowest
 `portid` and the given socket path. It forks one child per extra port;
 each child uses socket `<path>.port<id>` and dies with the parent.
 Engine flags apply to all. A subsystem on two ports is two independent
-instances, so a runtime `ctl` change (a namespace, or
+instances, so a runtime `ctl` change (a namespace, `SET_ANA_STATE` or
 `SET_HOST_DHCHAP`) affects one port only.
 
 A multipath host refuses a second path to a subsystem if its controller
@@ -227,17 +229,119 @@ allocates per subsystem; iotgt needs one common range with at least
 one cntlid per port. A value that is not a number from 1 to 65535 is
 refused too.
 
-**Two targets, one subsystem.** Separate targets do not know of each
-other, so give each file its own range, and the same subsystem NQN and
-namespace `uuid`:
+### Two targets, one subsystem
+
+A Linux host makes one multipath device of the paths to two separate
+iotgt targets, and moves its IO from one to the other when their ANA
+states change.
+
+**1. Give both targets the same storage.** iotgt does not copy data
+between targets. Shared storage is yours to provide: each target opens the
+same file or block device, on one machine or through storage that both
+machines reach. If a target on one of two machines logs `O_DIRECT
+unavailable; using buffered IO`, do not use that storage: writes can then
+be in the page cache of that machine alone, and a failover could give old
+data or lose them.
+
+Both targets must also see the storage with the same block size and the same
+size. iotgt takes the block size from what each machine reports, so a local
+file can have 512-byte blocks and the same file over NFS 4096-byte ones.
+The host keeps one block size for both paths: with two, IO on one of them
+fails, or clears the wrong blocks. With two sizes it stops using one of the
+paths, also if that path's `ana_state` is `optimized`.
+
+**2. Write a file for each target.** This is the one of target 1:
+
+```json
+{
+  "ports": [
+    { "addr": { "adrfam": "ipv4", "traddr": "192.0.2.1",
+                "trsvcid": "4420", "trtype": "tcp" },
+      "portid": 1,
+      "ana_groups": [ { "grpid": 1, "ana": { "state": "optimized" } } ],
+      "subsystems": [ "nqn.2026-06.io.iotgt:test" ] }
+  ],
+  "subsystems": [
+    { "attr": { "allow_any_host": "1", "cntlid_min": "1", "cntlid_max": "100" },
+      "namespaces": [
+        { "nsid": 1, "ana_grpid": 1,
+          "device": { "path": "/dev/shared",
+                      "uuid": "6c1f8f26-8d94-46a1-9e2f-7f5a1c2d3e4f" } } ],
+      "nqn": "nqn.2026-06.io.iotgt:test" }
+  ]
+}
+```
+
+The targets do not know of each other, and nothing checks the two files
+against each other:
 
 | | Target 1 | Target 2 |
 |---|---|---|
+| Subsystem `nqn`, and `nsid`, `uuid` and `ana_grpid` of each namespace | as above | the same |
+| `device.path` | the shared storage | the same storage; the path may differ |
 | `attr.cntlid_min` | `"1"` | `"101"` |
 | `attr.cntlid_max` | `"100"` | `"200"` |
+| `addr` | `192.0.2.1` | its own, here `192.0.2.2` |
+| `ana_groups` state of group 1 | `optimized` | `inaccessible` |
 
-Nothing checks the two files against each other, and both targets must
-reach the same storage.
+If the cntlid ranges overlap, the host can refuse the second path.
+
+**3. Start both targets.** On one machine their control sockets must
+differ:
+
+```sh
+iotgt-nvme --config t1.json --control-socket /run/iotgt-t1.sock   # target 1
+iotgt-nvme --config t2.json --control-socket /run/iotgt-t2.sock   # target 2
+```
+
+Before a host connects, compare the namespaces of the two:
+
+```sh
+iotgt-nvme ctl --socket /run/iotgt-t1.sock '{"op":"LIST_NAMESPACE"}'
+iotgt-nvme ctl --socket /run/iotgt-t2.sock '{"op":"LIST_NAMESPACE"}'
+```
+
+`blocks` and `block_shift` (9 is 512 bytes, 12 is 4096) of each `nsid` must be
+equal. If they are not, do not connect a host to both targets. A target reads
+both values when it opens the storage: compare again after a change of its size.
+
+**4. Connect the host to both:**
+
+```sh
+nvme connect -t tcp -a 192.0.2.1 -s 4420 -n nqn.2026-06.io.iotgt:test
+nvme connect -t tcp -a 192.0.2.2 -s 4420 -n nqn.2026-06.io.iotgt:test
+grep -H . /sys/block/nvme*c*n*/ana_state    # soon one line for each path
+```
+
+`nvme0c1n1` is the path over the controller `nvme1`, and
+`/sys/class/nvme/nvme1/address` has the address of its target.
+
+**5. Fail over to target 2**, in this order:
+
+```sh
+# Open the new path.
+iotgt-nvme ctl --socket /run/iotgt-t2.sock \
+    '{"op":"SET_ANA_STATE","grpid":1,"state":"optimized"}'
+# Wait until ana_state of the path to target 2 is "optimized" on every
+# host, for every namespace of the group. Only then close the old one.
+iotgt-nvme ctl --socket /run/iotgt-t1.sock \
+    '{"op":"SET_ANA_STATE","grpid":1,"state":"inaccessible"}'
+```
+
+Without the wait, or in the other order, a host can be without a usable
+path for a moment; from Linux 7.4 on its IO then fails at once. If a host
+never shows the new state, leave the old path open. The switch is over when
+every host shows the old path as `inaccessible`: only then start the next
+one.
+
+A target that starts again takes the states from its file. After a failover
+that is to stay, change both files too.
+
+**A TCP and an RDMA port** can be two such paths as well. They need one file
+and no cntlid ranges: put both ports in it and start `iotgt-nvme` twice,
+with `--transport tcp` and `--transport rdma`. Connect to the RDMA port
+with `-t rdma`; the switch is that of step 5, each start having its own
+control socket.
 
 ## TLS on NVMe/TCP
 
@@ -590,11 +694,12 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
 
 | Op | Fields (`?` = optional) |
 |----|-------------------------|
-| `ADD_NAMESPACE` | `nsid`, `backend`, `subsysnqn?` |
+| `ADD_NAMESPACE` | `nsid`, `backend`, `subsysnqn?`, `ana_grpid?` |
 | `REMOVE_NAMESPACE` | `nsid`, `subsysnqn?` |
 | `LIST_NAMESPACE` | `subsysnqn?` |
 | `GET_STATS` | `clear?` |
 | `LIST_CONTROLLER` | — |
+| `SET_ANA_STATE` | `grpid`, `state` |
 | `SET_HOST_DHCHAP` | `hostnqn`, `key?`, `ctrl_key?`, `hash?`, `dhgroup?` |
 
 - `subsysnqn` is needed only with more than one subsystem.
@@ -602,6 +707,11 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
   sees that limit as `nn` and `mnan` in `nvme id-ctrl`.
 - `backend`: `{"type":"memory","size_mb":N}`, `{"type":"null","size_mb":N}`,
   or `{"type":"file","path":"…"}`. Runtime namespaces get the derived UUID.
+- `SET_ANA_STATE` changes the state of an ANA group on the port whose
+  socket it reaches, and tells the hosts of that port. `grpid` and `state`
+  are those of `ana_groups` in the [config file](#config-file). To move IO
+  to another port, see [Two targets, one
+  subsystem](#two-targets-one-subsystem).
 - `SET_HOST_DHCHAP` changes the DH-HMAC-CHAP settings of a host that is
   in the config's `hosts[]` (an unknown `hostnqn` is refused), with
   all-or-nothing validation. All fields are strings: an absent one stays,
