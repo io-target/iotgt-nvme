@@ -189,6 +189,8 @@ fn build_id_ctrl<B: Backend>(
         // tells it the state of each path. Discovery controllers have no
         // namespaces, so (like nvmet) they advertise neither.
         id.cmic = cmic::MULTI_CTRL | cmic::ANA;
+        id.oaes
+            .set(crate::AEN_CFG_NS_ATTR | crate::AEN_CFG_ANA_CHANGE);
         id.anacap = ana::ANACAP;
         id.anatt = ana::ANATT;
         id.anagrpmax.set(ana::MAX_GROUPS);
@@ -396,6 +398,9 @@ fn io_queue_count<B: Backend>(ctx: &ConnCtx<B>, admin: &AdminState<B>) -> u16 {
     }
 }
 
+/// "Retain Asynchronous Event", in CDW10 of Get Log Page.
+const LOG_RAE: u32 = 1 << 15;
+
 fn get_log_page<B: Backend>(
     ctx: &Rc<ConnCtx<B>>,
     admin: &AdminState<B>,
@@ -446,6 +451,9 @@ fn get_log_page<B: Backend>(
             // Unlike nvmet, which ignores LPO and starts every read at byte 0.
             if !copy_window(&mut page, &build_ana_log(&ctx.port, subsys, rgo), offset) {
                 return refuse(status::INVALID_FIELD);
+            }
+            if sqe.cdw10.get() & LOG_RAE == 0 {
+                admin.ana_masked.set(false);
             }
         }
         // Zero-filled pages: nothing to report yet.
@@ -618,11 +626,15 @@ mod tests {
         for trtype in [TransportType::Tcp, TransportType::Rdma] {
             let ctx = admin_ctx(&registry, trtype);
             let admin = ctx.admin().expect("admin");
-            for (discovery, want) in [(false, (0x08, 0x1F, 10, 32, 32)), (true, (0, 0, 0, 0, 0))] {
+            for (discovery, want) in [
+                (false, (0x08, 1 << 11, 0x1F, 10, 32, 32)),
+                (true, (0, 0, 0, 0, 0, 0)),
+            ] {
                 admin.discovery.set(discovery);
                 let id = build_id_ctrl(&ctx, admin);
                 let got = (
                     id.cmic & cmic::ANA,
+                    id.oaes.get() & crate::AEN_CFG_ANA_CHANGE,
                     id.anacap,
                     id.anatt,
                     id.anagrpmax.get(),

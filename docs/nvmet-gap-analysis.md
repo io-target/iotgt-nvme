@@ -20,7 +20,6 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 2 | ANA: states are fixed at start | preferred and closed paths work, but no failover signalling at run time | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
 | 5 | Static discovery and control plane | no live re-export, no discovery-change AEN | M | open |
@@ -61,7 +60,7 @@ does not repeat that.
   nvmet and the Linux host. TLS throughput against nvmet TLS has not
   been measured on real hardware.
 
-### 2. ANA
+### 2. ANA (closed, see §2)
 
 - **nvmet:** up to `NVMET_MAX_ANAGRPS` = 128 groups, per-port state
   (optimized / non-optimized / inaccessible / persistent-loss / change),
@@ -71,8 +70,10 @@ does not repeat that.
   `N/admin.rs`). The groups of the namespaces and the port's state of each
   group come from the nvmetcli file (`N/nvmet.rs`), and the IO path
   refuses a command as nvmet does (`N/io.rs`). At most 32 groups.
-- **Open:** a state cannot change while the target runs, and there is no
-  ANA-change AEN.
+  `SET_ANA_STATE` changes a state at run time (`N/ctl.rs`), and the host
+  gets the ANA-change AEN.
+- **Not done:** creating or deleting groups, or moving a namespace to
+  another group, at run time.
 - **Plan:** [`design/ana.md`](design/ana.md).
 
 ### 3. Controller error handling and lifecycle
@@ -99,7 +100,7 @@ does not repeat that.
 | Identify CNS | 00, 01, 02, 03, 05, 06, 07, 08, 19h | 00, 01, 02, 03 |
 | NS descriptors | UUID, NGUID, CSI | UUID only |
 | Log pages | SUPPORTED, ERROR, SMART (`part_stat`), FW_SLOT, CHANGED_NS, CMD_EFFECTS, ENDURANCE_GROUP, ANA, FEATURES, RMI, RESERVATION, DISC | CHANGED_NS (sentinel only), ANA, DISC, and zero-filled ERROR / SMART / FW_SLOT |
-| RAE | honoured (`nvmet_clear_aen_bit`) | ignored |
+| RAE | honoured (`nvmet_clear_aen_bit`) | ANA log only |
 | LPO | discovery log only | discovery and ANA log |
 | Get Features | ASYNC_EVENT, VOLATILE_WC, NUM_QUEUES, KATO, HOST_ID, WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC, VOLATILE_WC |
 | Set Features | NUM_QUEUES, KATO, ASYNC_EVENT, HOST_ID (PCI only; fabrics → `CMD_SEQ_ERROR`), WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC; HOST_ID accepted as a no-op |
@@ -162,6 +163,7 @@ does not repeat that.
 | No TLS: a port that asked for a secure channel was refused at startup | `nvmet_tcp_tls_handshake`, `nvmet_tcp_try_peek_pdu` | issue #6: TLS 1.3 PSK on NVMe/TCP (`T/tls/`), both port modes; `testing/run_tls.sh` compares it with nvmet |
 | No in-band authentication | `nvmet_execute_auth_send/receive` | issues #3 and #4: DH-HMAC-CHAP on the admin queue; `testing/run_dhchap.sh` |
 | No secure concatenation: a host needed a TLS PSK besides its DH-HMAC-CHAP secret (gap 1, the last part of auth and TLS) | `nvmet_auth_negotiate`, `nvmet_auth_insert_psk` | issue #7: `nvme connect --concat`, the PSK derived from the exchange and kept in the target's memory for one hour (`N/auth_exec.rs`, `N/concat.rs`); `testing/run_tls.sh` compares it with nvmet |
+| No ANA: a host with two paths got no failover or preferred-path signal (gap 2) | `nvmet_check_ana_state`, `nvmet_port_send_ana_event` | issues #60 to #62: the ANA log, groups and states from the file, `SET_ANA_STATE` and the change AEN; `tests/ana.rs`, `testing/run_ana.sh` compares it with nvmet |
 | Host ACL only a flag check | `nvmet_host_allowed` | `f4793da`: `Subsystem::admits`, deny unless listed |
 | Queue-depth overrun terminated the connection | nvmet *also* drops the connection when `nvmet_tcp_get_cmd` runs dry | `4a652e5`: TCP parks recv until a tag frees. RDMA parks up to the slot count, then drops |
 

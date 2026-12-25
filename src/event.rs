@@ -14,4 +14,7 @@ pub enum CtrlEvent {
         /// NQN of the edited subsystem.
         subsys: Arc<str>,
     },
+    /// The ANA state of a group changed on the port. The I/O controllers of
+    /// all its subsystems are notified, as in kernel nvmet.
+    AnaChanged,
 }

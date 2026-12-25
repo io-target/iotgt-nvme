@@ -102,3 +102,6 @@ pub const INLINE_DATA_SIZE: u32 = 16 * 1024;
 
 /// AEC bit: namespace-attribute-changed notices.
 pub const AEN_CFG_NS_ATTR: u32 = 1 << 8;
+
+/// AEC bit: ANA change notices.
+pub const AEN_CFG_ANA_CHANGE: u32 = 1 << 11;
