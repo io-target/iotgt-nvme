@@ -218,6 +218,35 @@ mod tests {
     }
 
     #[test]
+    fn a_state_change_is_logged_and_lists_the_group() {
+        let cfg = single_memory("nqn.a", 1);
+        let port = build_port(&cfg, cfg.listen, TransportType::Tcp).unwrap();
+        let ops = ctl_ops(&Arc::new(port), Box::new(|_| {}), &[]);
+        let run = |op: &str, request| logged(|| drop(ops.handle(op, request)));
+        let set = |grpid: u32| {
+            let request = json!({ "op": "SET_ANA_STATE", "grpid": grpid, "state": "change" });
+            run("SET_ANA_STATE", request)
+        };
+        assert_eq!(set(33), "", "refused");
+        let log = set(6);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("ANA state changed ana_grpid=6 state=change"),
+            "{log}"
+        );
+        // Listed now: no warning that it is served as inaccessible.
+        let add = json!({
+            "op": "ADD_NAMESPACE", "nsid": 2, "ana_grpid": 6,
+            "backend": { "type": "memory", "size_mb": 1 },
+        });
+        let log = run("ADD_NAMESPACE", add);
+        assert!(
+            log.contains("namespace added") && !log.contains("WARN"),
+            "{log}"
+        );
+    }
+
+    #[test]
     fn a_config_built_in_code_is_checked() {
         for grpid in [0, 33] {
             let mut cfg = single_memory("nqn.a", 1);

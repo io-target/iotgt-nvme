@@ -470,11 +470,11 @@ fn copy_window(page: &mut [u8], log: &[u8], offset: u64) -> bool {
 /// ANA log of a controller of `subsys`: the groups that the port lists and
 /// those of the subsystem's namespaces.
 fn build_ana_log<B: Backend>(port: &PortConfig<B>, subsys: &Subsystem<B>, rgo: bool) -> Vec<u8> {
+    let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
     let mut nsids: BTreeMap<u32, Vec<u32>> = (1..=ana::MAX_GROUPS)
         .filter(|grpid| port.ana.listed(*grpid))
         .map(|grpid| (grpid, Vec::new()))
         .collect();
-    let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
     for ns in subsys.snapshot().values() {
         nsids.entry(ns.anagrpid).or_default().push(ns.nsid);
     }

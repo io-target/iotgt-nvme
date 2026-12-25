@@ -272,6 +272,13 @@ Settled with step 3 (issue #61):
 | Counters of a refused command | `errors` only, as for an unknown namespace |
 | Where the warning about an unlisted group is logged | in the process of each port, at start and at `ADD_NAMESPACE` |
 
+Settled with step 4 (issue #62):
+
+| Topic | What iotgt does |
+|---|---|
+| `SET_ANA_STATE` to the state the group already has | a change like any other, as in nvmet, which does not compare |
+| `SET_ANA_STATE` on a group the port does not list | the group is listed from then on: it is in the log also without a namespace, as after nvmet's `mkdir` of the group |
+
 ## 7. Decisions (requirements)
 
 These were open questions with a recommendation each. The maintainer

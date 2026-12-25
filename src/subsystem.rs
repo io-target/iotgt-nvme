@@ -309,8 +309,9 @@ impl TlsMode {
 pub struct AnaStates {
     /// Indexed by group id.
     states: [AtomicU8; ana::MAX_GROUPS as usize + 1],
-    /// Bit `n`: the port lists group `n`. Never changes.
-    listed: u64,
+    /// Bit `n`: the port lists group `n`, from the start or since
+    /// [`set`](Self::set) named it.
+    listed: AtomicU64,
 }
 
 const _: () = assert!(size_of::<AnaStates>() == 64);
@@ -330,7 +331,7 @@ impl AnaStates {
                     state
                 })
             }),
-            listed,
+            listed: AtomicU64::new(listed),
         }
     }
 
@@ -339,9 +340,17 @@ impl AnaStates {
         self.states[grpid as usize].load(Ordering::Relaxed)
     }
 
+    /// Change the state of group `grpid`, which [`ana::check_grpid`] has
+    /// accepted, and list the group. The caller holds
+    /// [`PortConfig::ana_chgcnt`] and raises it.
+    pub fn set(&self, grpid: u32, state: u8) {
+        self.states[grpid as usize].store(state, Ordering::Relaxed);
+        self.listed.fetch_or(1 << grpid, Ordering::Relaxed);
+    }
+
     /// Whether the port lists group `grpid`.
     pub fn listed(&self, grpid: u32) -> bool {
-        self.listed >> grpid & 1 != 0
+        self.listed.load(Ordering::Relaxed) >> grpid & 1 != 0
     }
 }
 
@@ -394,9 +403,9 @@ pub struct PortConfig<B> {
     /// Connect that follows, withdrawn
     /// when `hosts` gets another key for the host.
     pub generated_psks: Arc<crate::concat::GeneratedPsks>,
-    /// Change count of the ANA log. A namespace op holds the lock over the
-    /// change of the table and the count, and a log read over both reads,
-    /// so no log has the new namespaces with the old count. Taken before a
+    /// Change count of the ANA log. A namespace op or a state change holds
+    /// the lock over the change and the count, and a log read over all it
+    /// reads, so no log has the change with the old count. Taken before a
     /// subsystem's table lock, and never on an IO thread.
     pub ana_chgcnt: Mutex<u64>,
     /// ANA state of each group on this port.
