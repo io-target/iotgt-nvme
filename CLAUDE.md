@@ -105,7 +105,8 @@ Knobs: `IOTGT_BACKEND=memory|null|file`, `IOTGT_ENABLE_KILL=1`
 (advertised IO MAXCMD ceiling; set below the host's depth, e.g. 64, to
 see the guest kernel clamp to N). The harness
 binds port **14420**, not 4420 — 4420 is often owned by other targets on
-a dev box (with the target in the guest, nothing binds on the host). The
+a dev box. With the target in the guest nothing binds on the host; with
+`IOTGT_TARGET=host` a free port is picked, unless `IOTGT_PORT` names one. The
 target's log is `testing/vmtest/data/iotgt-interop.log`, or under `target/`
 with `IOTGT_TARGET=host`. Host↔guest signalling goes through the 9p marker
 directory, not env vars.

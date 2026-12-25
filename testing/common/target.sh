@@ -173,6 +173,14 @@ target_mode() {
     esac
 }
 
+# target_free_port: print a TCP port that nothing on this machine uses, for a
+# server on the host, where other runs may have theirs. It is not reserved:
+# if another process takes it before the server binds it, or while the
+# watcher restarts the server, the server ends with "Address already in use".
+target_free_port() {
+    python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'
+}
+
 # target_wanted TEST: the guest test uses the launcher's server. It says so
 # with a header line, `# vmtest-target: runner`. A test without it starts
 # its own server, or needs none: in the guest it gets no server from the

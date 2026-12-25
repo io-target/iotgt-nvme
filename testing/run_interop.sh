@@ -42,8 +42,8 @@ else
         exit 2
     }
 fi
-# Dedicated port: 4420 is the canonical NVMe port and may be owned by
-# other targets on a dev box (kernel nvmet, etc.).
+# Not 4420, the canonical NVMe port. With the server on the host and no
+# IOTGT_PORT, a free port is picked below: other runs may be there too.
 TARGET_BIN="$TOP/target/release/iotgt-nvme"
 TARGET_PORT="${IOTGT_PORT:-14420}"
 if [ "$MODE" = host ]; then
@@ -94,6 +94,7 @@ trap 'exit 129' INT TERM
 mkdir -p "$MARKER_DIR"
 rm -f "$MARKER_DIR/iotgt_want_ns2" "$MARKER_DIR/iotgt_want_kill" \
     "$MARKER_DIR/iotgt_kill_enabled" "$MARKER_DIR/iotgt_soak_only"
+[ "$MODE" != host ] || [ -n "${IOTGT_PORT:-}" ] || TARGET_PORT="$(target_free_port)"
 # Tell the guest which port we serve on (env does not cross into the VM).
 echo "$TARGET_PORT" > "$MARKER_DIR/iotgt_port"
 # Publish this checkout to the guest test wrappers (same 9p marker

@@ -141,7 +141,7 @@ Every setting has a default and can be overridden per run:
 | `VMTEST_MASK=0` | stop hiding `$HOME/.ssh` from the guest |
 | `IOTGT_TARGET` | `guest` (default) or `host`: where `run_interop.sh` and `run_vmtest.sh` run the server |
 | `IOTGT_BACKEND`, `IOTGT_FILE_MB` | the server's backend: `memory` (default), `null`, or `file` of that many MiB (256) |
-| `IOTGT_PORT`, `IOTGT_IO_THREADS` | its port (14420) and IO threads (2) |
+| `IOTGT_PORT`, `IOTGT_IO_THREADS` | its port (14420 in the guest, a free one on the host) and IO threads (2) |
 | `IOTGT_SEND_ZC=1`, `IOTGT_IO_QUEUE_SIZE`, `IOTGT_RECV_BUF_MB` | `--send-zc`, `--io-queue-size`, `--recv-buf-mb` |
 | `IOTGT_ENABLE_KILL=1` | add the kill/restart stage (M8) |
 | `IOTGT_SOAK_ONLY=N` | `run_interop.sh`: only N reconnects, then fail if the server's RSS is over 32 MB |
