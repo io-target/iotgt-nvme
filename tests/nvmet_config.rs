@@ -443,7 +443,8 @@ fn nvmetcli_config_end_to_end() {
           ],
           "subsystems": [
             {{ "allowed_hosts": [ "{HOSTNQN}" ],
-               "attr": {{ "allow_any_host": "0", "serial": "SN1234" }},
+               "attr": {{ "allow_any_host": "0", "serial": "SN1234",
+                          "cntlid_min": "100", "cntlid_max": "199" }},
                "namespaces": [
                  {{ "device": {{ "path": "{}", "uuid": "{UUID}" }},
                     "enable": 1, "nsid": 1 }}
@@ -467,6 +468,7 @@ fn nvmetcli_config_end_to_end() {
     // The file's ACL admits this hostnqn (allow_any_host is off).
     let mut admin = Client::handshake(addr, false, false);
     let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    assert!((100..=199).contains(&cntlid), "cntlid {cntlid}");
     admin.enable_controller(2);
 
     // Identity flows from the file: serial, then the namespace UUID in

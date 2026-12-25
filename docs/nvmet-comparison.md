@@ -239,7 +239,7 @@ backstop against missed wakeups (`reactor.rs`).
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
 | NSID limit | `NVMET_MAX_NAMESPACES` = 1024 limits only the number of namespaces (`nvmet_ns_alloc`); any NSID but 0 and 0xFFFFFFFF is accepted | an NSID above 1024 (`subsystem::MAX_NSID`) is refused, for an enabled namespace in the file and by `ADD_NAMESPACE`: stricter, so that no NSID is above the NN a host is told |
 | Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
-| Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
+| Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI tuning are accepted and ignored |
 | Port `treq` and `tsas` | configfs attributes (`nvmet_addr_treq_store`, `nvmet_addr_tsas_store`). `tsas` = `tls1.3` makes a TLS port and turns `treq` "not specified" into "required"; `treq` = `not required` then lets plaintext in too. A value it does not know is rejected (`-EINVAL`) and the port keeps what it had | the same three modes from the same two values, read from the file in any order (`Addr::tls_mode`). A value nvmet would not write stops the target at startup: a security setting that cannot be read is not taken as "nothing asked" |
 | `treq` = `required` without TLS | accepted on any port: without `tsas` = `tls1.3` the port serves plaintext and only its discovery entries say "required". Also on RDMA | refused at startup, on a TCP port without `tsas` = `tls1.3` and on every RDMA port: serving such a port in plaintext would be a silent downgrade |
 | A TLS port that cannot do TLS | `tsas` = `tls1.3` is rejected without `CONFIG_NVME_TARGET_TCP_TLS` or the `.nvme` keyring. Without a running `tlshd` the port is enabled and every handshake fails | refused at startup, with what to fix: a build without the `tls` feature, no kernel TLS (the `tls` module), no `psk` key type (the `nvme-keyring` module), or a keyring that cannot be found or searched. With several ports the whole target is refused, before any port serves. No daemon is needed |
@@ -281,7 +281,7 @@ target stores the links between them. (§3 covers the Connect flow.)
 | Hosts | `nvmet_host` objects symlinked into `allowed_hosts` | plain strings in `allowed_hosts` |
 | Subsystem | config object with a `ctrls` list | immutable identity (NQN, serial, model, ACL) around one mutable part: the versioned namespace table |
 | Controller | one kref-counted `nvmet_ctrl` | three pieces split by which thread sees them (diagram) |
-| cntlid | `ida_alloc_range(cntlid_min, cntlid_max)` per subsystem | a disjoint slice per port process, so two paths to one subsystem never share a cntlid (Linux hosts reject duplicates: `nvme_validate_cntlid`) |
+| cntlid | `ida_alloc_range(cntlid_min, cntlid_max)` per subsystem | a disjoint slice per port process, cut from the overlap of the exported subsystems' `cntlid_min`..`cntlid_max` over all TCP and RDMA ports of the file, so two paths to one subsystem never share a cntlid (Linux hosts reject duplicates: `nvme_validate_cntlid`) |
 | Discovery | real subsystem object `nvmet_disc_subsys` | a flag plus `Option<Arc<Subsystem>>` in `AdminState` |
 
 ```text

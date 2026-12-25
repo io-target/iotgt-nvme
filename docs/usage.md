@@ -88,7 +88,7 @@ vs module parameters).
 
 | Key | Meaning |
 |-----|---------|
-| `ports[].addr` | only ports whose `trtype` matches the binary (`tcp` / `rdma`) are used; `traddr` + `trsvcid` = listen address |
+| `ports[].addr` | only ports whose `trtype` matches `--transport` (`tcp` / `rdma`) are served; `traddr` + `trsvcid` = listen address |
 | `ports[].addr.treq`, `ports[].addr.tsas` | what the port accepts; see [Port security](#port-security) |
 | `ports[].portid` | unique per fabric |
 | `ports[].subsystems` | exported NQNs; each must be defined |
@@ -96,13 +96,14 @@ vs module parameters).
 | `hosts[].dhchap` | DH-HMAC-CHAP settings for a host: `key`, `ctrl_key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
 | `subsystems[].attr.model` | parsed but not used: hosts always see `iotgt` |
+| `subsystems[].attr.cntlid_min`, `cntlid_max` | controller IDs that iotgt may give out, 1 to 65535; default 1 and 65519, and a larger `cntlid_max` counts as 65519. See [Several ports](#several-ports) |
 | `namespaces[].nsid` | 1..=1024. nvmet also takes a higher one; iotgt refuses a file that enables one |
 | `namespaces[].device.path` | required: file or block device |
 | `namespaces[].device.uuid` | fixes the host-visible UUID (else derived from NQN + nsid) |
 | `namespaces[].enable` | `0` hides the namespace (default `1`) |
 
 Ignored, like nvmetcli's error-skipping restore: `hosts` (except
-DH-HMAC-CHAP settings), `param.*`, ANA groups, referrals, PI / cntlid
+DH-HMAC-CHAP settings), `param.*`, ANA groups, referrals, PI
 tuning, `nguid`. Config namespaces are always device-backed (as in the
 kernel); for `memory` / `null` use `--backend` or `ADD_NAMESPACE`.
 
@@ -199,14 +200,44 @@ the controller to authenticate itself: `nvme connect
   at run time with `SET_HOST_DHCHAP`.
 - nvmetcli 0.8 does not save these fields: write them by hand.
 
-**Several ports = one process per port.** The parent keeps the lowest
+### Several ports
+
+Each port is served by its own process. The parent keeps the lowest
 `portid` and the given socket path. It forks one child per extra port;
 each child uses socket `<path>.port<id>` and dies with the parent.
 Engine flags apply to all. A subsystem on two ports is two independent
 instances, so a runtime `ctl` change (a namespace, or
 `SET_HOST_DHCHAP`) affects one port only.
-Each process gets a disjoint cntlid range, so a multipath host never
-sees a duplicate cntlid.
+
+A multipath host refuses a second path to a subsystem if its controller
+ID (cntlid) is already in use. So iotgt takes the cntlid range that all
+exported subsystems have in common (`attr.cntlid_min` to
+`attr.cntlid_max`), and cuts it into one slice for each `tcp` and `rdma`
+port of the file, in `portid` order. A file with ports of both transports
+is served by two starts, `--transport tcp` and `--transport rdma`, and
+their slices are disjoint too. Restart both after a change of the ports or
+of a cntlid range: each reads the file when it starts.
+
+All controllers of a port share its slice, those of every subsystem and
+of discovery. When no cntlid is free, the port refuses further
+controllers, so give a range room for all hosts.
+
+**Compatibility:** a file made for nvmet can be refused at startup. nvmet
+allocates per subsystem; iotgt needs one common range with at least
+one cntlid per port. A value that is not a number from 1 to 65535 is
+refused too.
+
+**Two targets, one subsystem.** Separate targets do not know of each
+other, so give each file its own range, and the same subsystem NQN and
+namespace `uuid`:
+
+| | Target 1 | Target 2 |
+|---|---|---|
+| `attr.cntlid_min` | `"1"` | `"101"` |
+| `attr.cntlid_max` | `"100"` | `"200"` |
+
+Nothing checks the two files against each other, and both targets must
+reach the same storage.
 
 ## TLS on NVMe/TCP
 
