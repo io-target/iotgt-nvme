@@ -96,6 +96,14 @@ iotgt_fio_verify() {
             vt_die "multipath on but no nvmeXcYnZ path gendisk — CMIC not honored"
         }
         vt_log "multipath path gendisk(s): $(echo $paths | tr '\n' ' ')"
+        # The host shows this only when it uses the target's ANA log.
+        local p state
+        for p in $paths; do
+            state=$(cat "/sys/block/$p/ana_state" 2>/dev/null || echo "none")
+            [ "$state" = optimized ] ||
+                vt_die "path $p: ana_state '$state', want optimized"
+        done
+        vt_log "ana_state: optimized on every path"
     else
         vt_log "kernel without CONFIG_NVME_MULTIPATH; no nvmeXcYnZ path to check"
     fi

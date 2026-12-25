@@ -1,8 +1,8 @@
 //! iotgt advertises NVMe multi-path capability like kernel nvmet — CMIC
 //! multi-controller (Identify Controller) and NMIC shared (Identify
 //! Namespace) — so the host's multipath layer builds a namespace head
-//! plus a per-controller path device (`/dev/nvmeXcYnZ`). ANA is *not*
-//! advertised.
+//! plus a per-controller path device (`/dev/nvmeXcYnZ`), and ANA, with
+//! every namespace in group 1.
 
 mod common;
 
@@ -32,8 +32,7 @@ fn advertises_multipath_caps() {
         cmic::MULTI_CTRL,
         "CMIC must advertise multi-controller so the host enables multipath"
     );
-    // ANA (CMIC bit 3) must stay clear.
-    assert_eq!(ctrl.cmic & (1 << 3), 0, "ANA must not be advertised");
+    assert_eq!(ctrl.cmic & cmic::ANA, cmic::ANA, "CMIC must advertise ANA");
 
     let ns = admin.identify(spec::cns::NAMESPACE, 1, 4);
     let ns = IdentifyNamespace::read_from_bytes(&ns).expect("identify namespace 4096 bytes");
@@ -42,4 +41,5 @@ fn advertises_multipath_caps() {
         nmic::SHARED,
         "NMIC must mark the namespace shared across controllers"
     );
+    assert_eq!(ns.anagrpid.get(), 1, "ANA group");
 }

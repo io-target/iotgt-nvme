@@ -20,7 +20,7 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 2 | No ANA | multipath works, but no failover or preferred-path signalling | M | open |
+| 2 | ANA: one group, always optimized | multipath works, but no failover or preferred-path signalling | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
 | 5 | Static discovery and control plane | no live re-export, no discovery-change AEN | M | open |
@@ -67,9 +67,10 @@ does not repeat that.
   (optimized / non-optimized / inaccessible / persistent-loss / change),
   `NVME_LOG_ANA`, ANA-change AEN, `nvmet_check_ana_state` on the IO path,
   CMIC includes ANA.
-- **iotgt:** CMIC ANA bit clear, `anagrpid = 0`, no ANA log
-  (`N/admin.rs`). The nvmetcli parser drops `ana_groups`. Every path is
-  "optimized" forever.
+- **iotgt:** CMIC includes ANA and the ANA log is served (`N/ana.rs`,
+  `N/admin.rs`), but every namespace is in group 1 and every path is
+  "optimized" forever: no other group, no ANA-change AEN, no check on the
+  IO path. The nvmetcli parser drops `ana_groups`.
 - **Plan:** [`design/ana.md`](design/ana.md).
 
 ### 3. Controller error handling and lifecycle
@@ -95,9 +96,9 @@ does not repeat that.
 |---|---|---|
 | Identify CNS | 00, 01, 02, 03, 05, 06, 07, 08, 19h | 00, 01, 02, 03 |
 | NS descriptors | UUID, NGUID, CSI | UUID only |
-| Log pages | SUPPORTED, ERROR, SMART (`part_stat`), FW_SLOT, CHANGED_NS, CMD_EFFECTS, ENDURANCE_GROUP, ANA, FEATURES, RMI, RESERVATION, DISC | CHANGED_NS (sentinel only), DISC, and zero-filled ERROR / SMART / FW_SLOT |
+| Log pages | SUPPORTED, ERROR, SMART (`part_stat`), FW_SLOT, CHANGED_NS, CMD_EFFECTS, ENDURANCE_GROUP, ANA, FEATURES, RMI, RESERVATION, DISC | CHANGED_NS (sentinel only), ANA, DISC, and zero-filled ERROR / SMART / FW_SLOT |
 | RAE | honoured (`nvmet_clear_aen_bit`) | ignored |
-| LPO | discovery log only | same |
+| LPO | discovery log only | discovery and ANA log |
 | Get Features | ASYNC_EVENT, VOLATILE_WC, NUM_QUEUES, KATO, HOST_ID, WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC, VOLATILE_WC |
 | Set Features | NUM_QUEUES, KATO, ASYNC_EVENT, HOST_ID (PCI only; fabrics → `CMD_SEQ_ERROR`), WRITE_PROTECT, RESV_MASK | NUM_QUEUES, KATO, AEC; HOST_ID accepted as a no-op |
 | Size revalidate | `nvmet_ns_revalidate` → changed-NS AEN | none |

@@ -25,9 +25,10 @@ it, and how to test it.
 - **Decided 2026-12-25:** the maintainer accepted every recommendation
   of §6.3 and §7. Two defects found on the way are fixed on `main`
   since the trees were read (issue #39, issue #40), and step 1 of §8 is
-  done (issue #58); the rows that named them say so. In section 5, the rows "Log pages" and "Namespace model"
-  give the line numbers of `main` at `c56a335`; all others are those of
-  `c2d5485`.
+  done (issue #58); the rows that named them say so. Step 2 is done too
+  (issue #60): section 5 shows the state before it. There, the rows
+  "Log pages" and "Namespace model" give the line numbers of `main` at
+  `c56a335`; all others are those of `c2d5485`.
 
 ## 1. The question
 
@@ -363,6 +364,7 @@ Linux (ESXi, Windows, the SPDK initiator); dm-multipath.
 | Change | Who notices |
 |---|---|
 | Every NVM controller advertises ANA; a Linux host reads the log at connect | all hosts. With one path and group 1 optimized nothing else changes. A host that stays connected over an upgrade uses ANA only after it has disconnected all controllers of the subsystem (§4) |
+| The way back: a Linux host keeps CMIC from the first controller of the subsystem (§4), so it still asks a build without ANA for the log, gets Invalid Log Page with DNR, and removes the controller *(inferred)* | whoever restarts a target with an older build, or serves one NQN from an old and a new build. Disconnect all controllers of the subsystem first |
 | VS stays 1.3.0, while ANA came with NVMe 1.4 *(from memory, the spec was not read)* | Linux does not check; a strict host may. Raising VS is gap 4 |
 | `ana_groups` and `ana_grpid` in a file take effect | a file saved from nvmet with a group left `inaccessible` now refuses IO on that port, as on nvmet |
 | NN is 1024; NSID > 1024 refused | a file or script that uses a higher NSID, also a file that nvmet accepts |

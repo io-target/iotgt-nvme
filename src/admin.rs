@@ -24,6 +24,9 @@ use iotgt::engine::backend::{Backend, Topology};
 /// `NVMET_KAS` = 10, i.e. 1 second.)
 const KAS_UNITS: u16 = 100;
 
+/// The ANA group of every namespace.
+const ANA_GROUP: u32 = 1;
+
 fn ascii_pad(dst: &mut [u8], src: &str) {
     dst.fill(b' ');
     let n = src.len().min(dst.len());
@@ -184,10 +187,14 @@ fn build_id_ctrl<B: Backend>(
     if !discovery {
         // Advertise multi-controller capability so the host's NVMe-multipath
         // layer builds a namespace head plus a per-controller path device
-        // (/dev/nvmeXcYnZ), as it does for kernel nvmet. Discovery
-        // controllers have no namespaces, so (like nvmet) they advertise no
-        // CMIC.
-        id.cmic = cmic::MULTI_CTRL;
+        // (/dev/nvmeXcYnZ), as it does for kernel nvmet, and ANA, whose log
+        // tells it the state of each path. Discovery controllers have no
+        // namespaces, so (like nvmet) they advertise neither.
+        id.cmic = cmic::MULTI_CTRL | cmic::ANA;
+        id.anacap = ana::ANACAP;
+        id.anatt = ana::ANATT;
+        id.anagrpmax.set(ana::MAX_GROUPS);
+        id.nanagrpid.set(ana::MAX_GROUPS);
     }
     id.kas.set(KAS_UNITS);
     // TBKAS: IO traffic keeps the controller alive, so a busy host stops
@@ -310,7 +317,7 @@ fn build_id_ns<B: Backend>(backend: &B) -> Box<IdentifyNamespace> {
     id.dlfeat = 0x01; // deallocated blocks read zeroes
     id.lbaf[0].lbads = backend.block_shift();
     id.lbaf[0].ms.set(0);
-    id.anagrpid.set(0);
+    id.anagrpid.set(ANA_GROUP);
     // Block devices: forward the IO topology beneath the LBA so a 512e
     // drive's 4 KiB physical block reaches the host's queue limits.
     let limits = ns_limits(backend.topology(), backend.block_shift());
@@ -457,8 +464,8 @@ fn copy_window(page: &mut [u8], log: &[u8], offset: u64) -> bool {
     true
 }
 
-/// ANA log of a controller of `subsys`: all its namespaces are in group 1,
-/// which is optimized.
+/// ANA log of a controller of `subsys`: all its namespaces are in
+/// [`ANA_GROUP`], which is optimized.
 fn build_ana_log<B: Backend>(port: &PortConfig<B>, subsys: &Subsystem<B>, rgo: bool) -> Vec<u8> {
     let (chgcnt, table) = {
         let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
@@ -466,7 +473,7 @@ fn build_ana_log<B: Backend>(port: &PortConfig<B>, subsys: &Subsystem<B>, rgo: b
     };
     let nsids: Vec<u32> = table.keys().copied().collect();
     let groups = [ana::Group {
-        grpid: 1,
+        grpid: ANA_GROUP,
         state: ana::state::OPTIMIZED,
         nsids: &nsids,
     }];
@@ -530,7 +537,7 @@ fn build_discovery_log<B: Backend>(port: &PortConfig<B>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{build_discovery_log, build_id_ctrl, ns_limits};
-    use crate::identify::{ctratt, nsfeat};
+    use crate::identify::{cmic, ctratt, nsfeat};
     use crate::registry::Registry;
     use crate::subsystem::{TlsMode, TransportType};
     use crate::testutil::{admin_ctx, exporting_port};
@@ -592,6 +599,28 @@ mod tests {
             admin.discovery.set(true);
             let id = build_id_ctrl(&ctx, admin);
             assert_eq!(id.ctratt.get() & ctratt::TBKAS, 0, "{trtype:?} discovery");
+        }
+    }
+
+    /// As in nvmet, ANA is for controllers with namespaces only.
+    #[test]
+    fn ana_advertised_on_every_transport_but_not_by_discovery() {
+        let registry = Registry::new(1, 0xffef);
+        for trtype in [TransportType::Tcp, TransportType::Rdma] {
+            let ctx = admin_ctx(&registry, trtype);
+            let admin = ctx.admin().expect("admin");
+            for (discovery, want) in [(false, (0x08, 0x1F, 10, 32, 32)), (true, (0, 0, 0, 0, 0))] {
+                admin.discovery.set(discovery);
+                let id = build_id_ctrl(&ctx, admin);
+                let got = (
+                    id.cmic & cmic::ANA,
+                    id.anacap,
+                    id.anatt,
+                    id.anagrpmax.get(),
+                    id.nanagrpid.get(),
+                );
+                assert_eq!(got, want, "{trtype:?}, discovery {discovery}");
+            }
         }
     }
 
