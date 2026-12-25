@@ -285,4 +285,5 @@ fn connect_invalid_param_result_matches_nvmet() {
 
     assert_eq!(connect_invalid_param_result(true, 256), 0x0001_0100); // subsysnqn
     assert_eq!(connect_invalid_param_result(true, 16), 0x0001_0010); // cntlid
+    assert_eq!(connect_invalid_param_result(false, 42), 0x0000_002A); // qid
 }

@@ -8,7 +8,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use common::{Client, NQN, connect_sqe, pattern, rw_sqe};
+use common::{Client, HOSTNQN, NQN, connect_sqe, pattern, rw_sqe};
+use iotgt_nvme::fabrics::DISCOVERY_NQN;
 use iotgt_nvme::pdu::{self, PduDecoder, PduKind};
 use iotgt_nvme::{digest, spec, status};
 use zerocopy::IntoBytes;
@@ -453,6 +454,54 @@ fn second_connect_on_admin_queue_rejected() {
     admin.enable_controller(0x56);
     let id = admin.identify(spec::cns::CONTROLLER, 0, 0x57);
     assert_eq!(id.len(), 4096);
+}
+
+#[test]
+fn refused_io_connect_points_to_the_field_at_fault() {
+    // Result DW0 of the refusal, with the values nvmet sends: the host
+    // logs the field it points to. A duplicate qid is ours alone: nvmet
+    // refuses that with another status and leaves DW0 at 0.
+    const QID: u32 = 0x0000_002A;
+    const CNTLID: u32 = 0x0001_0010;
+    const SUBSYSNQN: u32 = 0x0001_0100;
+
+    let addr = start_target(); // one IO queue granted
+    let mut admin = Client::handshake(addr, false, false);
+    let good = admin.connect(0, 32, 0xFFFF, 1);
+    let mut io = Client::handshake(addr, false, false);
+    io.connect(1, 32, good, 1);
+
+    let bad = good + 1;
+    let other_host = "nqn.2014-08.org.nvmexpress:uuid:someone-else";
+    for (what, qid, cntlid, nqn, host, field) in [
+        ("qid above the granted count", 1000, good, NQN, HOSTNQN, QID),
+        ("qid in use", 1, good, NQN, HOSTNQN, QID),
+        ("unknown cntlid", 1, bad, NQN, HOSTNQN, CNTLID),
+        ("another host", 1, good, NQN, other_host, CNTLID),
+        (
+            "not the controller's",
+            1,
+            good,
+            DISCOVERY_NQN,
+            HOSTNQN,
+            CNTLID,
+        ),
+        ("no such subsystem", 1, good, "nqn.none", HOSTNQN, SUBSYSNQN),
+        ("nor cntlid", 1, bad, "nqn.none", HOSTNQN, SUBSYSNQN),
+    ] {
+        let mut io = Client::handshake(addr, false, false);
+        let (sqe, mut data) = connect_sqe(qid, 32, cntlid, 1);
+        data.subsysnqn = [0; 256];
+        data.subsysnqn[..nqn.len()].copy_from_slice(nqn.as_bytes());
+        data.hostnqn = [0; 256];
+        data.hostnqn[..host.len()].copy_from_slice(host.as_bytes());
+        io.send_capsule(&sqe, data.as_bytes());
+        let cqe = io.recv_response();
+        let refused = status::CONNECT_INVALID_PARAM | status::DNR;
+        assert_eq!(cqe.status.get() >> 1, refused, "{what}");
+        let result = cqe.result.get();
+        assert_eq!(result, field, "{what}: {result:#010x}, not {field:#010x}");
+    }
 }
 
 #[test]

@@ -263,8 +263,20 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                 }
                 Err(err) => {
                     warn!(cntlid, qid = ctx.queue.qid(), ?err, "io connect rejected");
+                    // As nvmet: the qid, subsysnqn if this port has no such
+                    // subsystem, else cntlid. nvmet refuses QueueExists with
+                    // another status and has no TlsMismatch.
+                    let (in_data, offset) = match err {
+                        IoConnectError::InvalidQid | IoConnectError::QueueExists => (false, 42),
+                        _ if subsysnqn != fabrics::DISCOVERY_NQN
+                            && ctx.port.subsystem(subsysnqn).is_none() =>
+                        {
+                            (true, 256)
+                        }
+                        _ => (true, 16),
+                    };
                     Outcome::status(ctx.cqe(
-                        status::connect_invalid_param_result(true, 16),
+                        status::connect_invalid_param_result(in_data, offset),
                         cid,
                         status::CONNECT_INVALID_PARAM | status::DNR,
                     ))
