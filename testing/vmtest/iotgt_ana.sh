@@ -13,7 +13,8 @@
 #
 # Arguments, if any, are case names: only those cases run, on both transports;
 # the result line then names them. Cases r6 (slow) and s4 (reloads the NVMe
-# modules) run only when named.
+# modules) run only when named, and so does fixture, which
+# testing/capture-ana-fixtures.sh starts.
 #
 # The namespaces are loop devices over tmpfs files: the guest root has no
 # O_DIRECT.
@@ -21,6 +22,7 @@ set -euo pipefail
 
 . "$(dirname "$0")/../common/root.sh"
 TESTING="$(iotgt_testing)"
+FIXTURES="$(iotgt_top)/tests/fixtures/ana"
 
 RESULT="${VMTEST_DATA_DIR:-/tmp}/ana_result.txt"
 : > "$RESULT"
@@ -33,7 +35,7 @@ CFG=/sys/kernel/config/nvmet
 SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
 DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5)
-NAMED_CASES=(r6 s4)
+NAMED_CASES=(r6 fixture s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
 FIO_OUT="$WORK/fio.out"
@@ -390,6 +392,58 @@ case_r6() {
 	window B
 	host_state A optimized
 	fio_ok
+}
+# The fixtures of the ANA log builder's unit test, written by
+# testing/capture-ana-fixtures.sh to tests/fixtures/ana/. `#` lines are
+# comments, the others `key value`:
+#   group <id> <state> <nsid>...   one per group, ascending: the input
+#   log <hex>                      the whole log up to its last descriptor
+#   log_rgo <hex>                  the same with RGO (LSP bit 0) set
+# Change counts are as captured (header bytes 0-7, bytes 8-15 of every
+# descriptor); a test has to ignore them.
+#
+# capture FILE GROUP...: read the log on port A, which must hold the GROUPs
+# ("<id> <state> <nsid>...").
+capture() {
+	local out="$FIXTURES/$1" dev lsp key len want hex g
+	shift
+	dev="/dev/$(ctrl A)"
+	# The length the Linux host uses: all groups and all namespaces.
+	len=$((16 + $(id_ctrl A nanagrpid) * 32 + $(id_ctrl A mnan) * 4))
+	{
+		echo "# kernel nvmet ANA log page (LID 0Ch), captured by testing/capture-ana-fixtures.sh"
+		echo "# kernel $(uname -r), $(nvme version | head -1)"
+		printf 'group %s\n' "$@"
+	} > "$WORK/fixture"
+	for lsp in 0 1; do
+		if [ "$lsp" = 0 ]; then key=log; else key=log_rgo; fi
+		want=16
+		for g in "$@"; do
+			read -ra g <<<"$g"
+			want=$((want + 32 + (1 - lsp) * 4 * (${#g[@]} - 2)))
+		done
+		# In one command: nvme-cli reads 4 KiB at a time by default, and
+		# nvmet ignores the offset, so each piece would start at byte 0.
+		hex=$(nvme get-log "$dev" --log-id=0x0c --log-len="$len" --xfer-len=12288 \
+			--lsp="$lsp" --raw-binary |
+			od -An -v -tx1 | tr -d ' \n')
+		[ ${#hex} = $((len * 2)) ] || fail "$key: ${#hex} hex digits for $len bytes"
+		[ $((16#${hex:16:2})) = $# ] || fail "$key: ngrps is not $#"
+		echo "$key ${hex:0:want * 2}" >> "$WORK/fixture"
+	done
+	cp "$WORK/fixture" "$out"
+	log "[ana] $TR $CASE: wrote $out"
+}
+case_fixture() {
+	[ "$TR" = tcp ] || { log "[ana] $TR $CASE: the log does not depend on the transport"; return 0; }
+	[ -w "$FIXTURES" ] || fail "$FIXTURES is not writable (run testing/capture-ana-fixtures.sh)"
+	start "1" A:1:optimized
+	capture one-group.txt "1 optimized 1"
+	disconnect_all
+	nvmet_down
+	# The host adds the disk of a namespace once one of its paths is usable.
+	start "1 2 2" A:1:non-optimized A:2:inaccessible B:2:optimized
+	capture two-groups.txt "1 non-optimized 1" "2 inaccessible 2 3"
 }
 # load_modules MULTIPATH: (re)load host and target; nvme_core.multipath can
 # only be set at load time, and nvmet depends on nvme_core.
