@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
-use crate::subsystem::{Namespace, PortConfig, Subsystem, TlsMode, TransportType};
+use crate::subsystem::{Namespace, PortConfig, Subsystem, TlsMode, TransportType, check_nsid};
 use iotgt::backend::AnyBackend;
 use iotgt::control::server::{CtlOps, build_backend};
 use iotgt::harness::Route;
@@ -57,6 +57,8 @@ pub fn build_port(
     for spec in &nvme.subsystems {
         let mut namespaces = BTreeMap::new();
         for ns in &spec.namespaces {
+            // Again here: a config built in code has passed no other check.
+            check_nsid(ns.nsid).map_err(|err| io::Error::other(format!("{}: {err}", spec.nqn)))?;
             let backend =
                 build_backend(&ns.backend, nvme.recv_buf_bytes > 0).map_err(io::Error::other)?;
             // Test-only slow-disk emulation for memory namespaces.

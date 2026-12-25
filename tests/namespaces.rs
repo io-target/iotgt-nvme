@@ -145,6 +145,21 @@ fn static_multi_namespace_isolation_and_identify() {
     );
 }
 
+/// A config built in code goes through no config-file check: the target
+/// itself refuses an NSID above the limit.
+#[test]
+fn nsid_above_the_limit_does_not_start() {
+    let mut config = iotgt_nvme::config::single_memory(NQN, 8);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.proto.subsystems[0].namespaces = vec![mem(1025, 8)];
+    let err = iotgt_nvme::tcp::spawn_target(config).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("nsid 1025 is above the limit of 1024"),
+        "{err}"
+    );
+}
+
 /// NSIDs need not be contiguous: a sparse namespace set still reports the
 /// highest NSID as NN, lists only the configured NSIDs, and rejects IO to
 /// an unconfigured gap NSID that sits *below* the highest.

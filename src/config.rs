@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::registry::CNTLID_MAX;
-use crate::subsystem::{HostTable, TlsMode, TransportType};
+use crate::subsystem::{HostTable, TlsMode, TransportType, check_nsid};
 use iotgt::control::config::BackendConfig;
 
 /// The keyring TLS PSKs are read from unless `--tls-keyring` names
@@ -267,9 +267,7 @@ pub fn validate_subsystems(subsystems: &[SubsystemConfig]) -> Result<(), String>
         }
         let mut seen = std::collections::BTreeSet::new();
         for ns in &subsys.namespaces {
-            if ns.nsid == 0 || ns.nsid == u32::MAX {
-                return Err(format!("{}: nsid {} is reserved", subsys.nqn, ns.nsid));
-            }
+            check_nsid(ns.nsid).map_err(|err| format!("{}: {err}", subsys.nqn))?;
             if !seen.insert(ns.nsid) {
                 return Err(format!("{}: duplicate nsid {}", subsys.nqn, ns.nsid));
             }
@@ -317,7 +315,7 @@ mod tests {
 
     #[test]
     fn valid_subsystems_pass() {
-        validate_subsystems(&[subsystem(vec![mem(1, 64), mem(2, 64)])]).unwrap();
+        validate_subsystems(&[subsystem(vec![mem(1, 64), mem(1024, 64)])]).unwrap();
     }
 
     #[test]

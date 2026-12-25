@@ -1038,5 +1038,16 @@ mod tests {
             .unwrap_err()
             .contains("duplicate nsid")
         );
+        assert!(
+            parse(
+                &tcp_doc(
+                    r#"[ { "nqn": "nqn.a", "namespaces": [
+                       { "nsid": 1025, "device": { "path": "/dev/sda" } } ] } ]"#,
+                ),
+                TransportType::Tcp,
+            )
+            .unwrap_err()
+            .contains("nsid 1025 is above the limit of 1024")
+        );
     }
 }
