@@ -435,7 +435,7 @@ flowchart TB
 
 | Controller part | As built |
 |-----------------|----------|
-| Queues | one admin queue plus IO queues. Set Features NUM_QUEUES grants min(requested, IO threads) |
+| Queues | one admin queue plus IO queues. Set Features NUM_QUEUES grants min(requested, IO threads). An IO-queue Connect must name the subsystem and the host of the controller whose cntlid it carries, else it is refused with CONNECT_INVALID_PARAM\|DNR (`Registry::install_io_queue`) |
 | CC / CSTS | the enable → ready and shutdown state machine |
 | AER | AERL = 3 (4 outstanding). Event: Namespace Attribute Changed |
 | Liveness | one per controller, in the registry, held by every queue of the controller. Only the control and timer paths touch it; nothing runs per command |

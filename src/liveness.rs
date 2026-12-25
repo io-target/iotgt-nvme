@@ -410,7 +410,7 @@ mod tests {
     fn connected_io(registry: &Arc<Registry>, cntlid: u16) -> Rc<ConnCtx<NoBackend>> {
         let ctx = io_ctx(registry);
         let entry = registry
-            .install_io_queue(cntlid, "nqn.host", qi(1))
+            .install_io_queue(cntlid, "nqn.test", "nqn.host", qi(1))
             .expect("io queue");
         let Role::Io(io) = &ctx.role else {
             unreachable!()

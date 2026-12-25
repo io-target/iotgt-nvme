@@ -235,7 +235,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             let cntlid = data.cntlid.get();
             match ctx
                 .registry
-                .install_io_queue(cntlid, hostnqn, queue_info(ctx))
+                .install_io_queue(cntlid, subsysnqn, hostnqn, queue_info(ctx))
             {
                 Ok(entry) => {
                     io.cntlid.set(cntlid);
@@ -462,6 +462,20 @@ mod tests {
 
         let io = tls_io(&registry, cntlid, HOST);
         assert_eq!(cntlid_of(&execute(&io, &connect_sqe(0))), cntlid);
+    }
+
+    /// An IO queue joins its controller only under the NQN of the
+    /// controller's subsystem, as in nvmet (`nvmet_ctrl_find_get`).
+    #[test]
+    fn io_connect_that_names_another_subsystem_is_refused() {
+        let registry = Registry::new(1, 0xffef);
+        let (_admin, cntlid) = tls_controller(&registry);
+        let io = io_ctx_of(&registry, connect_data("nqn.other", cntlid));
+        io.set_tls_peer(tls_peer(HOST));
+        let (status, log) = connect_logged(&io);
+        assert_eq!(status, status::CONNECT_INVALID_PARAM | status::DNR);
+        assert!(log.contains("SubsystemMismatch"), "{log}");
+        assert_eq!(registry.snapshot()[0].queues.len(), 1, "no queue installed");
     }
 
     /// A generated PSK that was withdrawn between the TLS handshake and
