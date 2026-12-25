@@ -714,6 +714,7 @@ mod tests {
             subsystems: BTreeMap::new(),
             hosts: Arc::default(),
             generated_psks: Arc::default(),
+            ana_chgcnt: Default::default(),
         });
         let conn = QueueConn {
             fd: OwnedFd::from(ours),

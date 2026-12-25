@@ -137,6 +137,9 @@ fn log_pages_are_as_long_as_asked_or_refused() {
         short.dptr.length.set(max / 2);
         refused(short, status::DATA_SGL_LEN_INVALID);
     }
+    // ANA is for controllers with namespaces.
+    let sqe = log_sqe(spec::log_page::ANA, 9, 0, 1024);
+    refused(sqe, status::INVALID_LOG_PAGE);
     // An offset past the end of the log.
     let past = 1024 * (SUBSYSTEMS as u64 + 1) + 4;
     let sqe = log_sqe(spec::log_page::DISCOVERY, 8, past, 1024);

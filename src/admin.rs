@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use crate::ana;
 use crate::fabrics::{self, DiscoveryLogEntry, DiscoveryLogHeader};
 use crate::identify::{
     IdentifyController, IdentifyNamespace, SGLS_BYTE_ALIGNED, SGLS_KEYED, SGLS_SAOS, cmic, ctratt,
@@ -16,7 +17,7 @@ use zerocopy::IntoBytes;
 
 use crate::auth_exec::host_buffer_len;
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
-use crate::subsystem::{MAX_NSID, PortConfig, TlsMode, TransportType};
+use crate::subsystem::{MAX_NSID, PortConfig, Subsystem, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
@@ -183,8 +184,7 @@ fn build_id_ctrl<B: Backend>(
     if !discovery {
         // Advertise multi-controller capability so the host's NVMe-multipath
         // layer builds a namespace head plus a per-controller path device
-        // (/dev/nvmeXcYnZ), as it does for kernel nvmet. ANA (CMIC bit 3) is
-        // deliberately left clear — we serve no ANA log page. Discovery
+        // (/dev/nvmeXcYnZ), as it does for kernel nvmet. Discovery
         // controllers have no namespaces, so (like nvmet) they advertise no
         // CMIC.
         id.cmic = cmic::MULTI_CTRL;
@@ -426,6 +426,18 @@ fn get_log_page<B: Backend>(
                 page[..4].copy_from_slice(&u32::MAX.to_le_bytes());
             }
         }
+        log_page::ANA => {
+            let subsys = admin.subsys.borrow();
+            // A discovery controller has no subsystem, and no ANA.
+            let Some(subsys) = subsys.as_ref() else {
+                return refuse(status::INVALID_LOG_PAGE);
+            };
+            let rgo = sqe.cdw10.get() & ana::LSP_RGO != 0;
+            // Unlike nvmet, which ignores LPO and starts every read at byte 0.
+            if !copy_window(&mut page, &build_ana_log(&ctx.port, subsys, rgo), offset) {
+                return refuse(status::INVALID_FIELD);
+            }
+        }
         // Zero-filled pages: nothing to report yet.
         log_page::ERROR | log_page::SMART | log_page::FW_SLOT => {}
         _ => return refuse(status::INVALID_LOG_PAGE),
@@ -443,6 +455,24 @@ fn copy_window(page: &mut [u8], log: &[u8], offset: u64) -> bool {
     let n = page.len().min(rest.len());
     page[..n].copy_from_slice(&rest[..n]);
     true
+}
+
+/// ANA log of a controller of `subsys`: all its namespaces are in group 1,
+/// which is optimized.
+fn build_ana_log<B: Backend>(port: &PortConfig<B>, subsys: &Subsystem<B>, rgo: bool) -> Vec<u8> {
+    let (chgcnt, table) = {
+        let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
+        (*chgcnt, subsys.snapshot())
+    };
+    let nsids: Vec<u32> = table.keys().copied().collect();
+    let groups = [ana::Group {
+        grpid: 1,
+        state: ana::state::OPTIMIZED,
+        nsids: &nsids,
+    }];
+    let mut log = vec![0; ana::log_len(&groups, rgo)];
+    ana::write_log(&mut log, chgcnt, &groups, rgo);
+    log
 }
 
 /// Discovery log: header + one entry per NVM subsystem on this port.

@@ -1,7 +1,13 @@
 //! ANA (Asymmetric Namespace Access): the log page builder against the
-//! Linux host's parser and against logs captured from kernel nvmet.
+//! Linux host's parser and against logs captured from kernel nvmet, and
+//! Get Log Page 0Ch of a running target.
 
+mod common;
+
+use common::{Client, NQN, ctl, ctl_socket, log_sqe};
 use iotgt_nvme::ana::{self, Group, state};
+use iotgt_nvme::spec::{Sqe, log_page};
+use iotgt_nvme::status;
 use iotgt_nvme::subsystem::MAX_NSID;
 
 struct XorShift(u64);
@@ -154,4 +160,117 @@ fn log_matches_the_nvmet_fixtures() {
         }
         assert_eq!(logs, 2, "log and log_rgo");
     }
+}
+
+/// A target with namespace 1 and a control socket, and an admin queue on it.
+fn target() -> (Client, std::path::PathBuf) {
+    let socket = ctl_socket();
+    let mut config = iotgt_nvme::config::single_memory(NQN, 16);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.control_socket = Some(socket.clone());
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(2);
+    (admin, socket)
+}
+
+fn ana_sqe(offset: u64, len: u32) -> Sqe {
+    log_sqe(log_page::ANA, 3, offset, len)
+}
+
+/// The log of group 1, optimized, with `nsids`.
+fn group1(chgcnt: u64, nsids: &[u32], rgo: bool) -> Vec<u8> {
+    let group = Group {
+        grpid: 1,
+        state: state::OPTIMIZED,
+        nsids,
+    };
+    build(chgcnt, &[group], rgo)
+}
+
+/// Every namespace is in group 1, and the group is optimized. A read of the
+/// host's size has zeros after the log.
+#[test]
+fn log_page_reports_group_1_optimized() {
+    let (mut admin, socket) = target();
+    for rgo in [false, true] {
+        let mut sqe = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+        if rgo {
+            sqe.cdw10.set(sqe.cdw10.get() | 1 << 8);
+        }
+        let page = admin.get_log(&sqe);
+        let mut want = group1(0, &[1], rgo);
+        want.resize(HOST_BUF, 0);
+        assert_eq!(page, want, "rgo {rgo}");
+        let nsids = if rgo { vec![] } else { vec![1] };
+        assert_eq!(host_parse(&page), Ok(vec![(1, state::OPTIMIZED, nsids)]));
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn log_page_edge_values() {
+    let (mut admin, socket) = target();
+    let log = group1(0, &[1], false);
+    let end = log.len() as u64;
+
+    // NUMD is 0-based: 0 asks for 4 bytes.
+    assert_eq!(admin.get_log(&ana_sqe(0, 4)), log[..4]);
+    assert_eq!(admin.get_log(&ana_sqe(16, 36)), log[16..], "from LPO");
+    assert_eq!(admin.get_log(&ana_sqe(end, 64)), [0; 64], "LPO at the end");
+
+    let max = u32::try_from(iotgt_nvme::ADMIN_DATA_MAX).unwrap();
+    assert_eq!(admin.get_log(&ana_sqe(0, max)).len(), 8192);
+    let mut short = ana_sqe(0, 4096);
+    short.dptr.length.set(2048);
+    let mut long = ana_sqe(0, 4096);
+    long.dptr.length.set(8192);
+    for (what, sqe, code) in [
+        (
+            "LPO past the end",
+            ana_sqe(end + 4, 64),
+            status::INVALID_FIELD,
+        ),
+        (
+            "LPO above 32 bits",
+            ana_sqe(1 << 32, 64),
+            status::INVALID_FIELD,
+        ),
+        (
+            "NUMD above 8 KiB",
+            ana_sqe(0, max + 4),
+            status::INVALID_FIELD,
+        ),
+        // 0x0F: nvmet's status for it (`nvmet_check_transfer_len`).
+        ("SGL below NUMD", short, 0x0F),
+        ("SGL above NUMD", long, 0x0F),
+    ] {
+        admin.send_capsule(&sqe, &[]);
+        let cqe = admin.recv_response();
+        assert_eq!(cqe.status.get() >> 1, code | status::DNR, "{what}");
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn namespace_ops_show_in_the_log() {
+    let (mut admin, socket) = target();
+    let add = r#"{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":8}}"#;
+    let remove = r#"{"op":"REMOVE_NAMESPACE","nsid":2}"#;
+    // An op that is refused changes nothing.
+    for (op, ok, chgcnt, nsids) in [
+        (add, true, 1, &[1, 2][..]),
+        (add, false, 1, &[1, 2]),
+        (remove, true, 2, &[1]),
+        (remove, false, 2, &[1]),
+    ] {
+        let resp = ctl(&socket, op);
+        assert_eq!(resp["ok"], ok, "{resp}");
+        let want = group1(chgcnt, nsids, false);
+        let page = admin.get_log(&ana_sqe(0, u32::try_from(want.len()).unwrap()));
+        assert_eq!(page, want, "{op}");
+    }
+    let _ = std::fs::remove_file(&socket);
 }

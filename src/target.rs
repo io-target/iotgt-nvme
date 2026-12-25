@@ -103,6 +103,7 @@ pub fn build_port(
         subsystems,
         hosts: Arc::clone(&nvme.hosts),
         generated_psks: Arc::default(),
+        ana_chgcnt: Default::default(),
     });
     let registry = Registry::new(nvme.cntlid_range.0, nvme.cntlid_range.1);
     Ok(NvmePort {
