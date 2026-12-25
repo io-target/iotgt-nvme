@@ -56,10 +56,12 @@ target_args() {
 
 # Start one server process and record its pid in the file: the watcher's
 # restart path replaces the process, and the file is the only place the new
-# pid is recorded.
+# pid is recorded. Neither it nor the watcher keeps the locks of vmtest.sh
+# (descriptor 7) and of the launcher (9): what is left of them for a moment
+# after target_stop would refuse the next run.
 _target_start() {
     "$TARGET_BIN" --listen "0.0.0.0:$TARGET_PORT" --io-threads "${IOTGT_IO_THREADS:-2}" \
-        --control-socket "$TARGET_SOCK" "${TARGET_ARGS[@]}" >>"$TARGET_LOG" 2>&1 &
+        --control-socket "$TARGET_SOCK" "${TARGET_ARGS[@]}" >>"$TARGET_LOG" 2>&1 7>&- 9>&- &
     echo $! >"$TARGET_PID_FILE"
 }
 
@@ -103,7 +105,7 @@ target_up() {
             fi
             kill -0 "$cur" 2>/dev/null || exit 0
         done
-    ) &
+    ) 7>&- 9>&- &
     TARGET_WATCHER_PID=$!
 
     # Wait for the listener.

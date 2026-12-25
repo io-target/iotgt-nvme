@@ -13,7 +13,7 @@ TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build -p iotgt-nvme
+cargo build -p iotgt-nvme 7>&-
 BIN="$TOP/target/debug/iotgt-nvme"
 [ -x "$BIN" ] || { echo "FAIL: iotgt-nvme binary not built"; exit 1; }
 

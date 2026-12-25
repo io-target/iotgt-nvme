@@ -16,7 +16,7 @@ TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
 cd "$TOP"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build --release -p iotgt-nvme
+cargo build --release -p iotgt-nvme 7>&-
 [ -x "$TOP/target/release/iotgt-nvme" ] || { echo "FAIL: iotgt-nvme (rdma) release binary not built"; exit 1; }
 
 exec "$RUN_VM" "$TESTING/vmtest/iotgt_rdma_compare.sh"

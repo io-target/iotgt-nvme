@@ -59,7 +59,7 @@ else
     GUEST_ENV="$(target_guest_env interop IOTGT_SOAK_ONLY)" || exit 1
 fi
 target_args || exit 1
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme 7>&-
 
 TARGET_MARKERS="$VMTEST_DATA_DIR/tmp"
 MARKER_DIR="$TARGET_MARKERS"
@@ -67,8 +67,7 @@ MARKER_DIR="$TARGET_MARKERS"
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or kill nothing and leave a target squatting
-# the port for every run after. With the server in the guest, two runs
-# would still share the marker directory.
+# the port for every run after.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
     echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2

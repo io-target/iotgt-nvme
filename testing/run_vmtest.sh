@@ -98,14 +98,13 @@ else
     GUEST_ENV="$(target_guest_env vmtest)" || exit 1
 fi
 target_args || exit 1
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme 7>&-
 
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or, worse, kill nothing and leave a target
 # squatting the port for every run after. Fail with a plain message instead
-# of an "Address already in use" thirty seconds later. With the server in
-# the guest, two runs would still share the marker directory.
+# of an "Address already in use" thirty seconds later.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
 flock -n 9 || {
     echo "another run_interop.sh or run_vmtest.sh is in progress (lock: target/iotgt-hosttarget.lock)" >&2

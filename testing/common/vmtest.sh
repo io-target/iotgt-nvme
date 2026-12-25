@@ -2,9 +2,9 @@
 # generic runner (runner.sh, beside this file), which finds it here
 # and supplies a default for everything not set here.
 #
-# Sourced by runner.sh and by every testing/run_*.sh launcher, so it
-# must stay idempotent -- hence the "${VAR:-...}" form throughout, which
-# also lets one run differ without editing the file:
+# Sourced by every testing/run_*.sh launcher before it writes a marker, and
+# again by runner.sh, so it must stay idempotent -- hence the "${VAR:-...}"
+# form throughout, which also lets one run differ without editing the file:
 #
 #   VMTEST_KERNEL=~/git/linux-next testing/run_interop.sh
 #   VMTEST_NUMA_NODES=1 testing/run_vmtest.sh testing/vmtest/iotgt_fio.sh
@@ -36,6 +36,22 @@ VMTEST_PROJECT_DIR="${VMTEST_PROJECT_DIR:-$(iotgt_top)}"
 # (fio JSON, target logs, xfstests results). Kept inside the repo so a
 # checkout is self-contained; created on first use.
 VMTEST_DATA_DIR="${VMTEST_DATA_DIR:-$(iotgt_testing)/vmtest/data}"
+
+# One run at a time in a data dir: two would overwrite each other's markers
+# and records. The launcher holds the lock, then the vng it becomes or runs,
+# which inherits the descriptor; target.sh closes it for a server on the
+# host, and every cargo command for what a build may leave running, such as
+# the server of a compiler cache. VMTEST_LOCKED tells a child that sources
+# this file again that the lock is held for it.
+if [ "${VMTEST_LOCKED:-}" != "$VMTEST_DATA_DIR" ]; then
+    mkdir -p "$VMTEST_DATA_DIR"
+    exec 7>"$VMTEST_DATA_DIR/lock"
+    flock -n 7 || {
+        echo "another VM test is running in $VMTEST_DATA_DIR: wait for it, or give this run a VMTEST_DATA_DIR of its own" >&2
+        exit 2
+    }
+    export VMTEST_LOCKED="$VMTEST_DATA_DIR"
+fi
 
 # A multi-NUMA guest by default: run_affinity.sh needs more than
 # one node to have anything to check (spread_cpus placement is per-node),
