@@ -67,9 +67,10 @@ pub struct NvmeConfig {
     /// The table is shared with the port; it holds the only reference to each
     /// entry, so a replaced entry's secrets drop with it.
     pub hosts: Arc<HostTable>,
-    /// Allocatable cntlid slice, inclusive. Multi-port configs give
-    /// each port process a disjoint slice (see [`apply_file`]);
-    /// single-port targets own the full spec range.
+    /// Allocatable cntlid slice, inclusive. A config file gives
+    /// each of its ports a disjoint slice (see
+    /// [`crate::nvmet::NvmetTarget::cntlid_range`]); a target without one
+    /// owns the full spec range.
     pub cntlid_range: (u16, u16),
     /// Test-only: artificial per-write delay (microseconds) injected into
     /// memory-backed namespaces, emulating a slow real disk so recv-side data
@@ -163,7 +164,6 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
 /// verifies the process is still single-threaded and errors otherwise.
 pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) -> io::Result<()> {
     let targets = crate::nvmet::load(path, trtype).map_err(io::Error::other)?;
-    let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
     // Before any port process is forked: one port that cannot be served
     // stops them all, before any of them serves.
     for target in &targets {
@@ -183,19 +183,7 @@ pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) ->
     cfg.proto.tls = mine.tls;
     cfg.proto.subsystems = mine.subsystems;
     cfg.proto.hosts = Arc::new(HostTable::new(mine.hosts));
-    // Disjoint cntlid slice per port process: cntlids are unique
-    // per subsystem on the wire, and a subsystem exported on
-    // several ports is served by several processes — overlapping
-    // slices would hand a multipath host duplicate cntlids for one
-    // subsystem, which it rejects (nvme_validate_cntlid).
-    let slice = CNTLID_MAX / ports;
-    let min = 1 + index * slice;
-    let max = if index + 1 == ports {
-        CNTLID_MAX
-    } else {
-        min + slice - 1
-    };
-    cfg.proto.cntlid_range = (min, max);
+    cfg.proto.cntlid_range = mine.cntlid_range;
     if index > 0
         && let Some(sock) = &mut cfg.control_socket
     {

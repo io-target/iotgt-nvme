@@ -10,9 +10,11 @@
 //! configfs and module parameters split in the kernel.
 //!
 //! Attributes with no iotgt counterpart (`param`, `ana_groups`,
-//! `referrals`, PI/cntlid tuning, …) are accepted and ignored, like
-//! nvmetcli's own error-skipping restore. Security settings are the
-//! exception. A port's `addr.treq` and `addr.tsas` set what it accepts
+//! `referrals`, PI tuning, …) are accepted and ignored, like
+//! nvmetcli's own error-skipping restore. A subsystem's `cntlid_min` and
+//! `cntlid_max` are honored: the range that all exported subsystems have
+//! in common is cut into one slice per port. Security settings are not
+//! ignored either. A port's `addr.treq` and `addr.tsas` set what it accepts
 //! ([`TlsMode`]): plaintext, TLS 1.3, or both. A request for a secure
 //! channel that cannot be met is refused, since ignoring it would serve
 //! the port in plaintext. A host's DH-HMAC-CHAP settings (`hosts[].dhchap`)
@@ -25,8 +27,10 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
+use crate::registry::CNTLID_MAX;
 use crate::subsystem::{TlsMode, TransportType};
 use serde::Deserialize;
 
@@ -52,6 +56,9 @@ pub struct NvmetTarget {
     /// several ports is instantiated independently by each port's
     /// process.
     pub subsystems: Vec<SubsystemConfig>,
+    /// The cntlids this port may allocate, inclusive. Disjoint from those
+    /// of every other TCP and RDMA port of the file.
+    pub cntlid_range: (u16, u16),
     /// Every `hosts[]` entry of the file, keyed or not, by hostnqn. Hosts
     /// are global in nvmet: they do not depend on the exported subsystems.
     pub hosts: BTreeMap<String, Arc<HostAuth>>,
@@ -244,22 +251,33 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
         .iter()
         .map(|(nqn, host)| ((*nqn).to_owned(), Arc::clone(&host.auth)))
         .collect();
-    let mut ports: Vec<&Port> = config
+    // Deterministic serving order. The sort is stable, so the TCP and the
+    // RDMA process of one file agree on it even if they share a portid.
+    let mut all_ports: Vec<&Port> = config
         .ports
         .iter()
+        .filter(|p| matches!(p.addr.trtype.as_str(), "tcp" | "rdma"))
+        .collect();
+    all_ports.sort_by_key(|p| p.portid);
+    let ports: Vec<&Port> = all_ports
+        .iter()
+        .copied()
         .filter(|p| p.addr.trtype == want)
         .collect();
     if ports.is_empty() {
         return Err(format!("nvmet config has no {want} port"));
     }
-    // Deterministic serving order, and unique ids for the per-port
-    // resources (control socket) derived from portid.
-    ports.sort_by_key(|p| p.portid);
+    // Unique ids for the per-port resources (control socket) derived
+    // from portid.
     if ports.windows(2).any(|w| w[0].portid == w[1].portid) {
         return Err(format!("duplicate {want} portid in nvmet config"));
     }
+    let slices = cntlid_slices(&config.subsystems, &all_ports)?;
     let mut targets = Vec::new();
-    for port in ports {
+    for (port, cntlid_range) in all_ports.into_iter().zip(slices) {
+        if port.addr.trtype != want {
+            continue;
+        }
         let tls = port.addr.tls_mode(port.portid)?;
         // SocketAddr's Display owns the IPv6 bracketing.
         let ip: std::net::IpAddr = port
@@ -287,10 +305,54 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             listen: SocketAddr::new(ip, svc),
             tls,
             subsystems,
+            cntlid_range,
             hosts: hosts.clone(),
         });
     }
     Ok(targets)
+}
+
+/// The inclusive cntlid slice of each of `ports`, all TCP and RDMA ports
+/// of the file.
+///
+/// Each port is served by a process of its own, and a multipath host
+/// rejects a second path to a subsystem with a duplicate cntlid
+/// (`nvme_validate_cntlid`), so the slices are disjoint. They are cut from
+/// one overlap of the ranges of all exported subsystems: two ports with
+/// an overlap each could still hand out the same cntlid.
+fn cntlid_slices(subsystems: &[Subsystem], ports: &[&Port]) -> Result<Vec<(u16, u16)>, String> {
+    // nvmet takes a `cntlid_max` up to 65535; the ids above CNTLID_MAX
+    // are reserved.
+    let (mut min, mut max) = (1, CNTLID_MAX);
+    for subsys in subsystems {
+        if ports.iter().any(|p| p.subsystems.contains(&subsys.nqn)) {
+            min = min.max(subsys.cntlid_attr("cntlid_min")?.unwrap_or(min));
+            max = max.min(subsys.cntlid_attr("cntlid_max")?.unwrap_or(max));
+        }
+    }
+    let count = (min..=max).len();
+    if count < ports.len() {
+        return Err(format!(
+            "the cntlid ranges (attr.cntlid_min to attr.cntlid_max) of the exported \
+             subsystems have {count} cntlids in common, but the file has {} tcp and \
+             rdma ports, which need one each",
+            ports.len()
+        ));
+    }
+    let ports = u16::try_from(ports.len()).expect("at most one port per cntlid");
+    let slice = (max - min + 1) / ports;
+    Ok((0..ports)
+        .map(|index| {
+            let first = min + index * slice;
+            // The last port takes the remainder.
+            let last = if index + 1 == ports {
+                max
+            } else {
+                first + slice - 1
+            };
+            (first, last)
+        })
+        .collect())
 }
 
 /// A host entry after its format checks.
@@ -303,6 +365,20 @@ struct ParsedHost {
 }
 
 impl Subsystem {
+    /// The value of `cntlid_min` or `cntlid_max`, if the file sets it.
+    fn cntlid_attr(&self, name: &str) -> Result<Option<u16>, String> {
+        let Some(text) = self.attr.get(name) else {
+            return Ok(None);
+        };
+        match text.parse::<NonZeroU16>() {
+            Ok(value) => Ok(Some(value.get())),
+            Err(_) => Err(format!(
+                "subsystem '{}': {name} '{text}' is not a number from 1 to 65535",
+                self.nqn
+            )),
+        }
+    }
+
     fn to_config(&self, host_auth: &BTreeMap<&str, ParsedHost>) -> Result<SubsystemConfig, String> {
         let mut namespaces = Vec::new();
         for ns in &self.namespaces {
@@ -973,6 +1049,130 @@ mod tests {
         let config = parse(&doc, TransportType::Tcp).unwrap();
         assert_eq!(config.subsystems.len(), 1);
         assert!(config.hosts["nqn.h"].key.is_some());
+    }
+
+    /// The cntlid slices of the tcp ports of `doc`, then of its rdma ports.
+    fn cntlid_slices_of(doc: &str) -> Vec<(u16, u16)> {
+        [TransportType::Tcp, TransportType::Rdma]
+            .into_iter()
+            .flat_map(|trtype| from_str(doc, trtype).unwrap())
+            .map(|t| t.cntlid_range)
+            .collect()
+    }
+
+    fn assert_disjoint(slices: &[(u16, u16)]) {
+        let mut sorted = slices.to_vec();
+        sorted.sort_unstable();
+        assert!(sorted.iter().all(|(min, max)| min <= max), "{slices:?}");
+        assert!(sorted.windows(2).all(|w| w[0].1 < w[1].0), "{slices:?}");
+    }
+
+    /// A document with `ports` given as (trtype, portid, exported NQN), and
+    /// the subsystems "nqn.a" and "nqn.b" with the given `attr` bodies.
+    fn cntlid_doc(ports: &[(&str, u16, &str)], a: &str, b: &str) -> String {
+        let ports: Vec<String> = ports
+            .iter()
+            .map(|(trtype, portid, nqn)| {
+                format!(
+                    r#"{{ "addr": {{ "traddr": "127.0.0.1", "trsvcid": "4420",
+                                    "trtype": "{trtype}" }},
+                         "portid": {portid}, "subsystems": [ "{nqn}" ] }}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{ "ports": [ {} ],
+                 "subsystems": [ {{ "nqn": "nqn.a", "attr": {{ {a} }} }},
+                                 {{ "nqn": "nqn.b", "attr": {{ {b} }} }} ] }}"#,
+            ports.join(",")
+        )
+    }
+
+    #[test]
+    fn cntlid_slices_are_disjoint_over_both_transports() {
+        // Equal portids too: they are unique per transport only.
+        let ports = [
+            ("rdma", 0, "nqn.a"),
+            ("tcp", 0, "nqn.a"),
+            ("tcp", 1, "nqn.b"),
+        ];
+        let slices = cntlid_slices_of(&cntlid_doc(&ports, "", ""));
+        assert_eq!(slices.len(), 3);
+        assert_disjoint(&slices);
+    }
+
+    #[test]
+    fn cntlid_slices_are_disjoint_for_mixed_ranges() {
+        let ports = [
+            ("tcp", 1, "nqn.a"),
+            ("rdma", 2, "nqn.b"),
+            ("tcp", 3, "nqn.b"),
+        ];
+        let slices = cntlid_slices_of(&cntlid_doc(
+            &ports,
+            r#""cntlid_min": "10", "cntlid_max": "109""#,
+            r#""cntlid_min": "60", "cntlid_max": "65535""#,
+        ));
+        // tcp 1, tcp 3, rdma 2: all in the overlap, 60 to 109.
+        assert_eq!(slices, [(60, 75), (92, 109), (76, 91)]);
+    }
+
+    #[test]
+    fn cntlid_slices_of_one_transport_without_the_attributes() {
+        // A port of a transport iotgt does not serve takes no slice.
+        let ports = [
+            ("tcp", 2, "nqn.b"),
+            ("loop", 0, "nqn.a"),
+            ("tcp", 1, "nqn.a"),
+        ];
+        let slices = |doc: &str| -> Vec<(u16, u16)> {
+            let targets = from_str(doc, TransportType::Tcp).unwrap();
+            targets.iter().map(|t| t.cntlid_range).collect()
+        };
+        assert_eq!(
+            slices(&cntlid_doc(&ports, "", "")),
+            [(1, 0x7FF7), (0x7FF8, CNTLID_MAX)]
+        );
+        assert_eq!(slices(&cntlid_doc(&ports[..1], "", "")), [(1, CNTLID_MAX)]);
+    }
+
+    #[test]
+    fn cntlid_range_without_room_for_every_port_refused() {
+        let ports = [("tcp", 1, "nqn.a"), ("rdma", 2, "nqn.b")];
+        let refused = |a: &str, b: &str| {
+            // By the process of either transport.
+            let doc = cntlid_doc(&ports, a, b);
+            let err = from_str(&doc, TransportType::Tcp).unwrap_err();
+            assert_eq!(from_str(&doc, TransportType::Rdma).unwrap_err(), err);
+            err
+        };
+        // No overlap, and one cntlid for two ports.
+        let err = refused(r#""cntlid_max": "10""#, r#""cntlid_min": "11""#);
+        assert!(err.contains("0 cntlids in common"), "{err}");
+        let err = refused(r#""cntlid_max": "10""#, r#""cntlid_min": "10""#);
+        assert!(err.contains("1 cntlids in common"), "{err}");
+        let err = refused("", r#""cntlid_min": "65520""#);
+        assert!(err.contains("0 cntlids in common"), "{err}");
+        // Just enough.
+        let doc = cntlid_doc(&ports, r#""cntlid_max": "10""#, r#""cntlid_min": "9""#);
+        assert_eq!(cntlid_slices_of(&doc), [(9, 9), (10, 10)]);
+        for bad in ["", "0", "-1", "abc", "65536"] {
+            let err = refused("", &format!(r#""cntlid_max": "{bad}""#));
+            assert!(
+                err.contains("'nqn.b'")
+                    && err.contains("cntlid_max")
+                    && err.contains("not a number"),
+                "{err}"
+            );
+        }
+        // A port of the other transport that exports an undefined subsystem
+        // counts, but adds no range.
+        let doc = cntlid_doc(&[("tcp", 1, "nqn.a"), ("rdma", 2, "nqn.ghost")], "", "");
+        let targets = from_str(&doc, TransportType::Tcp).unwrap();
+        assert_eq!(targets[0].cntlid_range, (1, 0x7FF7));
+        // A subsystem that no port exports does not count.
+        let doc = cntlid_doc(&ports[..1], "", r#""cntlid_max": "abc""#);
+        from_str(&doc, TransportType::Tcp).unwrap();
     }
 
     #[test]
