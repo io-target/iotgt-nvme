@@ -54,7 +54,7 @@ pub struct IdentifyController {
     /// CQ entry size (required 0x44 on fabrics).
     pub cqes: u8,
     pub maxcmd: U16,
-    /// Number of namespaces (highest valid NSID).
+    /// Highest valid NSID.
     pub nn: U32,
     pub oncs: U16,
     pub fuses: U16,
@@ -67,6 +67,7 @@ pub struct IdentifyController {
     pub acwu: U16,
     pub rsvd534: [u8; 2],
     pub sgls: U32,
+    /// Maximum number of allowed namespaces.
     pub mnan: U32,
     pub rsvd544: [u8; 224],
     pub subnqn: [u8; 256],

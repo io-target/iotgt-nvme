@@ -10,8 +10,9 @@ use common::{Client, NQN, pattern, rw_sqe};
 use iotgt::control::config::BackendConfig;
 use iotgt_nvme::config::NamespaceConfig;
 use iotgt_nvme::identify::{IdentifyController, IdentifyNamespace};
+use iotgt_nvme::spec::Sqe;
 use iotgt_nvme::{spec, status};
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, FromZeros};
 
 /// The NSIDs named by an active-NSID-list payload (zero-terminated,
 /// 4 bytes little-endian each).
@@ -91,10 +92,10 @@ fn static_multi_namespace_isolation_and_identify() {
     let list = admin.identify(spec::cns::ACTIVE_NS_LIST, 0, 3);
     assert_eq!(active_nsids(&list), vec![1, 2, 3]);
 
-    // Identify Controller NN reports the highest NSID.
+    // NN and MNAN are the limit, whatever is configured.
     let ctrl = admin.identify(spec::cns::CONTROLLER, 0, 4);
     let ctrl = IdentifyController::read_from_bytes(&ctrl).expect("identify controller");
-    assert_eq!(ctrl.nn.get(), 3, "NN reports the highest NSID");
+    assert_eq!((ctrl.nn.get(), ctrl.mnan.get()), (1024, 1024));
 
     // Identify Namespace reports each backend's own size (512-byte blocks,
     // as the config path builds them): 8 MiB → 16384 blocks, 16 MiB → 32768.
@@ -160,11 +161,11 @@ fn nsid_above_the_limit_does_not_start() {
     );
 }
 
-/// NSIDs need not be contiguous: a sparse namespace set still reports the
-/// highest NSID as NN, lists only the configured NSIDs, and rejects IO to
-/// an unconfigured gap NSID that sits *below* the highest.
+/// NSIDs need not be contiguous: a sparse namespace set lists only the
+/// configured NSIDs, identifies an unused one as all zero up to the limit,
+/// and rejects IO to an unconfigured gap NSID that sits *below* the highest.
 #[test]
-fn noncontiguous_nsids_report_max_nn_and_reject_gap() {
+fn noncontiguous_nsids_identify_and_reject_gap() {
     let addr = start_target(vec![mem(1, 8), mem(3, 8)]);
 
     let mut admin = Client::handshake(addr, false, false);
@@ -173,9 +174,23 @@ fn noncontiguous_nsids_report_max_nn_and_reject_gap() {
 
     let list = admin.identify(spec::cns::ACTIVE_NS_LIST, 0, 3);
     assert_eq!(active_nsids(&list), vec![1, 3], "gap NSID omitted");
-    let ctrl = admin.identify(spec::cns::CONTROLLER, 0, 4);
-    let ctrl = IdentifyController::read_from_bytes(&ctrl).expect("identify controller");
-    assert_eq!(ctrl.nn.get(), 3, "NN is the highest NSID, not the count");
+    for (nsid, cid) in [(2, 4), (4, 5), (1024, 6)] {
+        let ns = admin.identify(spec::cns::NAMESPACE, nsid, cid);
+        assert_eq!(ns, [0; 4096], "unused nsid {nsid}");
+    }
+    let mut sqe = Sqe::new_zeroed();
+    sqe.opcode = spec::admin_opcode::IDENTIFY;
+    sqe.cid.set(7);
+    sqe.nsid.set(1025);
+    sqe.cdw10.set(u32::from(spec::cns::NAMESPACE));
+    sqe.dptr.length.set(4096);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    admin.send_capsule(&sqe, &[]);
+    assert_eq!(
+        admin.recv_response().status.get() >> 1,
+        status::INVALID_NS | status::DNR,
+        "nsid above NN"
+    );
 
     let mut io = Client::handshake(addr, false, false);
     io.connect(1, 32, cntlid, 1);

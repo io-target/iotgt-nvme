@@ -535,6 +535,12 @@ Linux never enables it.
 `target::build_port` (for a config built in code) refuse any other. nvmet
 limits only the number of namespaces and takes a higher NSID.
 
+Identify Controller reports NN = MNAN = 1024 on every NVM controller,
+whatever namespaces exist: a Linux host sizes its ANA log buffer from
+MNAN and refuses a controller with ANA whose MNAN is 0 or above NN.
+Identify Namespace of an unused NSID up to 1024 is all zero, above it
+INVALID_NS|DNR.
+
 **Identify values.** They follow nvmet where interop needs it
 (SQES/CQES, AERL, VWC). CAP, VS, KAS and MDTS differ; see
 [`nvmet-gap-analysis.md`](nvmet-gap-analysis.md). Identify Namespace

@@ -91,8 +91,9 @@ pub fn format_uuid(bytes: &[u8; 16]) -> String {
     )
 }
 
-/// Highest NSID a namespace may have. nvmet has the same constant
-/// (`NVMET_MAX_NAMESPACES`), but limits only the number of namespaces.
+/// Highest NSID a namespace may have, and the `nn` and `mnan` of Identify
+/// Controller. nvmet has the same constant (`NVMET_MAX_NAMESPACES`), but
+/// limits only the number of namespaces.
 pub const MAX_NSID: u32 = 1024;
 
 /// Refuse an NSID that no namespace may have.
@@ -186,11 +187,6 @@ impl<B: Backend> Subsystem<B> {
         *guard = Arc::new(table);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
-    }
-
-    /// Highest allocated NSID (Identify Controller `nn`).
-    pub fn max_nsid(&self) -> u32 {
-        self.snapshot().keys().next_back().copied().unwrap_or(0)
     }
 }
 

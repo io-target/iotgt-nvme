@@ -48,6 +48,10 @@ iotgt_connect_cycle() {
     nvme list || vt_die "nvme list failed"
     nvme id-ctrl "/dev/$ctrl" >/dev/null || vt_die "id-ctrl failed"
     nvme id-ctrl "/dev/$ctrl" | grep -E "^(mn|sqes|cqes|kas|mdts)" || true
+    local limits
+    limits=$(nvme id-ctrl "/dev/$ctrl" | awk '$1 == "nn" || $1 == "mnan" {print $1 "=" $3}' | xargs)
+    [ "$limits" = "nn=1024 mnan=1024" ] || vt_die "id-ctrl: '$limits', want nn=1024 mnan=1024"
+    vt_log "id-ctrl: $limits"
 
     # The namespace block device (IO path is a later milestone; the
     # device may report IO errors on probe reads — that is fine here).

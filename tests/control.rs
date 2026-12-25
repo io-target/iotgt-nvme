@@ -8,8 +8,10 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Client, NQN, ctl, pattern, rw_sqe};
+use iotgt_nvme::identify::IdentifyController;
 use iotgt_nvme::pdu::PduKind;
 use iotgt_nvme::{spec, status};
+use zerocopy::FromBytes;
 
 fn active_nsids(payload: &[u8]) -> Vec<u32> {
     payload
@@ -41,6 +43,13 @@ fn runtime_namespace_add_remove_with_aer() {
     // Baseline inventory: nsid 1 only.
     let list = admin.identify(spec::cns::ACTIVE_NS_LIST, 0, 2);
     assert_eq!(active_nsids(&list), vec![1]);
+
+    let limits = |admin: &mut Client, cid| {
+        let ctrl = admin.identify(spec::cns::CONTROLLER, 0, cid);
+        let ctrl = IdentifyController::read_from_bytes(&ctrl).expect("identify controller");
+        (ctrl.nn.get(), ctrl.mnan.get())
+    };
+    assert_eq!(limits(&mut admin, 3), (1024, 1024), "NN, MNAN");
 
     // Hot-add nsid 2 over the control socket.
     let resp = ctl(
@@ -86,6 +95,7 @@ fn runtime_namespace_add_remove_with_aer() {
     // Inventory now lists both.
     let list = admin.identify(spec::cns::ACTIVE_NS_LIST, 0, 11);
     assert_eq!(active_nsids(&list), vec![1, 2]);
+    assert_eq!(limits(&mut admin, 14), (1024, 1024), "NN, MNAN do not move");
 
     // IO on the hot-added namespace.
     let mut io = Client::handshake(addr, false, false);
