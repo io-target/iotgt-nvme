@@ -103,7 +103,7 @@ cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme
 # Only one run at a time: two sharing $TOP/target would overwrite each
 # other's pid file and fight over the port, and the loser's cleanup would
 # then kill the winner's pid -- or, worse, kill nothing and leave a target
-# squatting 14420 for every run after. Fail with a plain message instead
+# squatting the port for every run after. Fail with a plain message instead
 # of an "Address already in use" thirty seconds later. With the server in
 # the guest, two runs would still share the marker directory.
 exec 9>"$TOP/target/iotgt-hosttarget.lock"
@@ -129,6 +129,8 @@ trap 'exit 129' INT TERM
 mkdir -p "$MARKER_DIR"
 rm -f "$MARKER_DIR/iotgt_want_ns2" "$MARKER_DIR/iotgt_want_kill" \
     "$MARKER_DIR/iotgt_kill_enabled"
+# On the host other runs may have a server too: any free port.
+[ "$MODE" != host ] || [ -n "${IOTGT_PORT:-}" ] || TARGET_PORT="$(target_free_port)"
 echo "$TARGET_PORT" > "$MARKER_DIR/iotgt_port"
 echo "$TOP" > "$MARKER_DIR/iotgt_top"
 [ "${IOTGT_ENABLE_KILL:-0}" = "1" ] && : > "$MARKER_DIR/iotgt_kill_enabled"
