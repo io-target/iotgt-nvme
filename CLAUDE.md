@@ -11,11 +11,20 @@ with code in this repository.
 `src/lib.rs` and one binary, `iotgt-nvme --transport tcp|rdma`.
 `docs/architecture.md` is the authoritative as-built spec for this side
 — NVMe model, how the two transports fill in the library's transport
-contract, milestone status; keep it updated when behavior changes. The
+contract, milestone status. The
 engine, reactor, harness and the contract itself are specified in the
 library's
 [`docs/architecture.md`](https://github.com/io-target/iotgt/blob/main/docs/architecture.md).
 `docs/roadmap.md` lists what comes next.
+
+A code PR does not touch `docs/architecture.md`, `docs/usage.md`,
+`docs/nvmet-comparison.md` or `docs/roadmap.md`: when every PR edits
+them, open PRs conflict with each other there. The commit message and
+the code comments record a fix, a limit or an edge case.
+`docs/roadmap.md` changes only for a big feature. A change the other
+three must describe (a new option or config key, a change of design, a
+new difference from nvmet) gets a docs-only PR after the code has
+merged.
 
 The project is still early-stage, with a public GitHub repo:
 refactoring and public-API changes are fine when they improve the
