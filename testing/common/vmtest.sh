@@ -53,10 +53,16 @@ if [ "${VMTEST_LOCKED:-}" != "$VMTEST_DATA_DIR" ]; then
     export VMTEST_LOCKED="$VMTEST_DATA_DIR"
 fi
 
-# A multi-NUMA guest by default: run_affinity.sh needs more than
-# one node to have anything to check (spread_cpus placement is per-node),
-# and every other test is indifferent. The guest kernel needs CONFIG_NUMA=y.
-VMTEST_NUMA_NODES="${VMTEST_NUMA_NODES:-4}"
+# Small enough that several runs fit on one machine. The TLS test uses 4 IO
+# queues and 4 IO threads, so fewer CPUs would test less.
+VMTEST_CPUS="${VMTEST_CPUS:-4}"
+VMTEST_MEM="${VMTEST_MEM:-4G}"
+
+# A multi-NUMA guest by default: the affinity test needs more than one node
+# to have anything to check (spread_cpus placement is per-node), and every
+# other test is indifferent. Two, so that a node has 2 CPUs; run_affinity.sh
+# asks for more of both. The guest kernel needs CONFIG_NUMA=y.
+VMTEST_NUMA_NODES="${VMTEST_NUMA_NODES:-2}"
 
 # A second user-mode NIC for the two-NIC tests; the first is on by default
 # and is how an NVMe/TCP test reaches a target on the host, at 10.0.2.2

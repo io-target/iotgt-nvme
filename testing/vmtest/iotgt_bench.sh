@@ -10,6 +10,7 @@
 # is what the numbers from before that default were measured on.
 #
 #   T_IO_URING=/path/to/fio/t/io_uring \
+#   VMTEST_CPUS=16 VMTEST_MEM=8G VMTEST_NUMA_NODES=4 \
 #   IOTGT_BACKEND=null IOTGT_IO_THREADS=16 \
 #       testing/run_interop.sh iotgt_bench
 #

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Host-side affinity test runner: build iotgt, then boot the vmtest VM
-# — multi-NUMA per testing/common/vmtest.sh (VMTEST_NUMA_NODES, 4) — where
+# — larger than the default of testing/common/vmtest.sh, with 4 NUMA nodes — where
 # the guest runs the target (pinning default-on) and verifies the userspace
 # spread_cpus placement against its /sys topology.
 # Usage: testing/run_affinity.sh
@@ -9,6 +9,8 @@ set -eu
 . "$(dirname "$0")/common/root.sh"
 TESTING="$(iotgt_testing)"
 TOP="$(iotgt_top)"   # repository root: Cargo.toml, target/
+# Exported: runner.sh sources vmtest.sh again.
+export VMTEST_CPUS="${VMTEST_CPUS:-16}" VMTEST_MEM="${VMTEST_MEM:-8G}" VMTEST_NUMA_NODES="${VMTEST_NUMA_NODES:-4}"
 . "$TESTING/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
 cargo build --release --manifest-path "$TOP/Cargo.toml" -p iotgt-nvme 7>&-
