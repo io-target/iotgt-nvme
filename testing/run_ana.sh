@@ -3,6 +3,7 @@
 # (Asymmetric Namespace Access) cases of docs/design/ana.md, section 9, inside
 # the vmtest guest: kernel nvmet and then iotgt-nvme with one subsystem on two
 # ports, driven by the stock Linux host and nvme-cli over TCP and over soft-RoCE.
+# Then two iotgt-nvme targets, and one file with a TCP and an RDMA port.
 # Ends with `[ana] RESULT: PASS`.
 #
 #   testing/run_ana.sh           # every case but those that run only when named
