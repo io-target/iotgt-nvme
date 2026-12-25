@@ -9,7 +9,7 @@ use common::{Client, HOSTNQN, NQN, backing_file, pattern, rw_sqe};
 use iotgt_nvme::identify::{IdentifyController, IdentifyNamespace};
 use iotgt_nvme::subsystem::TransportType;
 use iotgt_nvme::{spec, status};
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, FromZeros};
 
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 const UUID_BYTES: [u8; 16] = [
@@ -503,4 +503,59 @@ fn nvmetcli_config_end_to_end() {
     let (_, payload) = io.recv_pdu();
     assert_eq!(io.recv_response().status.get() >> 1, status::SUCCESS);
     assert_eq!(payload, data);
+}
+
+/// `ana_groups` and `ana_grpid` of a file reach the IO path and Identify.
+/// The port does not list group 3.
+#[test]
+fn ana_groups_of_the_file_are_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespaces: Vec<String> = (1..=3)
+        .map(|n| {
+            let disk = backing_file(dir.path(), &format!("ns{n}.img"));
+            format!(
+                r#"{{ "device": {{ "path": "{}" }}, "enable": 1, "nsid": {n}, "ana_grpid": {n} }}"#,
+                disk.display()
+            )
+        })
+        .collect();
+    let json = format!(
+        r#"{{
+          "ports": [
+            {{ "addr": {{ "adrfam": "ipv4", "traddr": "127.0.0.1", "trsvcid": "0",
+                          "trtype": "tcp" }},
+               "ana_groups": [ {{ "ana": {{ "state": "non-optimized" }}, "grpid": 1 }},
+                               {{ "ana": {{ "state": "persistent-loss" }}, "grpid": 2 }} ],
+               "portid": 1, "subsystems": [ "{NQN}" ] }}
+          ],
+          "subsystems": [
+            {{ "attr": {{ "allow_any_host": "1" }}, "namespaces": [ {} ], "nqn": "{NQN}" }}
+          ]
+        }}"#,
+        namespaces.join(", ")
+    );
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, json).unwrap();
+    let mut config = iotgt_nvme::config::single_memory("nqn.overridden", 8);
+    config.pin_threads = false;
+    config.io_threads = 1;
+    iotgt_nvme::config::apply_file(&mut config, &path, TransportType::Tcp).unwrap();
+    let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
+
+    let mut admin = Client::handshake(addr, false, false);
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(2);
+    let mut io = Client::handshake(addr, false, false);
+    io.connect(1, 32, cntlid, 1);
+    for (nsid, code) in [(1, status::SUCCESS), (2, 0x301), (3, 0x302)] {
+        let id = admin.identify(spec::cns::NAMESPACE, nsid, 3);
+        let id = IdentifyNamespace::read_from_bytes(&id).expect("identify namespace");
+        assert_eq!(id.anagrpid.get(), nsid);
+        let mut sqe = spec::Sqe::new_zeroed();
+        sqe.opcode = spec::io_opcode::FLUSH;
+        sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
+        sqe.nsid.set(nsid);
+        io.send_capsule(&sqe, &[]);
+        assert_eq!(io.recv_response().status.get() >> 1, code, "nsid {nsid}");
+    }
 }

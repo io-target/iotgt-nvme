@@ -189,6 +189,7 @@ pub fn apply_file(cfg: &mut TargetConfig, path: &Path, trtype: TransportType) ->
     cfg.proto.subsystems = mine.subsystems;
     cfg.proto.hosts = Arc::new(HostTable::new(mine.hosts));
     cfg.proto.cntlid_range = mine.cntlid_range;
+    cfg.proto.ana_states = mine.ana_states;
     if index > 0
         && let Some(sock) = &mut cfg.control_socket
     {

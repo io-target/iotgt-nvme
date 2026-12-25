@@ -20,7 +20,7 @@ does not repeat that.
 
 | # | Gap | Impact | Effort | Status |
 |---|---|---|---|---|
-| 2 | ANA: one group, always optimized | multipath works, but no failover or preferred-path signalling | M | open |
+| 2 | ANA: states are fixed at start | preferred and closed paths work, but no failover signalling at run time | M | open |
 | 3 | Controller error handling and lifecycle | bites when a host misbehaves | M | open |
 | 4 | Admin surface: logs, RAE, Identify breadth, identity fields | `nvme-cli` and monitoring parity more than IO | M | open |
 | 5 | Static discovery and control plane | no live re-export, no discovery-change AEN | M | open |
@@ -68,9 +68,11 @@ does not repeat that.
   `NVME_LOG_ANA`, ANA-change AEN, `nvmet_check_ana_state` on the IO path,
   CMIC includes ANA.
 - **iotgt:** CMIC includes ANA and the ANA log is served (`N/ana.rs`,
-  `N/admin.rs`), but every namespace is in group 1 and every path is
-  "optimized" forever: no other group, no ANA-change AEN, no check on the
-  IO path. The nvmetcli parser drops `ana_groups`.
+  `N/admin.rs`). The groups of the namespaces and the port's state of each
+  group come from the nvmetcli file (`N/nvmet.rs`), and the IO path
+  refuses a command as nvmet does (`N/io.rs`). At most 32 groups.
+- **Open:** a state cannot change while the target runs, and there is no
+  ANA-change AEN.
 - **Plan:** [`design/ana.md`](design/ana.md).
 
 ### 3. Controller error handling and lifecycle
