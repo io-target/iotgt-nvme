@@ -515,6 +515,22 @@ pub fn rw_sqe(
     sqe
 }
 
+/// Get Log Page for page `lid`, `len` bytes from `offset`.
+pub fn log_sqe(lid: u8, cid: u16, offset: u64, len: u32) -> spec::Sqe {
+    let mut sqe = spec::Sqe::zeroed();
+    sqe.opcode = spec::admin_opcode::GET_LOG_PAGE;
+    sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
+    sqe.cid.set(cid);
+    let numd = len / 4 - 1;
+    sqe.cdw10.set(u32::from(lid) | (numd << 16));
+    #[allow(clippy::cast_possible_truncation)]
+    sqe.cdw12.set(offset as u32);
+    sqe.cdw13.set(u32::try_from(offset >> 32).unwrap());
+    sqe.dptr.length.set(len);
+    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
+    sqe
+}
+
 /// Deterministic test payload.
 pub fn pattern(len: usize, seed: u8) -> Vec<u8> {
     #[allow(clippy::cast_possible_truncation)]
@@ -542,6 +558,22 @@ impl Client {
         );
         let cqe = self.recv_response();
         assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "identify cns {cns}");
+        payload
+    }
+
+    /// Get Log Page: returns the payload (data may arrive as C2HData with
+    /// SUCCESS elision — no response capsule follows).
+    pub fn get_log(&mut self, sqe: &spec::Sqe) -> Vec<u8> {
+        self.send_capsule(sqe, &[]);
+        let (decoded, payload) = self.recv_pdu();
+        let PduKind::C2HData { success, last, .. } = decoded.kind else {
+            panic!("expected C2HData, got {:?}", decoded.kind);
+        };
+        assert!(last);
+        if !success {
+            let cqe = self.recv_response();
+            assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "get log page");
+        }
         payload
     }
 
