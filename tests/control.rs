@@ -143,6 +143,19 @@ fn runtime_namespace_add_remove_with_aer() {
     }
 
     // Bad requests are rejected, connection stays usable.
+    for (nsid, message) in [
+        (0, "nsid 0 is reserved"),
+        (1025, "nsid 1025 is above the limit of 1024"),
+    ] {
+        let resp = ctl(
+            &socket,
+            &format!(
+                r#"{{"op":"ADD_NAMESPACE","nsid":{nsid},"backend":{{"type":"null","size_mb":8}}}}"#
+            ),
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(resp.to_string().contains(message), "{resp}");
+    }
     let resp = ctl(&socket, r#"{"op":"REMOVE_NAMESPACE","nsid":42}"#);
     assert_eq!(resp["ok"], false);
     let resp = ctl(&socket, r#"{"op":"NOPE"}"#);

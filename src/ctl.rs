@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
-use crate::subsystem::{Namespace, PortConfig, Subsystem};
+use crate::subsystem::{Namespace, PortConfig, Subsystem, check_nsid};
 use iotgt::backend::AnyBackend;
 use iotgt::control::config::BackendConfig;
 use iotgt::control::server::{CtlOps, Response, build_backend};
@@ -252,8 +252,8 @@ impl NvmeCtl {
                     Ok(subsys) => subsys,
                     Err(response) => return response,
                 };
-                if nsid == 0 || nsid == u32::MAX {
-                    return Response::err("nsid reserved");
+                if let Err(err) = check_nsid(nsid) {
+                    return Response::err(err);
                 }
                 let backend = match build_backend(&backend, self.port.recv_buf_bytes > 0) {
                     Ok(backend) => backend,

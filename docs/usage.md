@@ -96,6 +96,7 @@ vs module parameters).
 | `hosts[].dhchap` | DH-HMAC-CHAP settings for a host: `key`, `ctrl_key`, `hash`, `dhgroup`. See [Host authentication](#host-authentication). |
 | `subsystems[].attr.serial` | default `IOTGT0001` |
 | `subsystems[].attr.model` | parsed but not used: hosts always see `iotgt` |
+| `namespaces[].nsid` | 1..=1024. nvmet also takes a higher one; iotgt refuses a file that enables one |
 | `namespaces[].device.path` | required: file or block device |
 | `namespaces[].device.uuid` | fixes the host-visible UUID (else derived from NQN + nsid) |
 | `namespaces[].enable` | `0` hides the namespace (default `1`) |
@@ -132,7 +133,7 @@ port for the fabric, duplicate portid, bad address, a port that requires
 a secure channel it cannot get or has an unrecognized `treq` / `tsas`,
 a TLS port in a build without the `tls` feature, a DH-HMAC-CHAP
 setting iotgt cannot honor (see below), undefined exported subsystem, NQN not
-1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate, missing device path,
+1..=223 chars, nsid 0, above 1024 or duplicate, missing device path,
 bad UUID.
 
 ### Host authentication
@@ -566,6 +567,7 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
 | `SET_HOST_DHCHAP` | `hostnqn`, `key?`, `ctrl_key?`, `hash?`, `dhgroup?` |
 
 - `subsysnqn` is needed only with more than one subsystem.
+- `nsid` of `ADD_NAMESPACE` is 1..=1024, as in the config file.
 - `backend`: `{"type":"memory","size_mb":N}`, `{"type":"null","size_mb":N}`,
   or `{"type":"file","path":"…"}`. Runtime namespaces get the derived UUID.
 - `SET_HOST_DHCHAP` changes the DH-HMAC-CHAP settings of a host that is

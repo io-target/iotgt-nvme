@@ -91,6 +91,19 @@ pub fn format_uuid(bytes: &[u8; 16]) -> String {
     )
 }
 
+/// Highest NSID a namespace may have. nvmet has the same constant
+/// (`NVMET_MAX_NAMESPACES`), but limits only the number of namespaces.
+pub const MAX_NSID: u32 = 1024;
+
+/// Refuse an NSID that no namespace may have.
+pub fn check_nsid(nsid: u32) -> Result<(), String> {
+    match nsid {
+        0 => Err("nsid 0 is reserved".into()),
+        1..=MAX_NSID => Ok(()),
+        _ => Err(format!("nsid {nsid} is above the limit of {MAX_NSID}")),
+    }
+}
+
 /// Immutable namespace-table snapshot.
 pub type NsMap<B> = Arc<BTreeMap<u32, Arc<Namespace<B>>>>;
 

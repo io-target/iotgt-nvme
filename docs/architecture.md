@@ -530,6 +530,11 @@ atomic count moves only when the table changed. A change fires the
 Namespace Attribute Changed notification. Identify sets OAES.NS_ATTR, or
 Linux never enables it.
 
+**NSIDs.** A served namespace has an NSID of 1..=1024
+(`subsystem::MAX_NSID`); the config file, `ADD_NAMESPACE` and
+`target::build_port` (for a config built in code) refuse any other. nvmet
+limits only the number of namespaces and takes a higher NSID.
+
 **Identify values.** They follow nvmet where interop needs it
 (SQES/CQES, AERL, VWC). CAP, VS, KAS and MDTS differ; see
 [`nvmet-gap-analysis.md`](nvmet-gap-analysis.md). Identify Namespace
