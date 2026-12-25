@@ -40,6 +40,12 @@ pub const CONNECT_INVALID_HOST: u16 = 0x184;
 /// The host must authenticate first (fabrics, SCT 1).
 pub const AUTH_REQUIRED: u16 = 0x191;
 
+/// Path-related status (SCT 3): the ANA state of the namespace's group.
+/// Without DNR, so that the host retries on another path.
+pub const ANA_PERSISTENT_LOSS: u16 = 0x301;
+pub const ANA_INACCESSIBLE: u16 = 0x302;
+pub const ANA_TRANSITION: u16 = 0x303;
+
 /// Do Not Retry bit.
 pub const DNR: u16 = 0x4000;
 

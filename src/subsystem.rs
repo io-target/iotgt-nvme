@@ -10,11 +10,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use iotgt::engine::backend::Backend;
 
+use crate::ana;
 use crate::dhchap::HostAuth;
 
 /// Fabric transport serving a port. Protocol wire encodings (e.g. the
@@ -34,6 +35,8 @@ pub struct Namespace<B> {
     pub backend: Arc<B>,
     /// Namespace UUID (Identify CNS 0x03 descriptor).
     pub uuid: [u8; 16],
+    /// ANA group, 1 to [`ana::MAX_GROUPS`].
+    pub anagrpid: u32,
 }
 
 /// Derive a namespace's 16-byte UUID (Identify CNS 03h descriptor) from its
@@ -299,6 +302,55 @@ impl TlsMode {
     }
 }
 
+/// The ANA state of each group on a port. An IO thread loads one for every
+/// command, so they have a cache line of their own: a log read locks
+/// [`PortConfig::ana_chgcnt`] and must not take the line away.
+#[repr(align(64))]
+pub struct AnaStates {
+    /// Indexed by group id.
+    states: [AtomicU8; ana::MAX_GROUPS as usize + 1],
+    /// Bit `n`: the port lists group `n`. Never changes.
+    listed: u64,
+}
+
+const _: () = assert!(size_of::<AnaStates>() == 64);
+
+impl AnaStates {
+    /// As in nvmet, a group that the port does not list is `inaccessible`.
+    pub fn new(port: &ana::PortStates) -> AnaStates {
+        let mut listed = 0;
+        for (grpid, state) in port.iter().enumerate() {
+            listed |= u64::from(*state != 0) << grpid;
+        }
+        AnaStates {
+            states: port.map(|state| {
+                AtomicU8::new(if state == 0 {
+                    ana::state::INACCESSIBLE
+                } else {
+                    state
+                })
+            }),
+            listed,
+        }
+    }
+
+    /// The state of group `grpid`, which [`ana::check_grpid`] has accepted.
+    pub fn state(&self, grpid: u32) -> u8 {
+        self.states[grpid as usize].load(Ordering::Relaxed)
+    }
+
+    /// Whether the port lists group `grpid`.
+    pub fn listed(&self, grpid: u32) -> bool {
+        self.listed >> grpid & 1 != 0
+    }
+}
+
+impl Default for AnaStates {
+    fn default() -> Self {
+        AnaStates::new(&ana::DEFAULT_STATES)
+    }
+}
+
 /// Everything a queue thread needs to serve one port: the subsystems
 /// reachable through it. Shared read-only across threads.
 pub struct PortConfig<B> {
@@ -347,6 +399,8 @@ pub struct PortConfig<B> {
     /// so no log has the new namespaces with the old count. Taken before a
     /// subsystem's table lock, and never on an IO thread.
     pub ana_chgcnt: Mutex<u64>,
+    /// ANA state of each group on this port.
+    pub ana: AnaStates,
 }
 
 impl<B: Backend> PortConfig<B> {
@@ -392,6 +446,7 @@ mod tests {
                 nsid: 1,
                 backend: Arc::new(NoBackend),
                 uuid: [0; 16],
+                anagrpid: 1,
             })
             .unwrap();
         assert!(cache.get(&subsys).contains_key(&1));

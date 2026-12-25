@@ -8,9 +8,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::ana;
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
-use crate::subsystem::{Namespace, PortConfig, Subsystem, TlsMode, TransportType, check_nsid};
+use crate::subsystem::{
+    AnaStates, Namespace, PortConfig, Subsystem, TlsMode, TransportType, check_nsid,
+};
 use iotgt::backend::AnyBackend;
 use iotgt::control::server::{CtlOps, build_backend};
 use iotgt::harness::Route;
@@ -53,12 +56,25 @@ pub fn build_port(
     trtype: TransportType,
 ) -> io::Result<NvmePort> {
     let nvme = &cfg.proto;
+    for (grpid, state) in nvme.ana_states.iter().enumerate().skip(1) {
+        if *state != 0 && ana::state_name(*state).is_none() {
+            return Err(io::Error::other(format!(
+                "ANA group {grpid}: unknown state {state:#x}"
+            )));
+        }
+    }
+    let ana = AnaStates::new(&nvme.ana_states);
     let mut subsystems = BTreeMap::new();
     for spec in &nvme.subsystems {
         let mut namespaces = BTreeMap::new();
         for ns in &spec.namespaces {
             // Again here: a config built in code has passed no other check.
-            check_nsid(ns.nsid).map_err(|err| io::Error::other(format!("{}: {err}", spec.nqn)))?;
+            check_nsid(ns.nsid)
+                .and_then(|()| {
+                    ana::check_grpid(ns.ana_grpid).map_err(|err| format!("nsid {}: {err}", ns.nsid))
+                })
+                .map_err(|err| io::Error::other(format!("{}: {err}", spec.nqn)))?;
+            warn_unlisted(&ana, &spec.nqn, ns.nsid, ns.ana_grpid);
             let backend =
                 build_backend(&ns.backend, nvme.recv_buf_bytes > 0).map_err(io::Error::other)?;
             // Test-only slow-disk emulation for memory namespaces.
@@ -77,6 +93,7 @@ pub fn build_port(
                     nsid: ns.nsid,
                     backend: Arc::new(backend),
                     uuid,
+                    anagrpid: ns.ana_grpid,
                 }),
             );
         }
@@ -104,6 +121,7 @@ pub fn build_port(
         hosts: Arc::clone(&nvme.hosts),
         generated_psks: Arc::default(),
         ana_chgcnt: Default::default(),
+        ana,
     });
     let registry = Registry::new(nvme.cntlid_range.0, nvme.cntlid_range.1);
     Ok(NvmePort {
@@ -112,6 +130,19 @@ pub fn build_port(
         #[cfg(feature = "tls")]
         tls: None,
     })
+}
+
+/// Warn if the port does not list the ANA group of a namespace that it is
+/// about to serve.
+pub(crate) fn warn_unlisted(ana: &AnaStates, nqn: &str, nsid: u32, grpid: u32) {
+    if !ana.listed(grpid) {
+        tracing::warn!(
+            subsys = nqn,
+            nsid,
+            ana_grpid = grpid,
+            "the port does not list the namespace's ANA group: served as inaccessible, as in nvmet"
+        );
+    }
 }
 
 /// The NVMe control ops over `port`. `notify` routes a controller event
@@ -141,8 +172,51 @@ pub fn route_of(qid: u16) -> Route {
 
 #[cfg(test)]
 mod tests {
-    use super::route_of;
+    use super::{build_port, route_of};
+    use crate::ana::state;
+    use crate::config::{TargetConfig, single_memory};
+    use crate::subsystem::TransportType;
+    use crate::testutil::logged;
     use iotgt::harness::Route;
+
+    /// Builds the port of `cfg`; its log, or the error.
+    fn build(cfg: &TargetConfig) -> Result<String, String> {
+        let mut result = Ok(());
+        let log = logged(|| {
+            result = build_port(cfg, cfg.listen, TransportType::Tcp).map(drop);
+        });
+        result.map(|()| log).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn a_namespace_in_an_unlisted_group_is_warned_about() {
+        let mut cfg = single_memory("nqn.a", 1);
+        assert_eq!(build(&cfg).unwrap(), "", "group 1");
+        cfg.proto.subsystems[0].namespaces[0].ana_grpid = 5;
+        let log = build(&cfg).unwrap();
+        assert!(
+            log.contains("WARN") && log.contains("nqn.a") && log.contains("nsid=1 ana_grpid=5"),
+            "{log}"
+        );
+        cfg.proto.ana_states[5] = state::INACCESSIBLE;
+        assert_eq!(build(&cfg).unwrap(), "", "listed");
+    }
+
+    #[test]
+    fn a_config_built_in_code_is_checked() {
+        for grpid in [0, 33] {
+            let mut cfg = single_memory("nqn.a", 1);
+            cfg.proto.subsystems[0].namespaces[0].ana_grpid = grpid;
+            assert!(
+                build(&cfg)
+                    .unwrap_err()
+                    .contains("nqn.a: nsid 1: ANA group")
+            );
+        }
+        let mut cfg = single_memory("nqn.a", 1);
+        cfg.proto.ana_states[2] = 7;
+        assert_eq!(build(&cfg).unwrap_err(), "ANA group 2: unknown state 0x7");
+    }
 
     #[test]
     fn route_of_maps_admin_and_io_qids() {

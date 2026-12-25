@@ -32,6 +32,7 @@ fn mem(nsid: u32, size_mb: u64) -> NamespaceConfig {
         nsid,
         backend: BackendConfig::Memory { size_mb },
         uuid: None,
+        ana_grpid: 1,
     }
 }
 
@@ -80,6 +81,7 @@ fn static_multi_namespace_isolation_and_identify() {
             nsid: 3,
             backend: BackendConfig::Null { size_mb: 8 },
             uuid: None,
+            ana_grpid: 1,
         },
     ]);
 

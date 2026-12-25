@@ -7,6 +7,7 @@
 
 use std::rc::Rc;
 
+use crate::ana;
 use crate::spec::{DsmRange, RwCommand, Sqe, io_opcode};
 use crate::status;
 use zerocopy::FromBytes;
@@ -61,6 +62,13 @@ pub async fn execute<B: Backend>(
     let Some(ns) = table.get(&sqe.nsid.get()) else {
         return err_outcome(ctx, cid, status::INVALID_NS | status::DNR);
     };
+    // Before the opcode, as in nvmet. Commands already past it finish.
+    match ctx.port.ana.state(ns.anagrpid) {
+        ana::state::INACCESSIBLE => return err_outcome(ctx, cid, status::ANA_INACCESSIBLE),
+        ana::state::PERSISTENT_LOSS => return err_outcome(ctx, cid, status::ANA_PERSISTENT_LOSS),
+        ana::state::CHANGE => return err_outcome(ctx, cid, status::ANA_TRANSITION),
+        _ => {}
+    }
 
     match sqe.opcode {
         io_opcode::FLUSH => {
@@ -235,4 +243,95 @@ async fn dsm<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe:
             .collect()
     };
     map_backend(ctx, cid, ns.backend.discard(&ranges).await, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use zerocopy::FromZeros;
+
+    use super::*;
+    use crate::ana::state;
+    use crate::dispatch::Role;
+    use crate::fabrics::ConnectData;
+    use crate::registry::Registry;
+    use crate::subsystem::{AnaStates, PortConfig, Subsystem, TlsMode, TransportType};
+    use crate::testutil::{NoBackend, allocations, exporting_port, io_ctx_on};
+
+    /// Neither a command that the ANA check refuses nor one that it lets
+    /// through allocates on the IO thread.
+    #[test]
+    fn ana_check_does_not_allocate() {
+        // Namespace n is in group n; the port does not list group 6.
+        let mut states = ana::DEFAULT_STATES;
+        states[2] = state::NON_OPTIMIZED;
+        states[3] = state::INACCESSIBLE;
+        states[4] = state::PERSISTENT_LOSS;
+        states[5] = state::CHANGE;
+        let registry = Registry::new(1, 0xffef);
+        let port = PortConfig {
+            ana: AnaStates::new(&states),
+            ..exporting_port(TransportType::Tcp, TlsMode::Plain)
+        };
+        let ctx = io_ctx_on(&registry, Arc::new(port), ConnectData::new_zeroed());
+        let Role::Io(io) = &ctx.role else {
+            panic!("an IO queue");
+        };
+        let namespaces = (1..=6)
+            .map(|nsid| {
+                let ns = Namespace {
+                    nsid,
+                    backend: Arc::new(NoBackend),
+                    uuid: [0; 16],
+                    anagrpid: nsid,
+                };
+                (nsid, Arc::new(ns))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let subsys = Subsystem::new(
+            "nqn.s".to_owned(),
+            String::new(),
+            String::new(),
+            true,
+            Vec::new(),
+            namespaces,
+        );
+        assert!(io.subsys.set(Arc::new(subsys)).is_ok());
+
+        let run = |nsid: u32, opcode: u8| {
+            let mut sqe = Sqe::new_zeroed();
+            sqe.opcode = opcode;
+            sqe.nsid.set(nsid);
+            let mut cx = Context::from_waker(Waker::noop());
+            let before = allocations();
+            let polled = pin!(execute(&ctx, io, 0, &sqe)).poll(&mut cx);
+            let allocated = allocations() - before;
+            let Poll::Ready(outcome) = polled else {
+                panic!("nsid {nsid}, opcode {opcode:#x}: not done at once");
+            };
+            (outcome.cqe.status.get() >> 1, allocated)
+        };
+        // The first command fills the cache of the namespace table.
+        run(1, io_opcode::FLUSH);
+
+        for nsid in [1, 2] {
+            assert_eq!(run(nsid, io_opcode::FLUSH), (status::SUCCESS, 0), "{nsid}");
+        }
+        for (nsid, code) in [(3, 0x302), (4, 0x301), (5, 0x303), (6, 0x302)] {
+            for opcode in [
+                io_opcode::FLUSH,
+                io_opcode::READ,
+                io_opcode::WRITE,
+                io_opcode::WRITE_ZEROES,
+                io_opcode::DSM,
+                0xFF, // no such command
+            ] {
+                assert_eq!(run(nsid, opcode), (code, 0), "{nsid}, {opcode:#x}");
+            }
+        }
+    }
 }

@@ -30,6 +30,50 @@ pub mod state {
     pub const CHANGE: u8 = 0xF;
 }
 
+/// The names of the states in nvmet's configfs and in an nvmetcli file.
+const STATE_NAMES: [(&str, u8); 5] = [
+    ("optimized", state::OPTIMIZED),
+    ("non-optimized", state::NON_OPTIMIZED),
+    ("inaccessible", state::INACCESSIBLE),
+    ("persistent-loss", state::PERSISTENT_LOSS),
+    ("change", state::CHANGE),
+];
+
+/// The name of a [`state`].
+pub fn state_name(state: u8) -> Option<&'static str> {
+    let (name, _) = STATE_NAMES.iter().find(|(_, s)| *s == state)?;
+    Some(name)
+}
+
+/// The [`state`] with this name.
+pub fn state_from_name(name: &str) -> Option<u8> {
+    let (_, state) = STATE_NAMES.iter().find(|(n, _)| *n == name)?;
+    Some(*state)
+}
+
+/// Refuse a group id that no group may have.
+pub fn check_grpid(grpid: u32) -> Result<(), String> {
+    match grpid {
+        0 => Err("ANA group 0 is reserved".into()),
+        1..=MAX_GROUPS => Ok(()),
+        _ => Err(format!(
+            "ANA group {grpid} is above the limit of {MAX_GROUPS}"
+        )),
+    }
+}
+
+/// The [`state`] of each group on a port, indexed by group id; 0 if the
+/// port does not list the group. Entry 0 is unused.
+pub type PortStates = [u8; MAX_GROUPS as usize + 1];
+
+/// The states of a port that lists no group: nvmet makes group 1 with
+/// every port.
+pub const DEFAULT_STATES: PortStates = {
+    let mut states = [0; MAX_GROUPS as usize + 1];
+    states[1] = state::OPTIMIZED;
+    states
+};
+
 #[derive(IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct LogHeader {

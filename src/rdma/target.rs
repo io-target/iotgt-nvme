@@ -1780,6 +1780,7 @@ mod tests {
             hosts: Arc::default(),
             generated_psks: Arc::default(),
             ana_chgcnt: Default::default(),
+            ana: Default::default(),
         })
     }
 

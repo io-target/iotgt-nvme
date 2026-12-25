@@ -67,6 +67,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         hosts: Arc::default(),
         generated_psks: Arc::default(),
         ana_chgcnt: Default::default(),
+        ana: Default::default(),
     })
 }
 
@@ -103,6 +104,7 @@ fn port_exporting(
         hosts: Arc::default(),
         generated_psks: Arc::default(),
         ana_chgcnt: Default::default(),
+        ana: Default::default(),
     }
 }
 
@@ -166,10 +168,19 @@ pub fn io_ctx(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
 /// An IO-queue (qid 1) context with the Connect data `data`, not yet
 /// connected.
 pub fn io_ctx_of(registry: &Arc<Registry>, data: ConnectData) -> Rc<ConnCtx<NoBackend>> {
+    io_ctx_on(registry, port(TransportType::Tcp), data)
+}
+
+/// [`io_ctx_of`] on `port`.
+pub fn io_ctx_on(
+    registry: &Arc<Registry>,
+    port: Arc<PortConfig<NoBackend>>,
+    data: ConnectData,
+) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_io(
         QueueCore::new(1, 4, 16 * iotgt::engine::pool::PAGE, Sqe::zeroed()),
         SqHead::new(4, false),
-        port(TransportType::Tcp),
+        port,
         Arc::clone(registry),
         Box::new(data),
         "test".to_owned(),
