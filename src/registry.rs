@@ -226,7 +226,8 @@ impl Registry {
     }
 
     /// Validate an IO-queue Connect: cntlid exists and is not gone, same
-    /// host, TLS if and only if the admin queue is, qid fresh.
+    /// subsystem and host, TLS if and only if the admin queue is, qid
+    /// fresh.
     ///
     /// A controller marked gone (its admin queue is closing, or was
     /// abandoned) stays in the map until it is removed; a Connect to it
@@ -235,6 +236,7 @@ impl Registry {
     pub fn install_io_queue(
         &self,
         cntlid: u16,
+        subsys_nqn: &str,
         hostnqn: &str,
         queue: QueueInfo,
     ) -> Result<ControllerEntry, IoConnectError> {
@@ -244,6 +246,9 @@ impl Registry {
             .get_mut(&cntlid)
             .filter(|entry| !entry.liveness.is_gone())
             .ok_or(IoConnectError::UnknownController)?;
+        if entry.subsys_nqn != subsys_nqn {
+            return Err(IoConnectError::SubsystemMismatch);
+        }
         if entry.hostnqn != hostnqn {
             return Err(IoConnectError::HostMismatch);
         }
@@ -377,6 +382,7 @@ impl Registry {
 #[allow(missing_docs)]
 pub enum IoConnectError {
     UnknownController,
+    SubsystemMismatch,
     HostMismatch,
     QueueExists,
     InvalidQid,
@@ -422,14 +428,14 @@ mod tests {
             let io = |qid, tls| QueueInfo { tls, ..qi(qid) };
             assert_eq!(
                 registry
-                    .install_io_queue(cntlid, "nqn.host", io(1, !admin_tls))
+                    .install_io_queue(cntlid, "nqn.a", "nqn.host", io(1, !admin_tls))
                     .unwrap_err(),
                 IoConnectError::TlsMismatch
             );
             registry.mark_authenticated(cntlid);
             assert!(
                 registry
-                    .install_io_queue(cntlid, "nqn.host", io(1, admin_tls))
+                    .install_io_queue(cntlid, "nqn.a", "nqn.host", io(1, admin_tls))
                     .is_ok()
             );
             assert_eq!(registry.snapshot().last().unwrap().queues.len(), 2);
@@ -448,7 +454,7 @@ mod tests {
         // max_qid 0: any IO-queue Connect must be rejected.
         assert_eq!(
             registry
-                .install_io_queue(snap[0].cntlid, "nqn.host", qi(1))
+                .install_io_queue(snap[0].cntlid, DISCOVERY_NQN, "nqn.host", qi(1))
                 .unwrap_err(),
             IoConnectError::InvalidQid
         );
@@ -491,12 +497,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             registry
-                .install_io_queue(cntlid, "nqn.host", qi(1))
+                .install_io_queue(cntlid, "nqn.a", "nqn.host", qi(1))
                 .unwrap_err(),
             IoConnectError::AuthPending
         );
         registry.mark_authenticated(cntlid);
-        assert!(registry.install_io_queue(cntlid, "nqn.host", qi(1)).is_ok());
+        assert!(
+            registry
+                .install_io_queue(cntlid, "nqn.a", "nqn.host", qi(1))
+                .is_ok()
+        );
     }
 
     /// A failed (re-)authentication closes the controller to new IO
@@ -508,11 +518,15 @@ mod tests {
             .allocate("nqn.a", "nqn.host", 2, 0, qi(0), false, true)
             .unwrap();
         registry.mark_authenticated(cntlid);
-        assert!(registry.install_io_queue(cntlid, "nqn.host", qi(1)).is_ok());
+        assert!(
+            registry
+                .install_io_queue(cntlid, "nqn.a", "nqn.host", qi(1))
+                .is_ok()
+        );
         registry.mark_unauthenticated(cntlid);
         assert_eq!(
             registry
-                .install_io_queue(cntlid, "nqn.host", qi(2))
+                .install_io_queue(cntlid, "nqn.a", "nqn.host", qi(2))
                 .unwrap_err(),
             IoConnectError::AuthPending
         );
@@ -534,28 +548,36 @@ mod tests {
         // IO queue install: unknown controller rejected, dup qid rejected.
         assert_eq!(
             registry
-                .install_io_queue(0xBEEF, "nqn.host", qi(1))
+                .install_io_queue(0xBEEF, "nqn.test", "nqn.host", qi(1))
                 .unwrap_err(),
             IoConnectError::UnknownController
         );
-        registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        registry
+            .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+            .unwrap();
         assert_eq!(
-            registry.install_io_queue(a, "nqn.host", qi(1)).unwrap_err(),
+            registry
+                .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+                .unwrap_err(),
             IoConnectError::QueueExists
         );
         assert_eq!(
             registry
-                .install_io_queue(a, "nqn.other", qi(2))
+                .install_io_queue(a, "nqn.test", "nqn.other", qi(2))
                 .unwrap_err(),
             IoConnectError::HostMismatch
         );
         // qid 0 and qid > max_qid are rejected.
         assert_eq!(
-            registry.install_io_queue(a, "nqn.host", qi(0)).unwrap_err(),
+            registry
+                .install_io_queue(a, "nqn.test", "nqn.host", qi(0))
+                .unwrap_err(),
             IoConnectError::InvalidQid
         );
         assert_eq!(
-            registry.install_io_queue(a, "nqn.host", qi(5)).unwrap_err(),
+            registry
+                .install_io_queue(a, "nqn.test", "nqn.host", qi(5))
+                .unwrap_err(),
             IoConnectError::InvalidQid
         );
         registry.remove(a).unwrap();
@@ -568,7 +590,9 @@ mod tests {
         let a = registry
             .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
-        registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        registry
+            .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+            .unwrap();
         let snap = registry.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].cntlid, a);
@@ -591,7 +615,9 @@ mod tests {
         let admin = registry.liveness(a).unwrap();
         // The IO queue's entry carries the very same liveness, which is
         // the whole point: marking it there is visible to the admin queue.
-        let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        let io = registry
+            .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+            .unwrap();
         assert!(!admin.take_traffic());
         io.liveness.mark_traffic();
         assert!(
@@ -622,7 +648,9 @@ mod tests {
         entry.liveness.set_kato_ms(5000);
         assert_eq!(registry.snapshot()[0].liveness.kato_ms(), 5000);
         assert_eq!(registry.liveness(a).unwrap().kato_ms(), 5000);
-        let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        let io = registry
+            .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+            .unwrap();
         assert_eq!(io.liveness.kato_ms(), 5000);
     }
 
@@ -632,7 +660,9 @@ mod tests {
         let a = registry
             .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false, false)
             .unwrap();
-        let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        let io = registry
+            .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+            .unwrap();
         let liveness = Arc::clone(&io.liveness);
         assert!(!liveness.is_gone());
         registry.remove(a).unwrap();
@@ -651,7 +681,9 @@ mod tests {
             .unwrap();
         registry.liveness(a).unwrap().mark_gone();
         assert_eq!(
-            registry.install_io_queue(a, "nqn.host", qi(1)).unwrap_err(),
+            registry
+                .install_io_queue(a, "nqn.test", "nqn.host", qi(1))
+                .unwrap_err(),
             IoConnectError::UnknownController
         );
         let qids: Vec<u16> = registry.snapshot()[0]
