@@ -49,11 +49,19 @@
 # Targets, in this order:
 #   nvmet, iotgt              TLS-only port (tsas tls1.3)
 #   nvmet_opt, iotgt_opt      TLS-or-plaintext port (treq "not required")
+#   iotgt_short               as iotgt_opt, with iotgt's default time limit:
+#                             for the case short
 #   nvmet_plain, iotgt_plain  plain port, written as the other tests of this
 #                             harness write one: discovery and concat-plain
 #   iotgt_user                TLS-only port, iotgt run by an ordinary user
 #                             with --tls-keyring naming a keyring of that
 #                             user's own, filled by that user with nvme-cli
+# The kernel's host and nvmet, and iotgt, each give up on a TLS handshake
+# after 10 s by default. On a busy machine it can take longer, so all three
+# limits are $HANDSHAKE_LIMIT s here, except for iotgt_short. iotgt also limits the
+# time to a queue's Connect, and the host sends the first one of an IO queue
+# after the handshakes of all: $CONNECT_LIMIT s, as for `nvme connect`.
+#
 # iotgt runs as root with `--tls-keyring .nvme`, and iotgt_opt with no
 # --tls-keyring at all (the default); both must find `.nvme` by name in
 # /proc/keys, and iotgt_user its keyring under the user keyring. The
@@ -70,6 +78,8 @@
 #                   without authentication (nvmet's rule)
 #   concat-tls-only host 6 with --concat: refused, since the first admin
 #                   connection of secure concatenation is plaintext
+#   slow-handshake  as sha256, but the host's tlshd stands still for the first
+#                   12 s, as on a busy machine       connects, fio --verify
 # and, different on purpose:
 #   other-host-psk  host 5 with host 0's PSK: nvmet serves it, iotgt refuses
 #                   the Connect with CONNECT_INVALID_HOST
@@ -172,6 +182,10 @@ HOST_IP=10.99.0.1
 TGT_IP=10.99.0.2
 PORT=4420
 HOST_RING=iotgt-tls-host
+HANDSHAKE_LIMIT=60	# of one handshake; a connect with -i 4 makes 5
+CONNECT_LIMIT=300	# of a whole connect
+IOTGT_LIMITS=(--icreq-timeout-secs "$HANDSHAKE_LIMIT" --connect-timeout-secs "$CONNECT_LIMIT")
+SLOW=12			# slow-handshake: more than the default limits of 10 s
 WORK=$(mktemp -d /tmp/iotgt-tls.XXXX)
 chmod 755 "$WORK"	# the ordinary user reads its config file here
 ONLY=("$@")
@@ -214,6 +228,7 @@ CASES_TLS=(
 	"plaintext|0|plain|||refused"
 	"dhchap-tls|$DHCHAP_HOST|tls|$DHCHAP_HOST||connected"
 	"concat-tls-only|6|concat||$DHCHAP_KEY|refused"
+	"slow-handshake|0|tls|0||slow"
 	"other-host-psk|5|tls|0||differs"
 )
 CASES_OPT=(
@@ -268,7 +283,7 @@ cleanup() {
 	nvme disconnect -n "$NQN" >/dev/null 2>&1
 	nvmet_down
 	iotgt_down
-	[ -n "$TLSHD_HOST_PID" ] && kill "$TLSHD_HOST_PID" 2>/dev/null
+	[ -n "$TLSHD_HOST_PID" ] && kill "$TLSHD_HOST_PID" 2>/dev/null && kill -CONT "$TLSHD_HOST_PID"
 	[ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
 	ip link del tls-h 2>/dev/null
 	ip netns del "$NS" 2>/dev/null
@@ -431,8 +446,12 @@ run_case() {
 	rm -f "$WORK/fio.out"
 	echo "$tag begin" > /dev/kmsg
 	t0=$(date +%s.%N)
+	if [ "$name" = slow-handshake ]; then
+		kill -STOP "$TLSHD_HOST_PID"
+		{ sleep "$SLOW"; kill -CONT "$TLSHD_HOST_PID"; } &
+	fi
 	set +e
-	timeout 90 nvme connect -vvv -t tcp -a "$TGT_IP" -s "$PORT" -n "$NQN" -i 4 \
+	timeout "$CONNECT_LIMIT" nvme connect -vvv -t tcp -a "$TGT_IP" -s "$PORT" -n "$NQN" -i 4 \
 		--hostnqn="$(hostnqn "$hi")" --hostid="$(hostid "$hi")" "${args[@]}" \
 		>"$WORK/connect.out" 2>&1
 	rc=$?
@@ -513,7 +532,7 @@ renew_key() {
 	shift
 	before=$(cat "/sys/class/nvme/$c/tls_key" 2>/dev/null || true)
 	"$@" >/dev/null 2>&1 || rc=$?
-	for _ in $(seq 1 120); do
+	for _ in $(seq 1 480); do
 		state=$(cat "/sys/class/nvme/$c/state" 2>/dev/null || echo gone)
 		[ "$state" = live ] || [ "$state" = gone ] && break
 		sleep 0.25
@@ -530,6 +549,8 @@ concat()    { connected "$1" && grep -q '^controller sysfs: tls_mode=concat, tls
 	grep -q '^after nvme reset: exit status 0, state=live, a new TLS key$' "$1" &&
 	grep -q '^after a write to tls_configured_key: exit status 0, state=live, a new TLS key$' "$1" &&
 	grep -q '^fio --verify after them: pass$' "$1"; }
+# slow: connected, and the handshake did wait for the host's tlshd.
+slow()      { connected "$1" && awk -v min="$SLOW" '/^connect took: / { ok = $3 >= min } END { exit !ok }' "${1%.cmp}.txt"; }
 refused()   { ! grep -q '^connect exit status: 0$' "$1" && grep -q '^controller appeared: no$' "$1"; }
 # outcome FILE: the host's outcome in a few words, for the table.
 outcome() {
@@ -666,11 +687,13 @@ target_up() {
 	nvmet_plain) nvmet_start nvmet_plain plain ;;
 	# held-open: a name of its own, so that nvmet's tlshd log stays for leak_check
 	nvmet_held)  nvmet_start nvmet_held tls ;;
-	iotgt)       iotgt_start iotgt tls n --tls-keyring .nvme;  keyring_found iotgt .nvme ProcKeys ;;
+	iotgt)       iotgt_start iotgt tls n --tls-keyring .nvme "${IOTGT_LIMITS[@]}"; keyring_found iotgt .nvme ProcKeys ;;
 	# no --tls-keyring: the default
-	iotgt_opt)   iotgt_start iotgt_opt opt n;                  keyring_found iotgt_opt .nvme ProcKeys ;;
+	iotgt_opt)   iotgt_start iotgt_opt opt n "${IOTGT_LIMITS[@]}"; keyring_found iotgt_opt .nvme ProcKeys ;;
+	# the default limit, which the case short checks
+	iotgt_short) iotgt_start iotgt_short opt n ;;
 	iotgt_plain) iotgt_start iotgt_plain plain n ;;
-	iotgt_user)  iotgt_start iotgt_user tls y --tls-keyring "$USER_RING"; keyring_found iotgt_user "$USER_RING" UserKeyring ;;
+	iotgt_user)  iotgt_start iotgt_user tls y --tls-keyring "$USER_RING" "${IOTGT_LIMITS[@]}"; keyring_found iotgt_user "$USER_RING" UserKeyring ;;
 	esac
 }
 target_down() { case "$1" in nvmet*) nvmet_down ;; *) iotgt_down ;; esac; }
@@ -682,7 +705,7 @@ discover_case() {
 	local t="$1" label="$2" rc out="$WORK/$1.discover-$2"
 	shift 2
 	set +e
-	timeout 60 nvme discover -t tcp -a "$TGT_IP" -s "$PORT" \
+	timeout 120 nvme discover -t tcp -a "$TGT_IP" -s "$PORT" \
 		--hostnqn="$(hostnqn 0)" --hostid="$(hostid 0)" "$@" >"$out.out" 2>&1
 	rc=$?
 	set -e
@@ -857,6 +880,9 @@ any_sel() {	# CASE...: is one of them selected?
 modprobe nvme-tcp; modprobe nvmet; modprobe nvmet-tcp
 modprobe tls
 modprobe loop 2>/dev/null || fail "no loop device support (CONFIG_BLK_DEV_LOOP)"
+for m in nvme_tcp nvmet_tcp; do
+	echo "$HANDSHAKE_LIMIT" > "/sys/module/$m/parameters/tls_handshake_timeout" || fail "cannot set the TLS handshake limit of $m"
+done
 [ -e /sys/kernel/config/nvmet ] || mount -t configfs none /sys/kernel/config
 keyctl describe %:.nvme >/dev/null 2>&1 || fail "no .nvme keyring (CONFIG_NVME_KEYRING)"
 log "[tls] guest kernel $(uname -r); $(nvme version | head -1); $(tlshd --version 2>&1 | head -1)"
@@ -945,12 +971,13 @@ if any_sel "${CASES_OPT[@]}" || sel discover || sel short; then
 			discover_case "$t" opt-tls --tls
 			discover_case "$t" opt-plaintext
 		fi
-		! sel short || short_case "$t"
+		! sel short || [ "$t" != nvmet_opt ] || short_case "$t"
 		target_down "$t"
 	done
+	if sel short; then target_up iotgt_short; short_case iotgt_short; target_down iotgt_short; fi
 	log ""; log "======== TLS-or-plaintext port: nvmet against iotgt ========"
 	cmp_cases nvmet_opt iotgt_opt "" "${CASES_OPT[@]}"
-	if sel short; then log ""; check_differs nvmet_opt iotgt_opt short; fi
+	if sel short; then log ""; check_differs nvmet_opt iotgt_short short; fi
 fi
 
 # The plain port.
