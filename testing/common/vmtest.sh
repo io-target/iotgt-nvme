@@ -58,6 +58,11 @@ fi
 VMTEST_CPUS="${VMTEST_CPUS:-4}"
 VMTEST_MEM="${VMTEST_MEM:-4G}"
 
+# The launchers build on the host, beside other runs: with as many jobs as
+# the guest has CPUs, not one per CPU of the host. This goes before
+# `build.jobs` of a cargo config file.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+
 # A multi-NUMA guest by default: the affinity test needs more than one node
 # to have anything to check (spread_cpus placement is per-node), and every
 # other test is indifferent. Two, so that a node has 2 CPUs; run_affinity.sh

@@ -137,6 +137,7 @@ Every setting has a default and can be overridden per run:
 | `VMTEST_RWDIR` | extra host directories to share read-write |
 | `VMTEST_GUEST_ENV` | extra `NAME=VALUE` pairs to forward into the guest |
 | `VMTEST_CPUS`, `VMTEST_MEM` | guest sizing (4, 4G; `run_affinity.sh`: 16, 8G) |
+| `CARGO_BUILD_JOBS` | jobs of the build on the host before the VM starts (4) |
 | `VMTEST_NET`, `VMTEST_NET2` | user-mode NICs (both on; NET2 serves the two-NIC tests) |
 | `VMTEST_MASK=0` | stop hiding `$HOME/.ssh` from the guest |
 | `IOTGT_TARGET` | `guest` (default) or `host`: where `run_interop.sh` and `run_vmtest.sh` run the server |
@@ -181,6 +182,10 @@ only one of these two runs in a checkout.
 
 A run takes 4 CPUs and 4 GB. `run_affinity.sh` takes 16 CPUs and 8 GB; it
 checks CPU placement, so run it alone.
+
+The launchers build first, with 4 jobs. Under a time limit, build before:
+`cargo build --release` (`run_rdma_connect.sh`: `cargo build`) and
+`cargo test --no-run` leave them nothing to do.
 
 ## Reusing it elsewhere
 
