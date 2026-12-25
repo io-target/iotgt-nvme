@@ -24,9 +24,11 @@ fn tcp_only_flags_are_rejected_with_rdma() {
         assert!(!out.status.success());
         assert!(stderr(&out).contains(flag), "{flag}: {}", stderr(&out));
     }
-    let out = run(&["--transport", "rdma", "--recv-buf-mb", "4"]);
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("--recv-buf-mb"));
+    for option in ["--recv-buf-mb", "--icreq-timeout-secs"] {
+        let out = run(&["--transport", "rdma", option, "4"]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains(option), "{}", stderr(&out));
+    }
 }
 
 #[test]
@@ -76,11 +78,14 @@ fn tls_keyring_takes_a_name() {
 
 /// Zero would refuse every host that has to wait.
 #[test]
-fn connect_timeout_must_not_be_zero() {
-    let out = run(&["--connect-timeout-secs", "0"]);
-    assert!(!out.status.success());
-    let err = stderr(&out);
-    assert!(err.contains("--connect-timeout-secs"), "{err}");
+fn timeouts_must_not_be_zero() {
+    for option in ["--icreq-timeout-secs", "--connect-timeout-secs"] {
+        let out = run(&[option, "0"]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains("invalid value '0'"), "{err}");
+        assert!(err.contains(option), "{err}");
+    }
 }
 
 #[cfg(not(feature = "rdma"))]

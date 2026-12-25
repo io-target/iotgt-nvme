@@ -90,6 +90,13 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     idle_teardown_secs: u64,
 
+    /// Close a connection that has not sent its complete ICReq this many
+    /// seconds after the accept; on a TLS port the handshake comes first and
+    /// counts too. tcp only.
+    #[arg(long, default_value_t = iotgt_nvme::config::DEFAULT_ICREQ_TIMEOUT.as_secs(),
+          value_parser = clap::value_parser!(u64).range(1..))]
+    icreq_timeout_secs: u64,
+
     /// Close a connection whose Connect has not succeeded this many seconds
     /// after the accept. A Linux host sets up all its IO queues before it
     /// connects the first one, so with TLS and many queues on a slow host it
@@ -157,6 +164,10 @@ fn validate(args: &Args) {
         ("--no-ddgst", args.no_ddgst),
         ("--recv-buf-mb", args.recv_buf_mb != 0),
         ("--tls-keyring", args.tls_keyring.is_some()),
+        (
+            "--icreq-timeout-secs",
+            args.icreq_timeout_secs != config::DEFAULT_ICREQ_TIMEOUT.as_secs(),
+        ),
     ];
     for (flag, set) in tcp_only {
         if set {
@@ -258,6 +269,7 @@ fn main() -> std::io::Result<()> {
     cfg.idle_teardown = (args.idle_teardown_secs != 0)
         .then(|| std::time::Duration::from_secs(args.idle_teardown_secs));
     cfg.handshake_timeout = std::time::Duration::from_secs(args.connect_timeout_secs);
+    cfg.proto.icreq_timeout = std::time::Duration::from_secs(args.icreq_timeout_secs);
     cfg.control_socket = Some(
         args.control_socket
             .unwrap_or_else(|| default_control_socket(args.transport)),
