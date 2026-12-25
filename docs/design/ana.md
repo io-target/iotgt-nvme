@@ -278,6 +278,7 @@ Settled with step 4 (issue #62):
 |---|---|
 | `SET_ANA_STATE` to the state the group already has | a change like any other, as in nvmet, which does not compare |
 | `SET_ANA_STATE` on a group the port does not list | the group is listed from then on: it is in the log also without a namespace, as after nvmet's `mkdir` of the group |
+| A notice that waits for an AER when the host clears AEC bit 11 or reads the log | it stays and answers the next AER, as in nvmet, which checks the bit and the mask only when it queues. There is never a second one beside it |
 
 ## 7. Decisions (requirements)
 

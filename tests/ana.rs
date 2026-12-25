@@ -4,11 +4,11 @@
 
 mod common;
 
-use common::{Client, NQN, ctl, ctl_socket, log_sqe, rw_sqe};
+use common::{Client, NQN, assert_silent, ctl, ctl_socket, log_sqe, rw_sqe};
 use iotgt_nvme::ana::{self, Group, state};
 use iotgt_nvme::config::NamespaceConfig;
 use iotgt_nvme::identify::IdentifyNamespace;
-use iotgt_nvme::spec::{Sqe, cns, io_opcode, log_page};
+use iotgt_nvme::spec::{Sqe, cns, feat, io_opcode, log_page};
 use iotgt_nvme::status;
 use iotgt_nvme::subsystem::MAX_NSID;
 use zerocopy::FromBytes;
@@ -553,4 +553,115 @@ fn set_ana_state_opens_and_closes_a_group() {
     assert_eq!(set_state(&socket, 9, "optimized")["ok"], true);
     assert_eq!(log_state(&mut admin, &read, 9), (8, Some(state::OPTIMIZED)));
     let _ = std::fs::remove_file(&socket);
+}
+
+/// The answer to an AER after a state change.
+const ANA_NOTICE: u32 = 0x000C_0302;
+/// Get Log Page, "Retain Asynchronous Event".
+const RAE: u32 = 1 << 15;
+
+/// Park an AER, change the state of group 1, and see the AER answered.
+fn change_notifies(admin: &mut Client, socket: &std::path::Path, state: &str) {
+    admin.post_aer(9);
+    assert_eq!(set_state(socket, 1, state)["ok"], true);
+    let cqe = admin.recv_response();
+    assert_eq!((cqe.cid.get(), cqe.result.get()), (9, ANA_NOTICE));
+}
+
+/// Without a Set Features from the host. A second change gives no second
+/// notice until the host has read the log without RAE.
+#[test]
+fn a_state_change_sends_one_notice_until_the_log_is_read() {
+    let (mut admin, socket) = target();
+    let read = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+    let mut retain = read;
+    retain.cdw10.set(retain.cdw10.get() | RAE);
+
+    change_notifies(&mut admin, &socket, "non-optimized");
+    // The AER stays parked over what follows: it is the next one answered.
+    admin.post_aer(10);
+    set_state(&socket, 1, "inaccessible");
+    assert_silent(&mut admin, "a host that has not read the log");
+    let state = log_state(&mut admin, &retain, 1);
+    assert_eq!(state, (2, Some(state::INACCESSIBLE)));
+    set_state(&socket, 1, "change");
+    assert_silent(&mut admin, "a host that read the log with RAE");
+    assert_eq!(log_state(&mut admin, &read, 1), (3, Some(state::CHANGE)));
+    assert_silent(&mut admin, "a host that has the last change");
+
+    set_state(&socket, 1, "optimized");
+    let cqe = admin.recv_response();
+    assert_eq!((cqe.cid.get(), cqe.result.get()), (10, ANA_NOTICE));
+    assert_eq!(log_state(&mut admin, &read, 1), (4, Some(state::OPTIMIZED)));
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn a_host_that_cleared_the_aec_bit_gets_no_notice() {
+    let (mut admin, socket) = target();
+    let read = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+    let set_aec = |admin: &mut Client, aec| {
+        let cqe = admin.set_features(feat::ASYNC_EVENT_CONFIG, aec, 4);
+        assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    };
+    // Namespace notices only.
+    set_aec(&mut admin, 1 << 8);
+    admin.post_aer(9);
+    set_state(&socket, 1, "inaccessible");
+    assert_silent(&mut admin, "a host with AEC bit 11 clear");
+    assert_eq!(
+        log_state(&mut admin, &read, 1),
+        (1, Some(state::INACCESSIBLE))
+    );
+    // It was not masked meanwhile.
+    set_aec(&mut admin, 1 << 11);
+    set_state(&socket, 1, "optimized");
+    assert_eq!(admin.recv_response().result.get(), ANA_NOTICE);
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// A notice that waits for an AER outlasts a log read and a cleared AEC bit,
+/// as in nvmet, and no second one is queued beside it.
+#[test]
+fn a_queued_notice_stays_the_only_one() {
+    let (mut admin, socket) = target();
+    let read = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+    for (chgcnt, name, state) in [
+        (1, "inaccessible", state::INACCESSIBLE),
+        (2, "optimized", state::OPTIMIZED),
+    ] {
+        assert_eq!(set_state(&socket, 1, name)["ok"], true);
+        assert_eq!(log_state(&mut admin, &read, 1), (chgcnt, Some(state)));
+    }
+    admin.set_features(feat::ASYNC_EVENT_CONFIG, 0, 4);
+    admin.post_aer(9);
+    assert_eq!(admin.recv_response().result.get(), ANA_NOTICE);
+    admin.post_aer(10);
+    assert_silent(&mut admin, "a host that got the notice");
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// The state is one of the port: the controllers of all its subsystems are
+/// told, but not a discovery controller. A change before the AER is posted
+/// is told too.
+#[test]
+fn every_nvm_controller_of_the_port_is_notified() {
+    const NQN_B: &str = "nqn.2026-06.io.iotgt:ana-b";
+    for nqn in [NQN_B, iotgt_nvme::fabrics::DISCOVERY_NQN] {
+        let (mut admin, mut other, socket) = start(|config| {
+            let mut second = config.proto.subsystems[0].clone();
+            second.nqn = NQN_B.into();
+            config.proto.subsystems.push(second);
+        });
+        other.connect_nqn(nqn, 0, 32, 0xFFFF, 1);
+        other.enable_controller(2);
+        change_notifies(&mut admin, &socket, "inaccessible");
+        other.post_aer(9);
+        if nqn == NQN_B {
+            assert_eq!(other.recv_response().result.get(), ANA_NOTICE);
+        } else {
+            assert_silent(&mut other, "discovery controller");
+        }
+        let _ = std::fs::remove_file(&socket);
+    }
 }

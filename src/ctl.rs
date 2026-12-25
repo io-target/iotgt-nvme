@@ -6,10 +6,11 @@
 //! Namespace mutations go through the subsystem's versioned table (IO
 //! threads pick them up via their generation caches) and nudge
 //! connected controllers' AERs through the `notify` callback (a mailbox
-//! send to the admin thread). `SET_HOST_DHCHAP` replaces a host's entry
-//! in the port's DH-HMAC-CHAP host table, which the next Connect and
-//! Negotiate read. Its secrets reach no reply, error or log line, and
-//! this module's copies of them are zeroed on drop.
+//! send to the admin thread), as does `SET_ANA_STATE`.
+//! `SET_HOST_DHCHAP` replaces a host's entry in the port's DH-HMAC-CHAP
+//! host table, which the next Connect and Negotiate read. Its secrets
+//! reach no reply, error or log line, and this module's copies of them are
+//! zeroed on drop.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,8 +101,8 @@ pub struct NvmeCtl {
     pub port: Arc<PortConfig<AnyBackend>>,
     /// Live controllers, for `LIST_CONTROLLER` and `GET_STATS`.
     pub registry: Arc<Registry>,
-    /// Invoked after any namespace change: routes a typed controller event to the
-    /// admin queue thread.
+    /// Invoked after a namespace or ANA state change: routes a typed
+    /// controller event to the admin queue thread.
     pub notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
     /// Full online CPU group (kernel cpulist) for each IO thread, indexed by
     /// io-thread number (qid n maps to io thread `(n-1) % len`). The thread is
@@ -344,6 +345,8 @@ impl NvmeCtl {
                     return Response::err(err);
                 }
                 info!(ana_grpid = grpid, %state, "ANA state changed");
+                // After the change: a log read that the notice causes sees it.
+                (self.notify)(CtrlEvent::AnaChanged);
                 Response::ok(None)
             }
             NvmeRequest::LIST_CONTROLLER => self.list_controller(),

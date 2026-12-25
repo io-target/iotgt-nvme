@@ -110,6 +110,9 @@ pub struct AdminState<B> {
     /// Namespace inventory changed since the host last read the
     /// Changed-NS log page.
     pub ns_changed: Cell<bool>,
+    /// An ANA change notice was sent, and the host has not read the ANA log
+    /// without RAE since: no further one is.
+    pub(crate) ana_masked: Cell<bool>,
     /// Connection teardown in progress: parked AERs must resolve so
     /// their slots stop counting as executing.
     pub closing: Cell<bool>,
@@ -130,6 +133,15 @@ impl<B> AdminState<B> {
             .borrow()
             .as_ref()
             .is_some_and(|session| session.pending())
+    }
+
+    /// The ANA log changed: notify the host, unless it disabled the notice
+    /// or has not read the log since the last one.
+    fn fire_ana_changed(&self) {
+        if self.aec.get() & crate::AEN_CFG_ANA_CHANGE != 0 && !self.ana_masked.replace(true) {
+            // Notice (2) | info ANA change (0x03) <<8 | ANA log page (0x0C) <<16.
+            self.queue_notice(0x000C_0302);
+        }
     }
 
     /// Complete one parked AER with `notice`, or the next one the host
@@ -214,8 +226,9 @@ impl<B: Backend> ConnCtx<B> {
                 aer_wakers: RefCell::new(Vec::new()),
                 // Optional notices enabled until the host programs AEC
                 // (nvmet behaves the same).
-                aec: Cell::new(crate::AEN_CFG_NS_ATTR),
+                aec: Cell::new(crate::AEN_CFG_NS_ATTR | crate::AEN_CFG_ANA_CHANGE),
                 ns_changed: Cell::new(false),
+                ana_masked: Cell::new(false),
                 closing: Cell::new(false),
                 retired: Cell::new(false),
                 auth: RefCell::new(None),
@@ -337,11 +350,11 @@ impl<B: Backend> ConnCtx<B> {
     /// Connect has bound it to a subsystem. Discovery controllers and
     /// not-yet-connected admin queues have no subsystem and are skipped.
     fn deliver(&self, ev: &CtrlEvent) {
+        let Role::Admin(admin) = &self.role else {
+            return;
+        };
         match ev {
             CtrlEvent::NsChanged { subsys } => {
-                let Role::Admin(admin) = &self.role else {
-                    return;
-                };
                 let matches = admin
                     .subsys
                     .borrow()
@@ -349,6 +362,11 @@ impl<B: Backend> ConnCtx<B> {
                     .is_some_and(|s| s.nqn.as_str() == &**subsys);
                 if matches {
                     self.fire_ns_changed();
+                }
+            }
+            CtrlEvent::AnaChanged => {
+                if admin.subsys.borrow().is_some() {
+                    admin.fire_ana_changed();
                 }
             }
         }

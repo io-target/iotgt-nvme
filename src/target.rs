@@ -146,8 +146,9 @@ pub(crate) fn warn_unlisted(ana: &AnaStates, nqn: &str, nsid: u32, grpid: u32) {
 }
 
 /// The NVMe control ops over `port`. `notify` routes a controller event
-/// (namespace change) to the admin queue thread; `groups` is each IO
-/// thread's online CPU group, reported per queue by `LIST_CONTROLLER`.
+/// (namespace or ANA state change) to the admin queue thread; `groups` is
+/// each IO thread's online CPU group, reported per queue by
+/// `LIST_CONTROLLER`.
 pub fn ctl_ops(
     port: &Arc<NvmePort>,
     notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
