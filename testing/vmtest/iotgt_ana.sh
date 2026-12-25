@@ -11,7 +11,9 @@
 # The cases run against kernel nvmet and then against iotgt-nvme with an
 # nvmetcli-format file of the same model. In the static cases, s1 to s4, what the
 # host shows must be the same (see `shown`); the r cases change states at run
-# time. Case k1 kills an iotgt process, so it runs against iotgt alone.
+# time. Three cases run against iotgt alone: k1 kills an iotgt process, t1 has
+# two separate targets, and t2 a TCP and an RDMA port in one file, where the
+# transport of the round is that of port A.
 #
 # "Port A is used" means that the counters of its path disk (nvmeXcYnZ) grew,
 # "port B is idle" that those of its path disk did not move at all.
@@ -40,16 +42,18 @@ HOSTNQN="nqn.2014-08.org.nvmexpress:uuid:$HOSTID"
 CFG=/sys/kernel/config/nvmet
 SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
-DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5 k1)
+# The transport of each port, and the address of each transport.
+declare -A TRTYPE=() ADDR=([tcp]=127.0.0.1)
+DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5 k1 t1 t2)
 NAMED_CASES=(r6 fixture s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
 FIO_OUT="$WORK/fio.out"
 FIO_PID=""
 IOTGT_LOG="$WORK/iotgt.log"
-IOTGT_PID=""
+IOTGT_PIDS=()
 LOOPS=()
-TR="" IP="" CASE="" TGT=nvmet
+TR="" CASE="" TGT=nvmet
 
 fail() {
 	log "[ana] $TGT $TR $CASE: FAIL ($*)"
@@ -103,9 +107,9 @@ nvmet_up() {
 	for p in A B; do
 		dir="$CFG/ports/${PORTID[$p]}"
 		mkdir "$dir"
-		echo "$TR" > "$dir/addr_trtype"
+		echo "${TRTYPE[$p]}" > "$dir/addr_trtype"
 		echo ipv4 > "$dir/addr_adrfam"
-		echo "$IP" > "$dir/addr_traddr"
+		echo "${ADDR[${TRTYPE[$p]}]}" > "$dir/addr_traddr"
 		echo "${SVCID[$p]}" > "$dir/addr_trsvcid"
 	done
 	for s in "$@"; do nvmet_set_state ${s//:/ }; done
@@ -122,32 +126,60 @@ nvmet_down() {
 	for d in "$SUB"/namespaces/*; do [ ! -d "$d" ] || rmdir "$d"; done
 	[ ! -d "$SUB" ] || rmdir "$SUB"
 }
-# iotgt_up GROUPS STATE...: the model of nvmet_up from an nvmetcli-format file;
-# one process for each port, the second a child of the first.
-iotgt_up() {
-	local nsid=0 grp p s g state ports="" groups namespaces=""
-	for grp in $1; do
+# iotgt_file FILE PORTS ATTRS GROUPS STATE...: the model of nvmet_up as an
+# nvmetcli-format file, with these PORTS only; ATTRS are more attributes of the
+# subsystem.
+iotgt_file() {
+	local file="$1" with="$2" attrs="$3" nsid=0 grp p s g state ports="" groups namespaces=""
+	for grp in $4; do
 		nsid=$((nsid + 1))
 		namespaces+="${namespaces:+, }{\"nsid\": $nsid, \"enable\": 1, \"ana_grpid\": $grp, \"device\": {\"path\": \"${LOOPS[$nsid - 1]}\"}}"
 	done
-	shift
-	for p in A B; do
+	shift 4
+	for p in $with; do
 		groups=""
 		for s in "$@"; do
 			IFS=: read -r s g state <<<"$s"
 			[ "$s" != "$p" ] || groups+="${groups:+, }{\"grpid\": $g, \"ana\": {\"state\": \"$state\"}}"
 		done
 		ports+="${ports:+, }{\"portid\": ${PORTID[$p]}, \"subsystems\": [\"$NQN\"], \"ana_groups\": [$groups],
-			\"addr\": {\"trtype\": \"$TR\", \"adrfam\": \"ipv4\", \"traddr\": \"$IP\", \"trsvcid\": \"${SVCID[$p]}\"}}"
+			\"addr\": {\"trtype\": \"${TRTYPE[$p]}\", \"adrfam\": \"ipv4\", \"traddr\": \"${ADDR[${TRTYPE[$p]}]}\", \"trsvcid\": \"${SVCID[$p]}\"}}"
 	done
-	cat > "$WORK/iotgt.json" <<-JSON
+	cat > "$file" <<-JSON
 		{ "ports": [$ports],
-		  "subsystems": [{"nqn": "$NQN", "attr": {"allow_any_host": "1"}, "namespaces": [$namespaces]}] }
+		  "subsystems": [{"nqn": "$NQN", "attr": {"allow_any_host": "1"$attrs}, "namespaces": [$namespaces]}] }
 	JSON
+}
+# iotgt_start TRANSPORT FILE SOCKET: serve the FILE's ports of that TRANSPORT.
+iotgt_start() {
 	[ -x "$BIN" ] || fail "$BIN is missing (build on the host: cargo build --release)"
-	"$BIN" --transport "$TR" --config "$WORK/iotgt.json" --io-threads 2 \
-		--control-socket "$WORK/iotgt.sock" > "$IOTGT_LOG" 2>&1 &
-	IOTGT_PID=$!
+	"$BIN" --transport "$1" --config "$2" --io-threads 2 \
+		--control-socket "$3" >> "$IOTGT_LOG" 2>&1 &
+	IOTGT_PIDS+=($!)
+}
+# iotgt_up GROUPS STATE...: the model of nvmet_up; one process for each port. The
+# second is a child of the first, but in t1 and t2 a target started by itself.
+# Its control socket has the same name in every case.
+iotgt_up() {
+	local file="$WORK/iotgt.json" sock="$WORK/iotgt.sock"
+	: > "$IOTGT_LOG"
+	case "$CASE" in
+	t1)
+		iotgt_file "$file" A ', "cntlid_min": "1", "cntlid_max": "100"' "$@"
+		iotgt_file "$file.2" B ', "cntlid_min": "101", "cntlid_max": "200"' "$@"
+		iotgt_start "$TR" "$file" "$sock"
+		iotgt_start "$TR" "$file.2" "$sock.port2"
+		;;
+	t2)
+		iotgt_file "$file" "A B" "" "$@"
+		iotgt_start "${TRTYPE[A]}" "$file" "$sock"
+		iotgt_start "${TRTYPE[B]}" "$file" "$sock.port2"
+		;;
+	*)
+		iotgt_file "$file" "A B" "" "$@"
+		iotgt_start "$TR" "$file" "$sock"
+		;;
+	esac
 	for _ in $(seq 1 150); do
 		[ "$(grep -c '^iotgt.* listening on ' "$IOTGT_LOG")" != 2 ] || return 0
 		sleep 0.1
@@ -162,10 +194,10 @@ iotgt_set_state() {
 		fail "SET_ANA_STATE $*"
 }
 iotgt_down() {
-	[ -n "$IOTGT_PID" ] || return 0
-	kill "$IOTGT_PID" 2>/dev/null || true
-	wait "$IOTGT_PID" 2>/dev/null || true
-	IOTGT_PID=""
+	[ ${#IOTGT_PIDS[@]} != 0 ] || return 0
+	kill "${IOTGT_PIDS[@]}" 2>/dev/null || true
+	wait "${IOTGT_PIDS[@]}" 2>/dev/null || true
+	IOTGT_PIDS=()
 	# Port B's process ends after its parent, and nvmet needs its port next.
 	for _ in $(seq 1 100); do pgrep -f "$WORK/iotgt.json" >/dev/null || return 0; sleep 0.1; done
 	fail "iotgt's process of port B did not end"
@@ -190,10 +222,11 @@ path() {
 	done
 	return 1
 }
-# head_dev NSID: the multipath block device.
+# head_dev NSID [PORT]: the multipath block device, found by the path of that
+# port, A by default.
 head_dev() {
 	local p
-	p=$(path A "$1") || return 1
+	p=$(path "${2:-A}" "$1") || return 1
 	basename "$p" | sed -E 's|^(nvme[0-9]+)c[0-9]+(n[0-9]+)$|/dev/\1\2|'
 }
 # wait_ana PORT NSID STATE: until the host shows that state for the path.
@@ -214,7 +247,7 @@ wait_dev() {
 connect_both() {
 	local p
 	for p in A B; do
-		nvme connect -t "$TR" -a "$IP" -s "${SVCID[$p]}" -n "$NQN" \
+		nvme connect -t "${TRTYPE[$p]}" -a "${ADDR[${TRTYPE[$p]}]}" -s "${SVCID[$p]}" -n "$NQN" \
 			--hostnqn="$HOSTNQN" --hostid="$HOSTID" || fail "connect to port $p"
 	done
 }
@@ -357,14 +390,18 @@ case_s3() {
 		fail "Identify Namespace: nuse is $(id_ns A nuse) on port A, $(id_ns B nuse) on port B"
 	dmesg_clean
 }
-case_r1() {
-	start "1" A:1:optimized B:1:inaccessible
+# failover: from port A to port B under fio.
+failover() {
 	fio_bg 30
 	window A
 	switch_to B A
 	window B
 	fio_ok
 	dmesg_clean
+}
+case_r1() {
+	start "1" A:1:optimized B:1:inaccessible
+	failover
 }
 case_r2() {
 	start "1" A:1:optimized B:1:inaccessible
@@ -478,12 +515,40 @@ case_k1() {
 	fio_bg 30
 	window B
 	before=$(ios A)
-	pkill -KILL -P "$IOTGT_PID" || fail "no process of port B"
+	pkill -KILL -P "${IOTGT_PIDS[0]}" || fail "no process of port B"
 	for _ in $(seq 1 300); do [ "$(ios A)" = "$before" ] || break; sleep 0.1; done
 	window A
 	fio_ok
 	lines=$(section begin) || fail "the kernel log lost the case's marker"
 	! grep -E 'no available path|I/O error' <<<"$lines" || fail "IO failed"
+}
+# one_device: the paths of both ports belong to one multipath device.
+one_device() {
+	local p c
+	for p in A B; do
+		c=$(ctrl "$p")
+		log "[ana] $TGT $TR $CASE: port $p: $c, $(cat "/sys/class/nvme/$c/transport")," \
+			"cntlid $(cat "/sys/class/nvme/$c/cntlid"), path of $(head_dev 1 "$p")"
+	done
+	[ "$(head_dev 1 A)" = "$(head_dev 1 B)" ] || fail "the paths are not of one device"
+}
+# Two targets that do not know of each other: a file, a cntlid range and a start
+# for each.
+case_t1() {
+	local a b
+	start "1" A:1:optimized B:1:inaccessible
+	one_device
+	a=$(cat "/sys/class/nvme/$(ctrl A)/cntlid") b=$(cat "/sys/class/nvme/$(ctrl B)/cntlid")
+	[ "$a" -ge 1 ] && [ "$a" -le 100 ] && [ "$b" -ge 101 ] && [ "$b" -le 200 ] ||
+		fail "a cntlid is not in the range of its target"
+	failover
+}
+# One file with a TCP and an RDMA port, served by a start for each transport.
+case_t2() {
+	if [ "$TR" = tcp ]; then TRTYPE[B]=rdma; else TRTYPE[B]=tcp; fi
+	start "1" A:1:optimized B:1:inaccessible
+	one_device
+	failover
 }
 # The fixtures of the ANA log builder's unit test, written by
 # testing/capture-ana-fixtures.sh to tests/fixtures/ana/. `#` lines are
@@ -568,7 +633,7 @@ cleanup() {
 	set +e
 	[ -n "$FIO_PID" ] && kill "$FIO_PID" 2>/dev/null
 	nvme disconnect -n "$NQN" >/dev/null 2>&1
-	[ -z "$IOTGT_PID" ] || kill "$IOTGT_PID"
+	[ ${#IOTGT_PIDS[@]} = 0 ] || kill "${IOTGT_PIDS[@]}"
 	nvmet_down 2>/dev/null
 	local l
 	for l in "${LOOPS[@]}"; do losetup -d "$l"; done
@@ -590,6 +655,7 @@ done
 modprobe -a nvme-tcp nvme-rdma nvmet nvmet-tcp nvmet-rdma loop
 . "$TESTING/common/rxe.sh"
 rxe_setup || fail "rxe bring-up (no netdev/IP)"
+ADDR[rdma]="$RXE_IP"
 log "[ana] guest kernel $(uname -r); rxe $RXE_DEV ip=$RXE_IP; $(nvme version | head -1); $(fio --version)"
 # With both paths usable, a case relies on the first connected one being used.
 [ "$(cat /sys/module/nvme_core/parameters/multipath)" = Y ] &&
@@ -604,10 +670,10 @@ for n in 1 2 3; do
 done
 
 for TR in tcp rdma; do
-	if [ "$TR" = tcp ]; then IP=127.0.0.1; else IP="$RXE_IP"; fi
 	for CASE in "${CASES[@]}"; do
+		TRTYPE=([A]=$TR [B]=$TR)	# t2 changes it
 		for TGT in nvmet iotgt; do
-			case "$TGT $CASE" in "nvmet k1" | "iotgt fixture") continue ;; esac
+			case "$TGT $CASE" in "nvmet k1" | "nvmet t1" | "nvmet t2" | "iotgt fixture") continue ;; esac
 			mark begin
 			: > "$FIO_OUT"
 			"case_$CASE"
