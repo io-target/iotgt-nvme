@@ -121,7 +121,7 @@ cargo run --release --example loadgen -- \
 
 | Area | Modules |
 |---|---|
-| sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` (DH-HMAC-CHAP messages), `tls_psk` (what a TLS port parses before a handshake: the first 8 bytes, the PSK identity) |
+| sans-IO codec | `spec`, `pdu`, `identify`, `fabrics`, `status`, `digest`, `auth` (DH-HMAC-CHAP messages), `tls_psk` (what a TLS port parses before a handshake: the first 8 bytes, the PSK identity), `ana` (the ANA log page) |
 | command execution | `dispatch`, `admin`, `io`, `fabrics_exec`, `auth_exec` (the DH-HMAC-CHAP exchange and its gate), `dhchap` (secrets, key transform, responses) with `ffdhe` (the RFC 7919 groups, DH key pairs and shared secrets), `offload` (helper threads for the FFDHE work, awaited on the admin ring), `concat` (the TLS PSKs that secure channel concatenation generated, one table per port), `controller` (CC/CSTS), `sqhd` (SQ-head flow control), `liveness` (keep-alive, TBKAS, controller-gone fan-out, one tick shared by both transports), mirroring kernel nvmet's `core.c` |
 | target model | `subsystem`, `registry`, `event` (`CtrlEvent`) |
 | NVMe side of the harness | `config` (`NvmeConfig`), `nvmet` (the nvmetcli JSON schema), `target` (port model `NvmePort`, qid routing), `ctl` (NVMe control ops as `CtlOps`), `client` (`list`/`stat` renderers) |
@@ -141,7 +141,7 @@ same `Queue`, with one reap loop in place of the recv and send loops.
 
 - **The codec modules stay sans-IO**: no sockets, no async, no
   allocation-driven APIs in `spec`/`pdu`/`identify`/`fabrics`/`status`/
-  `digest`/`auth`/`tls_psk` — the decoder fuzz test and the control-thread
+  `digest`/`auth`/`tls_psk`/`ana` — the decoder fuzz test and the control-thread
   handshake depend on it (`tests/layering.rs` scans those modules for IO/transport
   imports, since they share a package with the transports).
 - Protocol behavior mirrors kernel nvmet (`drivers/nvme/target/tcp.c`);

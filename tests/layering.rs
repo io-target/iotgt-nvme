@@ -16,7 +16,7 @@
 //! test. `use` trees are flattened first: a grouped path hides nothing.
 
 const CODEC: &[&str] = &[
-    "spec", "pdu", "identify", "fabrics", "status", "digest", "auth", "tls_psk",
+    "spec", "pdu", "identify", "fabrics", "status", "digest", "auth", "tls_psk", "ana",
 ];
 
 /// The crates a codec module may name.
