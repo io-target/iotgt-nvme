@@ -11,7 +11,9 @@
 # The cases run against kernel nvmet and then against iotgt-nvme with an
 # nvmetcli-format file of the same model. In the static cases, s1 to s4, what the
 # host shows must be the same (see `shown`); the r cases change states at run
-# time. Case k1 kills an iotgt process, so it runs against iotgt alone.
+# time. Three cases run against iotgt alone: k1 kills an iotgt process, t1 has
+# two separate targets, and t2 a TCP and an RDMA port in one file, where the
+# transport of the round is that of port A.
 #
 # "Port A is used" means that the counters of its path disk (nvmeXcYnZ) grew,
 # "port B is idle" that those of its path disk did not move at all.
@@ -42,7 +44,7 @@ SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
 # The transport of each port, and the address of each transport.
 declare -A TRTYPE=() ADDR=([tcp]=127.0.0.1)
-DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5 k1)
+DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5 k1 t1 t2)
 NAMED_CASES=(r6 fixture s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
@@ -155,12 +157,29 @@ iotgt_start() {
 		--control-socket "$3" >> "$IOTGT_LOG" 2>&1 &
 	IOTGT_PIDS+=($!)
 }
-# iotgt_up GROUPS STATE...: the model of nvmet_up; one process for each port, the
-# second a child of the first.
+# iotgt_up GROUPS STATE...: the model of nvmet_up; one process for each port. The
+# second is a child of the first, but in t1 and t2 a target started by itself.
+# Its control socket has the same name in every case.
 iotgt_up() {
+	local file="$WORK/iotgt.json" sock="$WORK/iotgt.sock"
 	: > "$IOTGT_LOG"
-	iotgt_file "$WORK/iotgt.json" "A B" "" "$@"
-	iotgt_start "$TR" "$WORK/iotgt.json" "$WORK/iotgt.sock"
+	case "$CASE" in
+	t1)
+		iotgt_file "$file" A ', "cntlid_min": "1", "cntlid_max": "100"' "$@"
+		iotgt_file "$file.2" B ', "cntlid_min": "101", "cntlid_max": "200"' "$@"
+		iotgt_start "$TR" "$file" "$sock"
+		iotgt_start "$TR" "$file.2" "$sock.port2"
+		;;
+	t2)
+		iotgt_file "$file" "A B" "" "$@"
+		iotgt_start "${TRTYPE[A]}" "$file" "$sock"
+		iotgt_start "${TRTYPE[B]}" "$file" "$sock.port2"
+		;;
+	*)
+		iotgt_file "$file" "A B" "" "$@"
+		iotgt_start "$TR" "$file" "$sock"
+		;;
+	esac
 	for _ in $(seq 1 150); do
 		[ "$(grep -c '^iotgt.* listening on ' "$IOTGT_LOG")" != 2 ] || return 0
 		sleep 0.1
@@ -203,10 +222,11 @@ path() {
 	done
 	return 1
 }
-# head_dev NSID: the multipath block device.
+# head_dev NSID [PORT]: the multipath block device, found by the path of that
+# port, A by default.
 head_dev() {
 	local p
-	p=$(path A "$1") || return 1
+	p=$(path "${2:-A}" "$1") || return 1
 	basename "$p" | sed -E 's|^(nvme[0-9]+)c[0-9]+(n[0-9]+)$|/dev/\1\2|'
 }
 # wait_ana PORT NSID STATE: until the host shows that state for the path.
@@ -502,6 +522,34 @@ case_k1() {
 	lines=$(section begin) || fail "the kernel log lost the case's marker"
 	! grep -E 'no available path|I/O error' <<<"$lines" || fail "IO failed"
 }
+# one_device: the paths of both ports belong to one multipath device.
+one_device() {
+	local p c
+	for p in A B; do
+		c=$(ctrl "$p")
+		log "[ana] $TGT $TR $CASE: port $p: $c, $(cat "/sys/class/nvme/$c/transport")," \
+			"cntlid $(cat "/sys/class/nvme/$c/cntlid"), path of $(head_dev 1 "$p")"
+	done
+	[ "$(head_dev 1 A)" = "$(head_dev 1 B)" ] || fail "the paths are not of one device"
+}
+# Two targets that do not know of each other: a file, a cntlid range and a start
+# for each.
+case_t1() {
+	local a b
+	start "1" A:1:optimized B:1:inaccessible
+	one_device
+	a=$(cat "/sys/class/nvme/$(ctrl A)/cntlid") b=$(cat "/sys/class/nvme/$(ctrl B)/cntlid")
+	[ "$a" -ge 1 ] && [ "$a" -le 100 ] && [ "$b" -ge 101 ] && [ "$b" -le 200 ] ||
+		fail "a cntlid is not in the range of its target"
+	failover
+}
+# One file with a TCP and an RDMA port, served by a start for each transport.
+case_t2() {
+	if [ "$TR" = tcp ]; then TRTYPE[B]=rdma; else TRTYPE[B]=tcp; fi
+	start "1" A:1:optimized B:1:inaccessible
+	one_device
+	failover
+}
 # The fixtures of the ANA log builder's unit test, written by
 # testing/capture-ana-fixtures.sh to tests/fixtures/ana/. `#` lines are
 # comments, the others `key value`:
@@ -622,10 +670,10 @@ for n in 1 2 3; do
 done
 
 for TR in tcp rdma; do
-	TRTYPE=([A]=$TR [B]=$TR)
 	for CASE in "${CASES[@]}"; do
+		TRTYPE=([A]=$TR [B]=$TR)	# t2 changes it
 		for TGT in nvmet iotgt; do
-			case "$TGT $CASE" in "nvmet k1" | "iotgt fixture") continue ;; esac
+			case "$TGT $CASE" in "nvmet k1" | "nvmet t1" | "nvmet t2" | "iotgt fixture") continue ;; esac
 			mark begin
 			: > "$FIO_OUT"
 			"case_$CASE"
