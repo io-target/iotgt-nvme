@@ -4,9 +4,8 @@
 
 mod common;
 
-use common::{Client, NQN};
+use common::{Client, NQN, log_sqe};
 use iotgt_nvme::fabrics::{self, ConnectCommand, ConnectData, fctype};
-use iotgt_nvme::pdu::PduKind;
 use iotgt_nvme::{spec, status};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
@@ -36,40 +35,8 @@ fn connect_discovery(client: &mut Client) {
     assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "discovery connect");
 }
 
-/// Get Log Page for page `lid`, `len` bytes.
-fn log_sqe(lid: u8, cid: u16, offset: u64, len: u32) -> spec::Sqe {
-    let mut sqe = spec::Sqe::zeroed();
-    sqe.opcode = spec::admin_opcode::GET_LOG_PAGE;
-    sqe.flags = spec::CMD_FLAGS_SGL_METABUF;
-    sqe.cid.set(cid);
-    let numd = len / 4 - 1;
-    sqe.cdw10.set(u32::from(lid) | (numd << 16));
-    #[allow(clippy::cast_possible_truncation)]
-    sqe.cdw12.set(offset as u32);
-    sqe.cdw13.set(u32::try_from(offset >> 32).unwrap());
-    sqe.dptr.length.set(len);
-    sqe.dptr.sgl_type = spec::sgl::TYPE_TRANSPORT_DATA_BLOCK;
-    sqe
-}
-
-/// Get Log Page: returns the payload (data may arrive as C2HData with
-/// SUCCESS elision — no response capsule follows).
-fn get_log(client: &mut Client, lid: u8, cid: u16, offset: u64, len: u32) -> Vec<u8> {
-    client.send_capsule(&log_sqe(lid, cid, offset, len), &[]);
-    let (decoded, payload) = client.recv_pdu();
-    let PduKind::C2HData { success, last, .. } = decoded.kind else {
-        panic!("expected C2HData, got {:?}", decoded.kind);
-    };
-    assert!(last);
-    if !success {
-        let cqe = client.recv_response();
-        assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "get log page");
-    }
-    payload
-}
-
 fn get_disc_log(client: &mut Client, cid: u16, offset: u64, len: u32) -> Vec<u8> {
-    get_log(client, spec::log_page::DISCOVERY, cid, offset, len)
+    client.get_log(&log_sqe(spec::log_page::DISCOVERY, cid, offset, len))
 }
 
 #[test]
@@ -147,7 +114,7 @@ fn log_pages_are_as_long_as_asked_or_refused() {
         spec::log_page::FW_SLOT,
         spec::log_page::CHANGED_NS,
     ] {
-        let page = get_log(&mut client, lid, 5, 0, max);
+        let page = client.get_log(&log_sqe(lid, 5, 0, max));
         assert_eq!(page.len(), iotgt_nvme::ADMIN_DATA_MAX, "page {lid:#x}");
         assert!(page.iter().all(|&b| b == 0), "page {lid:#x}");
     }
