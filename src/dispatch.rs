@@ -131,6 +131,21 @@ impl<B> AdminState<B> {
             .as_ref()
             .is_some_and(|session| session.pending())
     }
+
+    /// Complete one parked AER with `notice`, or the next one the host
+    /// posts. A single pending notice of a kind suffices (the host reads
+    /// everything again), so coalesce rather than letting the queue grow
+    /// unbounded when no AER is posted.
+    fn queue_notice(&self, notice: u32) {
+        let mut events = self.events.borrow_mut();
+        if !events.contains(&notice) {
+            events.push_back(notice);
+        }
+        drop(events);
+        for waker in self.aer_wakers.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
 }
 
 /// IO-queue state.
@@ -350,19 +365,8 @@ impl<B: Backend> ConnCtx<B> {
             return;
         }
         // AER result DW0: type Notice (2) | info NS_ATTR_CHANGED (0) <<8
-        // | Changed-NS log page (0x04) <<16. A single pending NS_ATTR
-        // notice suffices (the host rescans everything on read), so
-        // coalesce rather than letting the queue grow unbounded when no
-        // AER is posted.
-        const NS_ATTR_NOTICE: u32 = 0x0004_0002;
-        let mut events = admin.events.borrow_mut();
-        if !events.contains(&NS_ATTR_NOTICE) {
-            events.push_back(NS_ATTR_NOTICE);
-        }
-        drop(events);
-        for waker in admin.aer_wakers.borrow_mut().drain(..) {
-            waker.wake();
-        }
+        // | Changed-NS log page (0x04) <<16.
+        admin.queue_notice(0x0004_0002);
     }
 }
 
