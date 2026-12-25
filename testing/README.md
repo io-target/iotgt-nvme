@@ -33,7 +33,7 @@ A test that uses this server says so in its header, beside
 # vmtest-target: runner
 ```
 
-The RDMA, affinity, DH-HMAC-CHAP and TLS tests have no such line: they
+The RDMA, affinity, DH-HMAC-CHAP, TLS and ANA tests have no such line: they
 start their own server inside the guest, and get none from the launcher
 there (it would take the port several of them use).
 
@@ -73,6 +73,13 @@ testing/run_dhchap.sh
 # and keyutils
 testing/run_tls.sh
 testing/run_tls.sh sha256 wrong-key   # only the cases named
+
+# ANA: the stock host against kernel nvmet alone, one subsystem on two
+# ports, over TCP and soft-RoCE: the cases of docs/design/ana.md, section 9.
+# s1 to s3 have static states
+testing/run_ana.sh
+testing/run_ana.sh s1 s3              # only the cases named
+testing/run_ana.sh s4                 # nvme_core.multipath=N; only when named
 
 # xfstests (./check -g quick) over both transports, iotgt or nvmet
 testing/iotgt_xfstests.sh
