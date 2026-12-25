@@ -28,8 +28,9 @@ it, and how to test it.
   done (issue #58); the rows that named them say so. Step 2 is done too
   (issue #60): section 5 shows the state before it. There, the rows
   "Log pages" and "Namespace model" give the line numbers of `main` at
-  `c56a335`; all others are those of `c2d5485`. Step 3 is issue #61; what
-  it had to settle beyond this plan is at the end of §6.3.
+  `c56a335`; all others are those of `c2d5485`. Step 3 is issue #61 and
+  step 4 issue #62; what they had to settle beyond this plan is at the
+  end of §6.3.
 
 ## 1. The question
 
@@ -356,8 +357,7 @@ shape of `run_dhchap.sh`): a stock Linux host and nvme-cli. Every case
 runs on **TCP and rxe**, and against **kernel nvmet and iotgt** except
 where it says iotgt only; the script compares what the host shows, for
 the groups that have namespaces. Two ports, one subsystem, a
-file-backed namespace. The script runs R1-R6 against nvmet alone until
-step 4 of §8 adds iotgt to them.
+file-backed namespace.
 
 | # | Case | Expect |
 |---|---|---|

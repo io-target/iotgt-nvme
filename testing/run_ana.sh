@@ -1,9 +1,8 @@
 #!/bin/bash
 # Build the iotgt-nvme release binary on the host, then run the ANA
 # (Asymmetric Namespace Access) cases of docs/design/ana.md, section 9, inside
-# the vmtest guest: kernel nvmet with one subsystem on two ports, driven by the
-# stock Linux host and nvme-cli over TCP and over soft-RoCE. The static cases
-# (s1 to s4) run against iotgt-nvme too, and the host must show the same.
+# the vmtest guest: kernel nvmet and then iotgt-nvme with one subsystem on two
+# ports, driven by the stock Linux host and nvme-cli over TCP and over soft-RoCE.
 # Ends with `[ana] RESULT: PASS`.
 #
 #   testing/run_ana.sh           # every case but those that run only when named
