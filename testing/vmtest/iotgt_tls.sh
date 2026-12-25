@@ -17,6 +17,9 @@
 # each side's own outcome is asserted and the difference is printed as
 # expected.
 #
+# A connect that kernel nvmet must refuse is made again, twice at most, when
+# nvmet lost its Failure1 (common/nvmet_failure1.sh); the record says so.
+#
 # Layout. Host and target must not share TLS state, or the failure cases
 # cannot be built on one machine:
 #   - the target lives in a network namespace of its own, reached over a veth
@@ -122,6 +125,7 @@ set -euo pipefail
 
 . "$(dirname "$0")/../common/vt.sh"
 . "$(dirname "$0")/../common/root.sh"
+. "$(dirname "$0")/../common/nvmet_failure1.sh"
 REPO="${IOTGT_REPO:-$(iotgt_top)}"
 BIN="$REPO/target/release/iotgt-nvme"
 vt_require_root
@@ -400,6 +404,7 @@ done
 for s in "key 0, status -13" "PSK 00000000" "key crc mismatch"; do
 	[ "$(norm <<<"$s")" = "$s" ] || fail "norm changes '$s'"
 done
+nvmet_lost_failure1_selftest "$WORK/selftest.kmsg" || fail "nvmet_lost_failure1 is wrong about a recorded kernel log"
 # A target log without colors and timestamps.
 plain_log() { sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9TZ:.-]+ +//'; }
 
@@ -412,9 +417,11 @@ fio_verify() {
 
 # run_case TARGET NAME HOSTIDX MODE KEYIDX SECRET: one connect. Writes the
 # comparable part to $WORK/<target>.<name>.cmp and the full record to .txt.
+# With TRY set it is that connect made again: the kernel log section gets a
+# marker of its own, the files are written anew.
 run_case() {
 	local t="$1" name="$2" hi="$3" mode="$4" ki="$5" secret="$6"
-	local out="$WORK/$t.$name" tag="tls-$t-$name" rc ctrl=no ns=no fio=- cname="" dev="" sysfs="-"
+	local out="$WORK/$t.$name" tag="tls-$t-$name${TRY:+-try$TRY}" rc ctrl=no ns=no fio=- cname="" dev="" sysfs="-"
 	local args=() t0 t1 ioff=0 renew=()
 	[ "$mode" = tls ] && args+=(--tls --tls-key="${HOSTKEY[$ki]}")
 	[ "$mode" = auto ] && args+=(--tls)
@@ -814,12 +821,18 @@ check_differs() {
 
 # run_cases TARGET CASE...: every selected case against the target that is up.
 run_cases() {
-	local t="$1" c name hi mode ki secret want
+	local t="$1" c name hi mode ki secret want try
 	shift
 	for c in "$@"; do
 		IFS='|' read -r name hi mode ki secret want <<<"$c"
 		sel "$name" || continue
 		run_case "$t" "$name" "$hi" "$mode" "$ki" "$secret"
+		for try in 2 3; do
+			[[ "$t" == nvmet* ]] && [ "$want" = refused ] || break	# never iotgt
+			nvmet_lost_failure1 "$WORK/$t.$name.kmsg" || break
+			log "[tls] $t $name: kernel nvmet closed the connection before it sent its Failure1, and the host waited for its admin timeout (connect took $(sed -n 's/^connect took: //p' "$WORK/$t.$name.txt"); issue #54): connect $try of 3"
+			TRY=$try run_case "$t" "$name" "$hi" "$mode" "$ki" "$secret"
+		done
 	done
 }
 # cmp_cases REF TARGET LABEL-PREFIX CASE...
