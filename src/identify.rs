@@ -48,7 +48,16 @@ pub struct IdentifyController {
     pub rsvd270: [u8; 50],
     /// Keep-alive support granularity in 100ms units.
     pub kas: U16,
-    pub rsvd322: [u8; 190],
+    pub rsvd322: [u8; 20],
+    /// ANA transition time in seconds.
+    pub anatt: u8,
+    /// ANA capabilities: the states that can be reported.
+    pub anacap: u8,
+    /// Highest ANA group id.
+    pub anagrpmax: U32,
+    /// Number of ANA groups.
+    pub nanagrpid: U32,
+    pub rsvd352: [u8; 160],
     /// SQ entry size (required 0x66 on fabrics).
     pub sqes: u8,
     /// CQ entry size (required 0x44 on fabrics).
@@ -129,6 +138,10 @@ pub mod cmic {
     /// per-controller path device (`/dev/nvmeXcYnZ`) — see the host gate
     /// `nvme_mpath_alloc_disk` (`NVME_CTRL_CMIC_MULTI_CTRL`).
     pub const MULTI_CTRL: u8 = 1 << 1;
+    /// ANA reporting. A Linux host then reads the ANA log (LID 0Ch) at
+    /// connect, and refuses the controller if that fails
+    /// (`nvme_mpath_init_identify`).
+    pub const ANA: u8 = 1 << 3;
 }
 
 /// NSFEAT bits (Identify Namespace: namespace features).
@@ -234,6 +247,8 @@ const _: () = {
     // Spot-check critical offsets against the spec.
     assert!(core::mem::offset_of!(IdentifyController, cntlid) == 78);
     assert!(core::mem::offset_of!(IdentifyController, kas) == 320);
+    assert!(core::mem::offset_of!(IdentifyController, anatt) == 342);
+    assert!(core::mem::offset_of!(IdentifyController, nanagrpid) == 348);
     assert!(core::mem::offset_of!(IdentifyController, sqes) == 512);
     assert!(core::mem::offset_of!(IdentifyController, sgls) == 536);
     assert!(core::mem::offset_of!(IdentifyController, subnqn) == 768);
