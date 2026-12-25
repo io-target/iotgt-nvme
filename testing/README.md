@@ -133,10 +133,10 @@ Every setting has a default and can be overridden per run:
 | Variable | Meaning |
 |----------|---------|
 | `VMTEST_KERNEL` | kernel to boot, in any form `vng --run` takes (default: the running kernel) |
-| `VMTEST_NUMA_NODES` | guest NUMA nodes (4 here, so the affinity test has something to check) |
+| `VMTEST_NUMA_NODES` | guest NUMA nodes (2; `run_affinity.sh`: 4) |
 | `VMTEST_RWDIR` | extra host directories to share read-write |
 | `VMTEST_GUEST_ENV` | extra `NAME=VALUE` pairs to forward into the guest |
-| `VMTEST_CPUS`, `VMTEST_MEM` | guest sizing (16, 8G) |
+| `VMTEST_CPUS`, `VMTEST_MEM` | guest sizing (4, 4G; `run_affinity.sh`: 16, 8G) |
 | `VMTEST_NET`, `VMTEST_NET2` | user-mode NICs (both on; NET2 serves the two-NIC tests) |
 | `VMTEST_MASK=0` | stop hiding `$HOME/.ssh` from the guest |
 | `IOTGT_TARGET` | `guest` (default) or `host`: where `run_interop.sh` and `run_vmtest.sh` run the server |
@@ -178,6 +178,9 @@ records and a lock, and a second run in it ends at once with exit code 2.
 An open `runner.sh --shell` counts as a run.
 `run_interop.sh` and `run_vmtest.sh` also share files under `target/`, so
 only one of these two runs in a checkout.
+
+A run takes 4 CPUs and 4 GB. `run_affinity.sh` takes 16 CPUs and 8 GB; it
+checks CPU placement, so run it alone.
 
 ## Reusing it elsewhere
 
