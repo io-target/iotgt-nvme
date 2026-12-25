@@ -8,10 +8,10 @@
 # the ANA states are written before the subsystem is linked, so that the host
 # sees the start states when it connects. The host connects to A first.
 #
-# The static cases, s1 to s4, run against kernel nvmet and then against
-# iotgt-nvme with an nvmetcli-format file of the same model; what the host shows
-# must be the same (see `shown`). The other cases change states at run time,
-# which iotgt cannot do yet, and run against nvmet alone.
+# The cases run against kernel nvmet and then against iotgt-nvme with an
+# nvmetcli-format file of the same model. In the static cases, s1 to s4, what the
+# host shows must be the same (see `shown`); the r cases change states at run
+# time. Case k1 kills an iotgt process, so it runs against iotgt alone.
 #
 # "Port A is used" means that the counters of its path disk (nvmeXcYnZ) grew,
 # "port B is idle" that those of its path disk did not move at all.
@@ -40,9 +40,8 @@ HOSTNQN="nqn.2014-08.org.nvmexpress:uuid:$HOSTID"
 CFG=/sys/kernel/config/nvmet
 SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
-DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5)
+DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5 k1)
 NAMED_CASES=(r6 fixture s4)
-IOTGT_CASES=(s1 s2 s3 s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
 FIO_OUT="$WORK/fio.out"
@@ -80,8 +79,9 @@ dmesg_clean() {
 }
 
 # ---- target -------------------------------------------------------------
-# set_state PORT GROUP STATE
-set_state() {
+# set_state PORT GROUP STATE: on the running target.
+set_state() { "${TGT}_set_state" "$@"; }
+nvmet_set_state() {
 	local grp="$CFG/ports/${PORTID[$1]}/ana_groups/$2"
 	mkdir -p "$grp"
 	echo "$3" > "$grp/ana_state"
@@ -108,7 +108,7 @@ nvmet_up() {
 		echo "$IP" > "$dir/addr_traddr"
 		echo "${SVCID[$p]}" > "$dir/addr_trsvcid"
 	done
-	for s in "$@"; do set_state ${s//:/ }; done
+	for s in "$@"; do nvmet_set_state ${s//:/ }; done
 	for p in A B; do ln -s "$SUB" "$CFG/ports/${PORTID[$p]}/subsystems/$NQN"; done
 }
 nvmet_down() {
@@ -153,6 +153,13 @@ iotgt_up() {
 		sleep 0.1
 	done
 	fail "iotgt does not listen on both ports"
+}
+# Port B's process has a control socket of its own.
+iotgt_set_state() {
+	local sock="$WORK/iotgt.sock"
+	[ "$1" = A ] || sock+=".port${PORTID[$1]}"
+	"$BIN" ctl --socket "$sock" "{\"op\":\"SET_ANA_STATE\",\"grpid\":$2,\"state\":\"$3\"}" ||
+		fail "SET_ANA_STATE $*"
 }
 iotgt_down() {
 	[ -n "$IOTGT_PID" ] || return 0
@@ -333,8 +340,7 @@ case_s1() {
 	(($(id_ctrl A cmic) & 8)) &&
 		[[ "$got" == *" nn=1024 mnan=1024 anacap=31 anatt=10 anagrpmax=$groups nanagrpid=$groups " ]] ||
 		fail "Identify Controller"
-	# iotgt has no ANA change notice yet: no state can change.
-	[ "$TGT" = iotgt ] || (($(id_ctrl A oaes) & 1 << 11)) || fail "OAES"
+	(($(id_ctrl A oaes) & 1 << 11)) || fail "OAES"
 	fio_on 1 A B
 	dmesg_clean
 }
@@ -464,6 +470,21 @@ case_r6() {
 	host_state A optimized
 	fio_ok
 }
+# The process of port B is killed, without any ANA signal: IO goes on over A,
+# though A is the worse path. Only B's can be killed alone; it is A's child.
+case_k1() {
+	local before lines
+	start "1" A:1:non-optimized B:1:optimized
+	fio_bg 30
+	window B
+	before=$(ios A)
+	pkill -KILL -P "$IOTGT_PID" || fail "no process of port B"
+	for _ in $(seq 1 300); do [ "$(ios A)" = "$before" ] || break; sleep 0.1; done
+	window A
+	fio_ok
+	lines=$(section begin) || fail "the kernel log lost the case's marker"
+	! grep -E 'no available path|I/O error' <<<"$lines" || fail "IO failed"
+}
 # The fixtures of the ANA log builder's unit test, written by
 # testing/capture-ana-fixtures.sh to tests/fixtures/ana/. `#` lines are
 # comments, the others `key value`:
@@ -586,7 +607,7 @@ for TR in tcp rdma; do
 	if [ "$TR" = tcp ]; then IP=127.0.0.1; else IP="$RXE_IP"; fi
 	for CASE in "${CASES[@]}"; do
 		for TGT in nvmet iotgt; do
-			[ "$TGT" = nvmet ] || [[ " ${IOTGT_CASES[*]} " == *" $CASE "* ]] || continue
+			case "$TGT $CASE" in "nvmet k1" | "iotgt fixture") continue ;; esac
 			mark begin
 			: > "$FIO_OUT"
 			"case_$CASE"
@@ -594,7 +615,7 @@ for TR in tcp rdma; do
 			[[ " s1 s2 s3 " != *" $CASE "* ]] || shown > "$WORK/shown.$TGT"
 			disconnect_all
 			"${TGT}_down"
-			if [ "$TGT" = iotgt ]; then
+			if [ "$TGT" = iotgt ] && [[ $CASE = s* ]]; then
 				diff -u "$WORK/shown.nvmet" "$WORK/shown.iotgt" | tee -a "$RESULT" ||
 					fail "the host shows something else than with nvmet"
 				tee -a "$RESULT" < "$WORK/shown.iotgt"

@@ -74,10 +74,10 @@ testing/run_dhchap.sh
 testing/run_tls.sh
 testing/run_tls.sh sha256 wrong-key   # only the cases named
 
-# ANA: the stock host against kernel nvmet, one subsystem on two ports,
-# over TCP and soft-RoCE: the cases of docs/design/ana.md, section 9.
-# s1 to s4 are static and run against iotgt too, r1 to r6 change states
-# under `fio --verify`
+# ANA: the stock host against kernel nvmet and iotgt, one subsystem on two
+# ports, over TCP and soft-RoCE: the cases of docs/design/ana.md, section 9.
+# s1 to s4 are static, r1 to r6 change states under `fio --verify`, k1
+# kills the process of one iotgt port
 testing/run_ana.sh
 testing/run_ana.sh r1 r2              # only the cases named
 testing/run_ana.sh r6                 # `change` until the host's ANATT timeout
