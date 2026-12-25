@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Client, NQN, ctl, pattern, rw_sqe};
+use common::{Client, NQN, assert_silent, ctl, pattern, rw_sqe};
 use iotgt_nvme::identify::IdentifyController;
 use iotgt_nvme::pdu::PduKind;
 use iotgt_nvme::{spec, status};
@@ -612,25 +612,6 @@ fn add_ns(socket: &std::path::Path, nqn: &str) {
         ),
     );
     assert_eq!(resp["ok"], true, "{resp}");
-}
-
-/// Assert nothing arrives on `client` within 500 ms.
-fn assert_silent(client: &mut Client, what: &str) {
-    client
-        .stream()
-        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
-        .unwrap();
-    let mut byte = [0u8; 1];
-    let err = common::read_some(client.stream(), &mut byte)
-        .expect_err(&format!("{what} must not receive an AEN"));
-    assert!(
-        matches!(
-            err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ),
-        "{what}: {err}"
-    );
-    client.stream().set_read_timeout(None).unwrap();
 }
 
 #[test]

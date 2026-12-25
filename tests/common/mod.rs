@@ -531,6 +531,25 @@ pub fn log_sqe(lid: u8, cid: u16, offset: u64, len: u32) -> spec::Sqe {
     sqe
 }
 
+/// Assert nothing arrives on `client` within 500 ms.
+pub fn assert_silent(client: &mut Client, what: &str) {
+    client
+        .stream()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let err = read_some(client.stream(), &mut byte)
+        .expect_err(&format!("{what} must not receive an AEN"));
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{what}: {err}"
+    );
+    client.stream().set_read_timeout(None).unwrap();
+}
+
 /// Deterministic test payload.
 pub fn pattern(len: usize, seed: u8) -> Vec<u8> {
     #[allow(clippy::cast_possible_truncation)]
