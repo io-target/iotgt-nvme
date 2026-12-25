@@ -415,11 +415,9 @@ fn get_log_page<B: Backend>(
     match lid {
         log_page::DISCOVERY if admin.discovery.get() => {
             let log = build_discovery_log(&ctx.port);
-            let Some(rest) = usize::try_from(offset).ok().and_then(|at| log.get(at..)) else {
+            if !copy_window(&mut page, &log, offset) {
                 return refuse(status::INVALID_FIELD);
-            };
-            let n = page.len().min(rest.len());
-            page[..n].copy_from_slice(&rest[..n]);
+            }
         }
         log_page::CHANGED_NS => {
             // 0xFFFFFFFF in the first entry: "more changed than fits";
@@ -434,6 +432,17 @@ fn get_log_page<B: Backend>(
     }
     let n = fill_slot(ctx, tag, &page);
     Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), n)
+}
+
+/// Copy the part of `log` that starts at `offset` (LPO) to the start of
+/// `page`. False if `offset` is past the end of the log.
+fn copy_window(page: &mut [u8], log: &[u8], offset: u64) -> bool {
+    let Some(rest) = usize::try_from(offset).ok().and_then(|at| log.get(at..)) else {
+        return false;
+    };
+    let n = page.len().min(rest.len());
+    page[..n].copy_from_slice(&rest[..n]);
+    true
 }
 
 /// Discovery log: header + one entry per NVM subsystem on this port.
