@@ -70,6 +70,7 @@ testing/run_interop.sh iotgt_fio       # only the fio data-integrity stage
 testing/run_affinity.sh                # multi-NUMA guest: spread_cpus placement (default-on)
 testing/run_rdma_loopback.sh           # rxe: CM + NVMe/RDMA loopback tests
 testing/run_rdma_connect.sh            # rxe: kernel nvme-rdma host bring-up
+testing/run_ana.sh                     # ANA: stock host vs kernel nvmet on two ports, TCP and rxe
 testing/run_dhchap.sh                  # DH-HMAC-CHAP: stock host vs nvmet and iotgt, TCP and rxe
 testing/run_tls.sh                     # TLS 1.3 PSK and --concat: stock host vs nvmet and iotgt; tests/tls.rs with kTLS
 testing/run_cargo_test.sh --test io_verify   # cargo test as root in the VM; arguments go to cargo test
