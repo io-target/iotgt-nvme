@@ -33,6 +33,9 @@
 # nvmet-tcp. For the rdma wrong-secret case iotgt is therefore compared with
 # nvmet-tcp's result; nvmet-rdma's own result must still be a refusal.
 #
+# nvmet-tcp loses that completion too, now and then: such a connect is made
+# again, twice at most (common/nvmet_failure1.sh); the record says so.
+#
 # Arguments, if any, are case names: only those cases run (for iterating on
 # one); the result line then names them.
 #
@@ -42,6 +45,7 @@ set -euo pipefail
 
 . "$(dirname "$0")/../common/root.sh"
 TESTING="$(iotgt_testing)"
+. "$TESTING/common/nvmet_failure1.sh"
 REPO="${IOTGT_REPO:-$(iotgt_top)}"
 cd "$REPO"
 BIN="$REPO/target/release/iotgt-nvme"
@@ -59,6 +63,7 @@ IOTGT_PORT=14420
 WORK=$(mktemp -d /tmp/dhchap-vm.XXXX)
 IOTGT_LOG="$WORK/iotgt.log"
 ONLY=("$@")
+nvmet_lost_failure1_selftest "$WORK/selftest.kmsg" || fail "nvmet_lost_failure1 is wrong about a recorded kernel log"
 
 # The four test keys of src/dhchap.rs (published, not secrets): XX00 to XX03.
 K0="DHHC-1:00:1WuZUdJlD4LK9Or8ax3HVbP0QE04UiJWTcovhEj7Wtibs87F:"
@@ -271,10 +276,11 @@ reauth_step() {
 # connect_case TARGET TRANSPORT IP PORT NAME HOSTIDX SECRET CTRL_SECRET [MODE]
 # Writes the outcome to $WORK/<target>.<tr>.<name>: exit status, controller
 # present, then the filtered qid 0 log lines of the connect and of each
-# re-authentication step of MODE. Echoes nothing on success.
+# re-authentication step of MODE. Echoes nothing on success. With TRY set it
+# is that connect made again: its kernel log section gets a marker of its own.
 connect_case() {
 	local tgt="$1" tr="$2" ip="$3" port="$4" name="$5" hi="$6" secret="$7" ctrl_secret="$8" mode="${9:-}"
-	local out="$WORK/$tgt.$tr.$name" tag="dhchap-$tgt-$tr-$name" rc ctrl before after dev="" dd_ok=n
+	local out="$WORK/$tgt.$tr.$name" tag="dhchap-$tgt-$tr-$name${TRY:+-try$TRY}" rc ctrl before after dev="" dd_ok=n
 	local cname="" s
 	local secarg=() steps=()
 	[ -n "$secret" ] && secarg+=(--dhchap-secret="$secret")
@@ -340,7 +346,7 @@ FAILED=0
 # hold.
 run_transport() {
 	local tr="$1" ip="$2" case_ i name hi sec csec want mode expect
-	local cases=() all=() a b f status
+	local cases=() all=() a b f status try
 	for i in 0 1 2 3; do all+=("ok$i|$i|${KEYS[$i]}||connected||"); done
 	all+=("nosecret|0|||refused||" "wrongsecret|0|$K1||refused||" "reauth|0|$K0||connected|reauth|")
 	for i in 4 5 6 7 8; do
@@ -365,6 +371,12 @@ run_transport() {
 	for case_ in "${cases[@]}"; do
 		IFS='|' read -r name hi sec csec want mode expect <<<"$case_"
 		connect_case nvmet "$tr" "$ip" "$NVMET_PORT" "$name" "$hi" "$sec" "$csec" "$mode"
+		for try in 2 3; do
+			[ "$want" = refused ] || break
+			nvmet_lost_failure1 "$WORK/nvmet.$tr.$name.kmsg" || break
+			log "[dhchap] nvmet $tr $name: kernel nvmet closed the connection before it sent its Failure1, and the host waited for its admin timeout (issue #54): connect $try of 3"
+			TRY=$try connect_case nvmet "$tr" "$ip" "$NVMET_PORT" "$name" "$hi" "$sec" "$csec" "$mode"
+		done
 	done
 	nvmet_down
 	log "== $tr: iotgt-nvme =="

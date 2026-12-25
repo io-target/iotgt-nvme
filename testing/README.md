@@ -97,6 +97,7 @@ as broken.
 | `common/target.sh` | the server's life cycle for `run_interop.sh` and `run_vmtest.sh`: arguments from the knobs, start, the hot-add and kill watcher, stop, RSS and statistics |
 | `common/with_target.sh` | guest side of those two: starts the server in the guest, runs one test against it |
 | `common/cargo_test.sh` | guest side of `run_cargo_test.sh` |
+| `common/nvmet_failure1.sh` | guest side of `run_tls.sh` and `run_dhchap.sh`: tells when kernel nvmet lost the Failure1 of a refused exchange, the one case where a connect to nvmet is made again |
 | `vmtest/*.sh` | the guest tests |
 | `run_*.sh` | host-side runners: build, publish markers, launch (and start the server, with `IOTGT_TARGET=host`) |
 
