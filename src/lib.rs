@@ -3,9 +3,9 @@
 //! transports, and the modules the `iotgt-nvme` binary is built from.
 //!
 //! The codec modules — [`spec`], [`pdu`], [`identify`], [`fabrics`],
-//! [`status`], [`digest`], [`auth`], [`tls_psk`] — are NVMe wire structures
+//! [`status`], [`digest`], [`auth`], [`tls_psk`], [`ana`] — are NVMe wire structures
 //! as `repr(C)` zerocopy types, an incremental PDU decoder/encoder operating
-//! purely on byte slices, CRC32C digest helpers, and the parsers of what a
+//! purely on byte slices, CRC32C digest helpers, the ANA log builder, and the parsers of what a
 //! TLS port reads before a handshake (the first bytes, the PSK identity).
 //! **They perform no IO and own no sockets**: the target data path, the control-thread handshake,
 //! the integration-test client, and the decoder fuzz test all share this
@@ -29,6 +29,7 @@
 //! `rdma` (behind the `rdma` feature).
 
 pub mod admin;
+pub mod ana;
 pub mod auth;
 pub(crate) mod auth_exec;
 pub mod client;
