@@ -82,6 +82,10 @@ testing/run_ana.sh r1 r2              # only the cases named
 testing/run_ana.sh r6                 # `change` until the host's ANATT timeout
 testing/run_ana.sh s4                 # nvme_core.multipath=N; both only when named
 
+# rewrite tests/fixtures/ana/ from the ANA logs of kernel nvmet; the format
+# is described at the case `fixture` of testing/vmtest/iotgt_ana.sh
+testing/capture-ana-fixtures.sh
+
 # xfstests (./check -g quick) over both transports, iotgt or nvmet
 testing/iotgt_xfstests.sh
 
