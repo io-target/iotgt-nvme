@@ -404,6 +404,7 @@ impl Subsystem {
                 nsid: ns.nsid,
                 backend: BackendConfig::File { path: path.into() },
                 uuid,
+                ana_grpid: 1,
             });
         }
         let allow_any_host = self.attr.get("allow_any_host").is_some_and(|v| v == "1");

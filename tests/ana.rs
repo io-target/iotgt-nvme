@@ -4,11 +4,14 @@
 
 mod common;
 
-use common::{Client, NQN, ctl, ctl_socket, log_sqe};
+use common::{Client, NQN, ctl, ctl_socket, log_sqe, rw_sqe};
 use iotgt_nvme::ana::{self, Group, state};
-use iotgt_nvme::spec::{Sqe, log_page};
+use iotgt_nvme::config::NamespaceConfig;
+use iotgt_nvme::identify::IdentifyNamespace;
+use iotgt_nvme::spec::{Sqe, cns, io_opcode, log_page};
 use iotgt_nvme::status;
 use iotgt_nvme::subsystem::MAX_NSID;
+use zerocopy::FromBytes;
 
 struct XorShift(u64);
 
@@ -65,13 +68,6 @@ fn host_parse(buf: &[u8]) -> Result<Vec<(u32, u8, Vec<u32>)>, String> {
 
 #[test]
 fn log_passes_the_host_parser() {
-    const STATES: [u8; 5] = [
-        state::OPTIMIZED,
-        state::NON_OPTIMIZED,
-        state::INACCESSIBLE,
-        state::PERSISTENT_LOSS,
-        state::CHANGE,
-    ];
     let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
     for round in 0..500 {
         // The first round is the largest log: all groups, all namespaces.
@@ -112,6 +108,31 @@ fn log_passes_the_host_parser() {
             assert_eq!(host_parse(&buf), Ok(want), "round {round}, rgo {rgo}");
         }
     }
+}
+
+#[test]
+fn states_have_the_names_of_nvmet() {
+    let names = [
+        "optimized",
+        "non-optimized",
+        "inaccessible",
+        "persistent-loss",
+        "change",
+    ];
+    for (name, state) in names.into_iter().zip(STATES) {
+        assert_eq!(ana::state_name(state), Some(name));
+        assert_eq!(ana::state_from_name(name), Some(state));
+    }
+    assert_eq!(ana::state_name(0), None);
+    assert_eq!(ana::state_from_name("Optimized"), None);
+}
+
+#[test]
+fn group_ids_are_1_to_32() {
+    assert!(ana::check_grpid(0).unwrap_err().contains("reserved"));
+    ana::check_grpid(1).unwrap();
+    ana::check_grpid(32).unwrap();
+    assert!(ana::check_grpid(33).unwrap_err().contains("limit of 32"));
 }
 
 /// `testing/capture-ana-fixtures.sh` wrote the files; the case `fixture` of
@@ -162,18 +183,55 @@ fn log_matches_the_nvmet_fixtures() {
     }
 }
 
+/// The states of groups 1 to 5 on the port of [`states_target`].
+const STATES: [u8; 5] = [
+    state::OPTIMIZED,
+    state::NON_OPTIMIZED,
+    state::INACCESSIBLE,
+    state::PERSISTENT_LOSS,
+    state::CHANGE,
+];
+
 /// A target with namespace 1 and a control socket, and an admin queue on it.
 fn target() -> (Client, std::path::PathBuf) {
+    let (admin, _, socket) = start(|_| {});
+    (admin, socket)
+}
+
+/// As [`target`], with namespaces 1 to 6, each in the group of its number.
+/// The port does not list group 6. Also an IO queue.
+fn states_target() -> (Client, Client, std::path::PathBuf) {
+    let (admin, mut io, socket) = start(|config| {
+        config.proto.ana_states[1..=5].copy_from_slice(&STATES);
+        let namespaces = &mut config.proto.subsystems[0].namespaces;
+        let first = namespaces[0].clone();
+        namespaces.extend((2..=6).map(|n| NamespaceConfig {
+            nsid: n,
+            ana_grpid: n,
+            ..first.clone()
+        }));
+    });
+    let cqe = io.connect_io(1, 1, 1);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS);
+    (admin, io, socket)
+}
+
+/// A target that `tweak` changes: an enabled admin queue, a second
+/// connection and the control socket.
+fn start(
+    tweak: impl FnOnce(&mut iotgt_nvme::TargetConfig),
+) -> (Client, Client, std::path::PathBuf) {
     let socket = ctl_socket();
     let mut config = iotgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
+    tweak(&mut config);
     let addr = iotgt_nvme::tcp::spawn_target(config).expect("target start");
     let mut admin = Client::handshake(addr, false, false);
     admin.connect(0, 32, 0xFFFF, 1);
     admin.enable_controller(2);
-    (admin, socket)
+    (admin, Client::handshake(addr, false, false), socket)
 }
 
 fn ana_sqe(offset: u64, len: u32) -> Sqe {
@@ -271,6 +329,115 @@ fn namespace_ops_show_in_the_log() {
         let want = group1(chgcnt, nsids, false);
         let page = admin.get_log(&ana_sqe(0, u32::try_from(want.len()).unwrap()));
         assert_eq!(page, want, "{op}");
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// The status of one command of each kind to `nsid`.
+fn io_statuses(io: &mut Client, nsid: u32) -> [u16; 5] {
+    let block = [0x5A; 512];
+    // One range: 8 blocks from LBA 0.
+    let mut range = [0; 16];
+    range[4] = 8;
+    [
+        (io_opcode::WRITE, &block[..]),
+        (io_opcode::READ, &[]),
+        (io_opcode::FLUSH, &[]),
+        (io_opcode::DSM, &range),
+        (io_opcode::WRITE_ZEROES, &[]),
+    ]
+    .map(|(opcode, data)| {
+        let read = opcode == io_opcode::READ;
+        let len = if read { 512 } else { data.len() };
+        let mut sqe = rw_sqe(opcode, 9, 0, 0, u32::try_from(len).unwrap(), read);
+        sqe.nsid.set(nsid);
+        if opcode == io_opcode::DSM {
+            sqe.cdw11.set(1 << 2); // deallocate
+        }
+        io.send_capsule(&sqe, data);
+        let cqe = if read {
+            io.recv_data_and_response().0
+        } else {
+            io.recv_response()
+        };
+        cqe.status.get() >> 1
+    })
+}
+
+/// The log of [`states_target`], with `more` namespaces (NSID, group).
+fn states_log(chgcnt: u64, more: &[(u32, u32)], rgo: bool) -> Vec<u8> {
+    let mut groups: Vec<(u32, u8, Vec<u32>)> = (1..)
+        .zip(STATES.into_iter().chain([state::INACCESSIBLE]))
+        .map(|(n, state)| (n, state, vec![n]))
+        .collect();
+    for &(nsid, grpid) in more {
+        match groups.iter_mut().find(|g| g.0 == grpid) {
+            Some(group) => group.2.push(nsid),
+            None => groups.push((grpid, state::INACCESSIBLE, vec![nsid])),
+        }
+    }
+    let groups: Vec<Group<'_>> = groups
+        .iter()
+        .map(|(grpid, state, nsids)| Group {
+            grpid: *grpid,
+            state: *state,
+            nsids,
+        })
+        .collect();
+    build(chgcnt, &groups, rgo)
+}
+
+fn identify_ns(admin: &mut Client, nsid: u32) -> IdentifyNamespace {
+    let page = admin.identify(cns::NAMESPACE, nsid, 5);
+    IdentifyNamespace::read_from_bytes(&page).expect("identify namespace")
+}
+
+#[test]
+fn io_follows_the_state_of_the_group() {
+    let (mut admin, mut io, socket) = states_target();
+    // Path-related status without DNR: the host tries another path.
+    for (nsid, code) in [
+        (1, status::SUCCESS),
+        (2, status::SUCCESS),
+        (3, 0x302),
+        (4, 0x301),
+        (5, 0x303),
+        (6, 0x302),
+    ] {
+        assert_eq!(io_statuses(&mut io, nsid), [code; 5], "nsid {nsid}");
+        // The admin queue answers in every state.
+        assert_eq!(identify_ns(&mut admin, nsid).nsze.get(), 32768);
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn identify_and_log_show_the_groups() {
+    let (mut admin, _io, socket) = states_target();
+    for (nsid, usable) in [
+        (1, true),
+        (2, true),
+        (3, false),
+        (4, false),
+        (5, true),
+        (6, false),
+    ] {
+        let id = identify_ns(&mut admin, nsid);
+        assert_eq!(id.anagrpid.get(), nsid);
+        // As in nvmet: 0 if inaccessible or persistent-loss.
+        let nuse = if usable { id.nsze.get() } else { 0 };
+        assert_eq!(id.nuse.get(), nuse, "nsid {nsid}");
+    }
+    for rgo in [false, true] {
+        let mut sqe = ana_sqe(0, u32::try_from(HOST_BUF).unwrap());
+        if rgo {
+            sqe.cdw10.set(sqe.cdw10.get() | ana::LSP_RGO);
+        }
+        let page = admin.get_log(&sqe);
+        let mut want = states_log(0, &[], rgo);
+        want.resize(HOST_BUF, 0);
+        assert_eq!(page, want, "rgo {rgo}");
+        assert_eq!(host_parse(&page).unwrap().len(), 6);
     }
     let _ = std::fs::remove_file(&socket);
 }

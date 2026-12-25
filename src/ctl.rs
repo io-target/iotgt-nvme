@@ -276,6 +276,7 @@ impl NvmeCtl {
                     // uuid in this payload: only the config file can pin one;
                     // runtime adds always take the derived identity.
                     uuid: crate::subsystem::namespace_uuid(&subsys.nqn, nsid),
+                    anagrpid: 1,
                 };
                 if let Err(err) = self.change_namespaces(|| subsys.add_namespace(ns)) {
                     return Response::err(err);

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ana;
 use crate::registry::CNTLID_MAX;
 use crate::subsystem::{HostTable, TlsMode, TransportType, check_nsid};
 use iotgt::control::config::BackendConfig;
@@ -72,6 +73,8 @@ pub struct NvmeConfig {
     /// [`crate::nvmet::NvmetTarget::cntlid_range`]); a target without one
     /// owns the full spec range.
     pub cntlid_range: (u16, u16),
+    /// ANA state of each group on this port.
+    pub ana_states: ana::PortStates,
     /// Test-only: artificial per-write delay (microseconds) injected into
     /// memory-backed namespaces, emulating a slow real disk so recv-side data
     /// buffers stay referenced across the write. `0` keeps writes synchronous.
@@ -134,9 +137,11 @@ pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
                     nsid: 1,
                     backend: BackendConfig::Memory { size_mb },
                     uuid: None,
+                    ana_grpid: 1,
                 }],
             }],
             cntlid_range: (1, CNTLID_MAX),
+            ana_states: ana::DEFAULT_STATES,
             mem_write_delay_us: 0,
         },
     }
@@ -239,6 +244,8 @@ pub struct NamespaceConfig {
     /// (subsystem NQN, nsid). Set to keep host-visible identity
     /// (`/dev/disk/by-id`) across targets.
     pub uuid: Option<[u8; 16]>,
+    /// ANA group (nvmet's `ana_grpid`).
+    pub ana_grpid: u32,
 }
 
 /// Structural validation of a subsystem list, whatever source built it.
@@ -256,6 +263,8 @@ pub fn validate_subsystems(subsystems: &[SubsystemConfig]) -> Result<(), String>
         let mut seen = std::collections::BTreeSet::new();
         for ns in &subsys.namespaces {
             check_nsid(ns.nsid).map_err(|err| format!("{}: {err}", subsys.nqn))?;
+            ana::check_grpid(ns.ana_grpid)
+                .map_err(|err| format!("{}: nsid {}: {err}", subsys.nqn, ns.nsid))?;
             if !seen.insert(ns.nsid) {
                 return Err(format!("{}: duplicate nsid {}", subsys.nqn, ns.nsid));
             }
@@ -292,6 +301,7 @@ mod tests {
             nsid,
             backend: BackendConfig::Memory { size_mb },
             uuid: None,
+            ana_grpid: 1,
         }
     }
 
@@ -327,6 +337,13 @@ mod tests {
             validate_subsystems(&[subsystem(vec![mem(1, 0)])])
                 .unwrap_err()
                 .contains("size_mb")
+        );
+        let mut bad_group = subsystem(vec![mem(1, 1)]);
+        bad_group.namespaces[0].ana_grpid = 33;
+        assert!(
+            validate_subsystems(&[bad_group])
+                .unwrap_err()
+                .contains("nsid 1: ANA group 33")
         );
         let mut long_nqn = subsystem(vec![mem(1, 1)]);
         long_nqn.nqn = "n".repeat(224);

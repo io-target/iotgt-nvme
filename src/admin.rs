@@ -2,6 +2,7 @@
 //! Async Event Requests. Values mirror kernel nvmet where interop
 //! depends on them.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::ana;
@@ -17,15 +18,12 @@ use zerocopy::IntoBytes;
 
 use crate::auth_exec::host_buffer_len;
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
-use crate::subsystem::{MAX_NSID, PortConfig, Subsystem, TlsMode, TransportType};
+use crate::subsystem::{MAX_NSID, Namespace, PortConfig, Subsystem, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
 /// `NVMET_KAS` = 10, i.e. 1 second.)
 const KAS_UNITS: u16 = 100;
-
-/// The ANA group of every namespace.
-const ANA_GROUP: u32 = 1;
 
 fn ascii_pad(dst: &mut [u8], src: &str) {
     dst.fill(b' ');
@@ -107,7 +105,7 @@ fn identify<B: Backend>(
             let table = subsys.snapshot();
             match table.get(&sqe.nsid.get()) {
                 Some(ns) => {
-                    let id = build_id_ns(ns.backend.as_ref());
+                    let id = build_id_ns(ns, ctx.port.ana.state(ns.anagrpid));
                     let len = fill_slot(ctx, tag, id.as_bytes());
                     Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), len)
                 }
@@ -302,12 +300,17 @@ fn ns_limits(topo: Topology, block_shift: u8) -> NsLimits {
     }
 }
 
-fn build_id_ns<B: Backend>(backend: &B) -> Box<IdentifyNamespace> {
+/// Identify Namespace of `ns`, whose ANA group is in `ana_state`.
+fn build_id_ns<B: Backend>(ns: &Namespace<B>, ana_state: u8) -> Box<IdentifyNamespace> {
+    let backend = ns.backend.as_ref();
     let mut id = Box::new(IdentifyNamespace::zeroed());
     let blocks = backend.nr_blocks();
     id.nsze.set(blocks);
     id.ncap.set(blocks);
-    id.nuse.set(blocks);
+    id.nuse.set(match ana_state {
+        ana::state::INACCESSIBLE | ana::state::PERSISTENT_LOSS => 0,
+        _ => blocks,
+    });
     id.nlbaf = 0;
     id.flbas = 0;
     // Shared namespace: it may be attached to multiple controllers at once
@@ -317,7 +320,7 @@ fn build_id_ns<B: Backend>(backend: &B) -> Box<IdentifyNamespace> {
     id.dlfeat = 0x01; // deallocated blocks read zeroes
     id.lbaf[0].lbads = backend.block_shift();
     id.lbaf[0].ms.set(0);
-    id.anagrpid.set(ANA_GROUP);
+    id.anagrpid.set(ns.anagrpid);
     // Block devices: forward the IO topology beneath the LBA so a 512e
     // drive's 4 KiB physical block reaches the host's queue limits.
     let limits = ns_limits(backend.topology(), backend.block_shift());
@@ -464,21 +467,27 @@ fn copy_window(page: &mut [u8], log: &[u8], offset: u64) -> bool {
     true
 }
 
-/// ANA log of a controller of `subsys`: all its namespaces are in
-/// [`ANA_GROUP`], which is optimized.
+/// ANA log of a controller of `subsys`: the groups that the port lists and
+/// those of the subsystem's namespaces.
 fn build_ana_log<B: Backend>(port: &PortConfig<B>, subsys: &Subsystem<B>, rgo: bool) -> Vec<u8> {
-    let (chgcnt, table) = {
-        let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
-        (*chgcnt, subsys.snapshot())
-    };
-    let nsids: Vec<u32> = table.keys().copied().collect();
-    let groups = [ana::Group {
-        grpid: ANA_GROUP,
-        state: ana::state::OPTIMIZED,
-        nsids: &nsids,
-    }];
+    let mut nsids: BTreeMap<u32, Vec<u32>> = (1..=ana::MAX_GROUPS)
+        .filter(|grpid| port.ana.listed(*grpid))
+        .map(|grpid| (grpid, Vec::new()))
+        .collect();
+    let chgcnt = port.ana_chgcnt.lock().expect("ANA lock poisoned");
+    for ns in subsys.snapshot().values() {
+        nsids.entry(ns.anagrpid).or_default().push(ns.nsid);
+    }
+    let groups: Vec<ana::Group<'_>> = nsids
+        .iter()
+        .map(|(&grpid, nsids)| ana::Group {
+            grpid,
+            state: port.ana.state(grpid),
+            nsids,
+        })
+        .collect();
     let mut log = vec![0; ana::log_len(&groups, rgo)];
-    ana::write_log(&mut log, chgcnt, &groups, rgo);
+    ana::write_log(&mut log, *chgcnt, &groups, rgo);
     log
 }
 
