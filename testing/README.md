@@ -76,10 +76,11 @@ testing/run_tls.sh sha256 wrong-key   # only the cases named
 
 # ANA: the stock host against kernel nvmet alone, one subsystem on two
 # ports, over TCP and soft-RoCE: the cases of docs/design/ana.md, section 9.
-# s1 to s3 have static states
+# s1 to s3 are static, r1 to r5 change states under `fio --verify`
 testing/run_ana.sh
-testing/run_ana.sh s1 s3              # only the cases named
-testing/run_ana.sh s4                 # nvme_core.multipath=N; only when named
+testing/run_ana.sh r1 r2              # only the cases named
+testing/run_ana.sh r6                 # `change` until the host's ANATT timeout
+testing/run_ana.sh s4                 # nvme_core.multipath=N; both only when named
 
 # xfstests (./check -g quick) over both transports, iotgt or nvmet
 testing/iotgt_xfstests.sh

@@ -5,7 +5,8 @@
 # soft-RoCE. Ends with `[ana] RESULT: PASS`.
 #
 #   testing/run_ana.sh           # every case but those that run only when named
-#   testing/run_ana.sh s1 s3     # only the cases named
+#   testing/run_ana.sh r1 r2     # only the cases named
+#   testing/run_ana.sh r6        # change for 2 x ANATT; only when named
 #   testing/run_ana.sh s4        # nvme_core.multipath=N; only when named
 set -euo pipefail
 

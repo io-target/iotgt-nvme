@@ -12,8 +12,8 @@
 # "port B is idle" that those of its path disk did not move at all.
 #
 # Arguments, if any, are case names: only those cases run, on both transports;
-# the result line then names them. Case s4 (reloads the NVMe modules)
-# runs only when named.
+# the result line then names them. Cases r6 (slow) and s4 (reloads the NVMe
+# modules) run only when named.
 #
 # The namespaces are loop devices over tmpfs files: the guest root has no
 # O_DIRECT.
@@ -32,11 +32,12 @@ HOSTNQN="nqn.2014-08.org.nvmexpress:uuid:$HOSTID"
 CFG=/sys/kernel/config/nvmet
 SUB="$CFG/subsystems/$NQN"
 declare -A PORTID=([A]=1 [B]=2) SVCID=([A]=4420 [B]=4421)
-DEFAULT_CASES=(s1 s2 s3)
-NAMED_CASES=(s4)
+DEFAULT_CASES=(s1 s2 s3 r1 r2 r3 r4 r5)
+NAMED_CASES=(r6 s4)
 ONLY=("$@")
 WORK=$(mktemp -d /tmp/ana-vm.XXXX)
 FIO_OUT="$WORK/fio.out"
+FIO_PID=""
 LOOPS=()
 TR="" IP="" CASE=""
 
@@ -57,9 +58,11 @@ section() {
 	dmesg -t | awk -v start="ana-$TR-$CASE $1" '
 		$0 == start { on = 1; next } on; END { exit !on }'
 }
-# dmesg_clean: no error of the host and no lost path since the case began.
+# dmesg_clean [requeue]: no error of the host since the case began. With
+# "requeue", IO may have waited for a path.
 dmesg_clean() {
-	local bad='no available path|no usable path|ANATT timeout|Failed to get ANA log|I/O error|\(sct 0x|resetting controller|[Rr]econnect' lines
+	local bad='no available path|ANATT timeout|Failed to get ANA log|I/O error|\(sct 0x|resetting controller|[Rr]econnect' lines
+	[ "${1:-}" = requeue ] || bad+='|no usable path'
 	lines=$(section begin) || fail "the kernel log lost the case's marker"
 	! grep -E "$bad" <<<"$lines" || fail "unexpected kernel log lines"
 }
@@ -197,6 +200,49 @@ fio_on() {
 	[ "$(sectors "$idle" "$nsid")" = "$before" ] || fail "namespace $nsid: IO went to port $idle"
 }
 
+# ios PORT: reads and writes completed on namespace 1's path.
+ios() { awk '{ print $1 + $5 }' "$(path "$1" 1)/stat"; }
+# fio_bg SECS: the same IO in the background, for SECS seconds.
+fio_bg() {
+	"${FIO[@]}" --filename="$(head_dev 1)" --time_based --runtime="$1" > "$FIO_OUT" 2>&1 &
+	FIO_PID=$!
+}
+# A fio that ended early would turn a failover case into a false pass.
+fio_alive() { kill -0 "$FIO_PID" 2>/dev/null || fail "fio ended before the case's last step"; }
+fio_ok() {
+	fio_alive
+	wait "$FIO_PID" || fail "fio exit status $?"
+	FIO_PID=""
+}
+# window USED: for 2 s, IO goes to port USED and none to the other one. With
+# USED "-", IO waits: none goes to either port.
+window() {
+	local a b
+	fio_alive
+	sleep 1		# commands that passed nvmet's check before still end
+	a=$(ios A); b=$(ios B)
+	sleep 2
+	a=$(($(ios A) - a)); b=$(($(ios B) - b))
+	fio_alive
+	log "[ana] $TR $CASE: 2 s: $a IOs on port A, $b on port B"
+	case "$1" in
+	A) [ "$a" -gt 0 ] && [ "$b" = 0 ] ;;
+	B) [ "$b" -gt 0 ] && [ "$a" = 0 ] ;;
+	-) [ "$a" = 0 ] && [ "$b" = 0 ] ;;
+	esac || fail "expected IO on this port only: $1"
+}
+# host_state PORT STATE: change group 1 and wait until the host shows it.
+host_state() { set_state "$1" 1 "$2"; wait_ana "$1" 1 "$2"; }
+# switch_to NEW OLD: the switch of decision 7 of the plan. Open the new path,
+# wait until the host shows it as optimized, only then close the old one. The
+# last switch must be over, or the wait could pass on an old state.
+switch_to() {
+	wait_ana "$1" 1 inaccessible
+	wait_ana "$2" 1 optimized
+	host_state "$1" optimized
+	host_state "$2" inaccessible
+}
+
 # ---- cases --------------------------------------------------------------
 id_ctrl() { nvme id-ctrl "/dev/$(ctrl "$1")" -o json | jq -r ".$2"; }
 id_ns() { nvme id-ns "/dev/$(ctrl "$1")" -n 1 -o json | jq -r ".$2"; }
@@ -232,6 +278,119 @@ case_s3() {
 		fail "Identify Namespace: nuse is $(id_ns A nuse) on port A, $(id_ns B nuse) on port B"
 	dmesg_clean
 }
+case_r1() {
+	start "1" A:1:optimized B:1:inaccessible
+	fio_bg 30
+	window A
+	switch_to B A
+	window B
+	fio_ok
+	dmesg_clean
+}
+case_r2() {
+	start "1" A:1:optimized B:1:inaccessible
+	fio_bg 45
+	window A
+	switch_to B A
+	window B
+	switch_to A B
+	window A
+	dmesg_clean
+	# Never both open: IO waits while the old path is in change.
+	host_state A change
+	window -
+	host_state B optimized
+	host_state A inaccessible
+	window B
+	fio_ok
+	dmesg_clean requeue
+}
+case_r3() {
+	start "1" A:1:optimized B:1:optimized
+	fio_bg 20
+	window A
+	host_state A non-optimized
+	window B
+	fio_ok
+	dmesg_clean
+}
+case_r4() {
+	start "1" A:1:optimized B:1:non-optimized
+	fio_bg 60
+	window A
+	host_state A change
+	window B
+	sleep 2.5
+	# Back in between: a path that is in change for 2 x ANATT is reset.
+	host_state A optimized
+	dmesg_clean
+	mark both
+	host_state B change
+	host_state A change
+	window -
+	sleep 2.5
+	host_state A optimized
+	host_state B non-optimized
+	window A
+	fio_ok
+	dmesg_clean requeue
+	section both | grep 'no usable path - requeuing I/O' >/dev/null || fail "no sign that IO waited"
+}
+# no_path STATE: port B is closed already; put A into STATE under fio, so that
+# no path is left. What the host does then depends on its kernel, and both are
+# checked to the end. Linux 7.4 and later fail the IO at once; up to 7.3, where
+# nvme_available_path() ignores the ANA state, IO waits until a path is back.
+no_path() {
+	local lines
+	fio_bg 40
+	window A
+	mark "$1"
+	host_state A "$1"
+	for _ in $(seq 1 50); do kill -0 "$FIO_PID" 2>/dev/null || break; sleep 0.1; done
+	if kill -0 "$FIO_PID" 2>/dev/null; then
+		window -
+		host_state A optimized
+		window A
+		fio_ok
+		dmesg_clean requeue
+		log "[ana] $TR $CASE: $1: IO waited until port A was back"
+		lines='no usable path - requeuing I/O'
+	else
+		! wait "$FIO_PID" || fail "fio passed without a usable path"
+		FIO_PID=""
+		grep -q 'Input/output error' "$FIO_OUT" || fail "fio did not end with an IO error"
+		host_state A optimized
+		log "[ana] $TR $CASE: $1: IO failed at once"
+		lines='no available path - failing I/O'
+	fi
+	section "$1" | grep "$lines" >/dev/null || fail "not in the kernel log: $lines"
+	! section "$1" | grep 'ANATT timeout' || fail "ANATT timeout"
+}
+case_r5() {
+	start "1" A:1:optimized B:1:inaccessible
+	no_path inaccessible
+	sleep 6		# the host logs at most 10 of these lines in 5 s
+	host_state B persistent-loss
+	no_path persistent-loss
+}
+case_r6() {
+	local begin secs
+	start "1" A:1:optimized B:1:optimized
+	fio_bg 60
+	window A
+	begin=$SECONDS
+	host_state A change
+	for _ in $(seq 1 400); do
+		! section begin | grep 'ANATT timeout, resetting controller' >/dev/null || break
+		sleep 0.1
+	done
+	secs=$((SECONDS - begin))
+	log "[ana] $TR $CASE: ANATT timeout after $secs s"
+	[ "$secs" -ge 19 ] && [ "$secs" -lt 40 ] || fail "expected the reset after 2 x ANATT = 20 s"
+	window B
+	host_state A optimized
+	fio_ok
+}
 # load_modules MULTIPATH: (re)load host and target; nvme_core.multipath can
 # only be set at load time, and nvmet depends on nvme_core.
 load_modules() {
@@ -260,6 +419,7 @@ case_s4() {
 # ---- main ---------------------------------------------------------------
 cleanup() {
 	set +e
+	[ -n "$FIO_PID" ] && kill "$FIO_PID" 2>/dev/null
 	nvme disconnect -n "$NQN" >/dev/null 2>&1
 	nvmet_down 2>/dev/null
 	local l
