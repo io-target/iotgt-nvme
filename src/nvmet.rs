@@ -9,9 +9,13 @@
 //! ACLs, namespaces); engine tuning stays with the CLI flags, the way
 //! configfs and module parameters split in the kernel.
 //!
-//! Attributes with no iotgt counterpart (`param`, `ana_groups`,
-//! `referrals`, PI tuning, …) are accepted and ignored, like
-//! nvmetcli's own error-skipping restore. A subsystem's `cntlid_min` and
+//! Attributes with no iotgt counterpart (`param`, `referrals`, PI
+//! tuning, …) are accepted and ignored, like nvmetcli's own
+//! error-skipping restore. The ANA groups are honored: a port's
+//! `ana_groups` and a namespace's `ana_grpid`, with ids from 1 to
+//! [`ana::MAX_GROUPS`]. What could serve a path in another state than the
+//! file meant is refused: a group that a port lists twice, or a group
+//! without its `grpid`. A subsystem's `cntlid_min` and
 //! `cntlid_max` are honored: the range that all exported subsystems have
 //! in common is cut into one slice per port. Security settings are not
 //! ignored either. A port's `addr.treq` and `addr.tsas` set what it accepts
@@ -30,9 +34,11 @@ use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+use crate::ana;
 use crate::registry::CNTLID_MAX;
 use crate::subsystem::{TlsMode, TransportType};
 use serde::Deserialize;
+use serde_json::Value;
 
 use iotgt::control::config::BackendConfig;
 
@@ -59,6 +65,8 @@ pub struct NvmetTarget {
     /// The cntlids this port may allocate, inclusive. Disjoint from those
     /// of every other TCP and RDMA port of the file.
     pub cntlid_range: (u16, u16),
+    /// The port's `ana_groups`.
+    pub ana_states: ana::PortStates,
     /// Every `hosts[]` entry of the file, keyed or not, by hostnqn. Hosts
     /// are global in nvmet: they do not depend on the exported subsystems.
     pub hosts: BTreeMap<String, Arc<HostAuth>>,
@@ -121,6 +129,55 @@ struct Port {
     portid: u16,
     #[serde(default)]
     subsystems: Vec<String>,
+    #[serde(default)]
+    ana_groups: Vec<AnaGroup>,
+}
+
+#[derive(Deserialize)]
+struct AnaGroup {
+    grpid: Option<Value>,
+    #[serde(default)]
+    ana: BTreeMap<String, String>,
+}
+
+/// An ANA group id. nvmetcli saves it as a number in one place and as a
+/// string in another, and restores both.
+fn ana_grpid(value: &Value) -> Result<u32, String> {
+    let id = match value {
+        Value::String(text) => text.parse().ok(),
+        _ => value.as_u64().and_then(|id| id.try_into().ok()),
+    };
+    let id = id.ok_or_else(|| format!("ANA group id {value} is not a number"))?;
+    ana::check_grpid(id)?;
+    Ok(id)
+}
+
+impl Port {
+    /// The state of each group that the port lists, and of group 1, which
+    /// nvmet makes with every port.
+    fn ana_states(&self) -> Result<ana::PortStates, String> {
+        let mut states = [0; ana::DEFAULT_STATES.len()];
+        for group in &self.ana_groups {
+            let grpid = group.grpid.as_ref().ok_or("ANA group without a grpid")?;
+            let grpid = ana_grpid(grpid)?;
+            let state = match group.ana.get("state") {
+                Some(name) => ana::state_from_name(name)
+                    .ok_or_else(|| format!("ANA group {grpid}: unknown state '{name}'"))?,
+                // As in nvmet.
+                None if grpid == 1 => ana::state::OPTIMIZED,
+                None => ana::state::INACCESSIBLE,
+            };
+            let slot = &mut states[grpid as usize];
+            if *slot != 0 {
+                return Err(format!("ANA group {grpid} is listed more than once"));
+            }
+            *slot = state;
+        }
+        if states[1] == 0 {
+            states[1] = ana::state::OPTIMIZED;
+        }
+        Ok(states)
+    }
 }
 
 #[derive(Deserialize)]
@@ -220,6 +277,11 @@ struct Namespace {
     device: BTreeMap<String, String>,
     #[serde(default = "default_enable")]
     enable: u8,
+    #[serde(default)]
+    ana_grpid: Option<Value>,
+    /// Holds `ana_grpid` once more, as `grpid`.
+    #[serde(default)]
+    ana: BTreeMap<String, Value>,
 }
 
 fn default_enable() -> u8 {
@@ -279,6 +341,9 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             continue;
         }
         let tls = port.addr.tls_mode(port.portid)?;
+        let ana_states = port
+            .ana_states()
+            .map_err(|e| format!("port {}: {e}", port.portid))?;
         // SocketAddr's Display owns the IPv6 bracketing.
         let ip: std::net::IpAddr = port
             .addr
@@ -306,6 +371,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             tls,
             subsystems,
             cntlid_range,
+            ana_states,
             hosts: hosts.clone(),
         });
     }
@@ -400,11 +466,20 @@ impl Subsystem {
                 })?),
                 None => None,
             };
+            // The order of nvmetcli's restore: `ana_grpid` is written last.
+            let mut grpid = 1;
+            for value in [ns.ana.get("grpid"), ns.ana_grpid.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                grpid =
+                    ana_grpid(value).map_err(|e| format!("{}: nsid {}: {e}", self.nqn, ns.nsid))?;
+            }
             namespaces.push(NamespaceConfig {
                 nsid: ns.nsid,
                 backend: BackendConfig::File { path: path.into() },
                 uuid,
-                ana_grpid: 1,
+                ana_grpid: grpid,
             });
         }
         let allow_any_host = self.attr.get("allow_any_host").is_some_and(|v| v == "1");
@@ -551,6 +626,105 @@ mod tests {
             config.subsystems[0].namespaces[0].uuid,
             crate::subsystem::parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
         );
+    }
+
+    /// A one-port document whose port has `ana_groups` (empty: none) and
+    /// whose namespace has the extra members `ns`.
+    fn ana_doc(ana_groups: &str, ns: &str) -> String {
+        let groups = if ana_groups.is_empty() {
+            String::new()
+        } else {
+            format!(r#""ana_groups": {ana_groups},"#)
+        };
+        let sep = if ns.is_empty() { "" } else { "," };
+        format!(
+            r#"{{ "ports": [ {{ "addr": {{ "traddr": "127.0.0.1", "trsvcid": "4420",
+                              "trtype": "tcp" }}, "portid": 7, {groups}
+                              "subsystems": [ "nqn.a" ] }} ],
+                 "subsystems": [ {{ "nqn": "nqn.a", "namespaces": [
+                   {{ "nsid": 1, "device": {{ "path": "/dev/sda" }}{sep} {ns} }} ] }} ] }}"#
+        )
+    }
+
+    /// The states of the port of [`ana_doc`] and the group of its namespace.
+    fn ana_of(ana_groups: &str, ns: &str) -> Result<(ana::PortStates, u32), String> {
+        let target = parse(&ana_doc(ana_groups, ns), TransportType::Tcp)?;
+        Ok((
+            target.ana_states,
+            target.subsystems[0].namespaces[0].ana_grpid,
+        ))
+    }
+
+    #[test]
+    fn ana_defaults_to_group_1_optimized() {
+        assert_eq!(ana_of("", "").unwrap(), (ana::DEFAULT_STATES, 1));
+        // Every port has group 1, also one that lists only others.
+        let (states, _) =
+            ana_of(r#"[ { "grpid": 2, "ana": { "state": "change" } } ]"#, "").unwrap();
+        assert_eq!(states[..4], [0, ana::state::OPTIMIZED, 0xF, 0]);
+    }
+
+    #[test]
+    fn ana_groups_set_the_port_states() {
+        let groups = r#"[ { "grpid": 1, "ana": { "state": "non-optimized" } },
+                          { "grpid": "2", "ana": { "state": "optimized" } },
+                          { "grpid": 3, "ana": { "state": "inaccessible" } },
+                          { "grpid": 4, "ana": { "state": "persistent-loss" } },
+                          { "grpid": 32, "ana": { "state": "change" } },
+                          { "grpid": 6 } ]"#;
+        let (states, _) = ana_of(groups, "").unwrap();
+        assert_eq!(states[..8], [0, 2, 1, 3, 4, 0, 3, 0]);
+        assert_eq!(states[32], 0xF);
+        // nvmet's default of a listed group 1.
+        let (states, _) = ana_of(r#"[ { "grpid": 1 } ]"#, "").unwrap();
+        assert_eq!(states, ana::DEFAULT_STATES);
+    }
+
+    #[test]
+    fn a_namespace_group_has_two_forms() {
+        for (ns, grpid) in [
+            (r#""ana_grpid": 3"#, 3),
+            (r#""ana_grpid": "3""#, 3),
+            (r#""ana": { "grpid": "3" }"#, 3),
+            (r#""ana": { "grpid": 32 }"#, 32),
+            (r#""ana": { "grpid": "3" }, "ana_grpid": 4"#, 4),
+        ] {
+            assert_eq!(ana_of("", ns).unwrap().1, grpid, "{ns}");
+        }
+    }
+
+    #[test]
+    fn bad_ana_values_refused() {
+        for (groups, want) in [
+            (r#"[ { "grpid": 0 } ]"#, "port 7: ANA group 0"),
+            (r#"[ { "grpid": 33 } ]"#, "port 7: ANA group 33"),
+            (r#"[ { "grpid": "x" } ]"#, r#"port 7: ANA group id "x""#),
+            (r#"[ { "grpid": -1 } ]"#, "port 7: ANA group id -1"),
+            (r#"[ { "grpid": 4294967298 } ]"#, "is not a number"),
+            (
+                r#"[ { "grpid": 2, "ana": { "state": "standby" } } ]"#,
+                "port 7: ANA group 2: unknown state 'standby'",
+            ),
+            (
+                r#"[ { "grpid": 2 }, { "grpid": "2" } ]"#,
+                "port 7: ANA group 2 is listed more than once",
+            ),
+            (
+                r#"[ { "ana": { "state": "optimized" } } ]"#,
+                "port 7: ANA group without a grpid",
+            ),
+        ] {
+            let err = ana_of(groups, "").unwrap_err();
+            assert!(err.contains(want), "{groups}: {err}");
+        }
+        for (ns, want) in [
+            (r#""ana_grpid": 0"#, "nqn.a: nsid 1: ANA group 0"),
+            (r#""ana_grpid": 33"#, "nqn.a: nsid 1: ANA group 33"),
+            (r#""ana_grpid": 2, "ana": { "grpid": "0" }"#, "ANA group 0"),
+        ] {
+            let err = ana_of("", ns).unwrap_err();
+            assert!(err.contains(want), "{ns}: {err}");
+        }
     }
 
     #[test]

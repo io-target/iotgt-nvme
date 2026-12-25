@@ -28,7 +28,8 @@ it, and how to test it.
   done (issue #58); the rows that named them say so. Step 2 is done too
   (issue #60): section 5 shows the state before it. There, the rows
   "Log pages" and "Namespace model" give the line numbers of `main` at
-  `c56a335`; all others are those of `c2d5485`.
+  `c56a335`; all others are those of `c2d5485`. Step 3 is issue #61; what
+  it had to settle beyond this plan is at the end of §6.3.
 
 ## 1. The question
 
@@ -68,8 +69,8 @@ notification, and one check per IO command. Five PRs build it (§8).
 | State names | `optimized`, `non-optimized`, `inaccessible`, `persistent-loss`, `change` (wire 1, 2, 3, 4, 0xF) | K/configfs.c:2032-2038, include/linux/nvme.h:792-796 |
 | Group of a namespace | `ana_grpid`, 1..128, default 1; subsystem-wide, not per port | K/configfs.c:751, K/core.c:904 |
 | Which groups are in the log | group 1 always, and every group that any port or any namespace refers to (one global counter array) | K/core.c:54, 2188, K/admin-cmd.c:588-590 |
-| nvmetcli file, port side | `ports[].ana_groups[] = {"grpid": N, "ana": {"state": "<name>"}}` | P:733, 830, 866-869, 210-219 *(shape inferred from the dump code, no real dump was read)* |
-| nvmetcli file, namespace side | `namespaces[].ana_grpid = N` (an integer); the dump also writes `"ana": {"grpid": "N"}` | P:570, 623-624, 629 *(the second form is inferred from `list_attrs`, P:110-112)* |
+| nvmetcli file, port side | `ports[].ana_groups[] = {"grpid": N, "ana": {"state": "<name>"}}` | P:733, 830, 866-869, 210-219 *(shape read from the dump and restore code, no real dump was read)* |
+| nvmetcli file, namespace side | `namespaces[].ana_grpid = N` (an integer); the dump also writes `"ana": {"grpid": "N"}` | P:570, 623-624, 629 *(the restore reads both, P:619-624)* |
 | nvmetcli's own limit | 1..1024, more than the kernel takes | P:803, 827 |
 | cntlid range | `subsystems[].attr.cntlid_min` / `cntlid_max` | K/configfs.c:1526-1584, K/core.c:1915 |
 
@@ -260,6 +261,17 @@ All recommendations here are accepted.
 | CMIC.ANA | always on for NVM controllers, as in nvmet / only when the file has groups | always on: one code path |
 | MULTI_PORT bit | add / leave | leave: the host does not read it *(inferred: no use in H)* |
 
+Settled with step 3 (issue #61):
+
+| Topic | What iotgt does |
+|---|---|
+| Both forms of a namespace's group in one file, with different values | `ana_grpid` wins, as in a restore, which writes it after the `ana` group (P:619-624); both must be valid |
+| A group that a port lists twice, or an entry of `ana_groups` without `grpid` | the file is refused. nvmetcli takes the last one, or skips it with an error; a path could then be open that was meant closed |
+| Group 1 not listed by a port | it exists and is `optimized`, as in nvmet |
+| A listed group without a state | `inaccessible`, but group 1 `optimized`, as in nvmet |
+| Counters of a refused command | `errors` only, as for an unknown namespace |
+| Where the warning about an unlisted group is logged | in the process of each port, at start and at `ADD_NAMESPACE` |
+
 ## 7. Decisions (requirements)
 
 These were open questions with a recommendation each. The maintainer
@@ -369,6 +381,7 @@ Linux (ESXi, Windows, the SPDK initiator); dm-multipath.
 | `ana_groups` and `ana_grpid` in a file take effect | a file saved from nvmet with a group left `inaccessible` now refuses IO on that port, as on nvmet |
 | NN is 1024; NSID > 1024 refused | a file or script that uses a higher NSID, also a file that nvmet accepts |
 | A group id above 32 is refused | a file made for nvmet with ids 33..128 |
+| Group id 0 is refused | a file saved on a kernel whose nvmet has no ANA: nvmetcli then writes `"ana_grpid": 0` for every namespace (P:582-589). Remove the key, or set it to 1 |
 | `LIST_NAMESPACE` and `list` gain fields | nothing breaks: additions only |
 | `cntlid_min/max` take effect (step 5) | a file that sets them: the range narrows as asked |
 | A file is refused if the overlap of its subsystems' cntlid ranges has fewer cntlids than the file has ports (step 5) | such a file made for nvmet, which keeps one range per subsystem and accepts it (K/configfs.c:1532-1579, K/core.c:1915) |
