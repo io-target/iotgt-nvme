@@ -145,6 +145,8 @@ the inline size). Two fields were found the hard way:
 | Log page length | NUMD must match the SGL length (`nvmet_check_transfer_len`), and for SMART and changed-NS the size of the page; no upper limit for the discovery log | NUMD must match the SGL length; any page up to 8 KiB (`ADMIN_DATA_MAX`), padded with zeros, `INVALID_FIELD \| DNR` above |
 | Discovery log | `nvmet_execute_disc_get_log_page`, LPO windowed, live `nvmet_genctr` | LPO windowed; static `genctr` 1 |
 | Discovery entry `treq`, `tsas` | `nvmet_format_discovery_entry` copies the port's `disc_addr.treq` and tsas. Every port starts at `NVMF_TREQ_DISABLE_SQFLOW` (0x04); a TLS port adds "required" (0x05) or "not required" (0x06) and `tsas.tcp.sectype` 2. An RDMA entry carries qptype, prtype and cms | TCP entries match: 0x04 on a plain port, 0x05 and 0x06 with sectype 2 on the two TLS modes; `testing/run_tls.sh` compares what `nvme discover` prints for both targets in the three modes. A plain TCP port written as `treq` = `not required` lists 0x04, where nvmet lists 0x06 if `tsas` was not written after it. RDMA entries keep `treq` 0 and a zero tsas: the RDMA transport does not honor a Connect that turns SQ flow control off |
+| NN, MNAN | both 1024 (`NVMET_MAX_NAMESPACES`) | the same, constant (`subsystem::MAX_NSID`); see §7 for the NSID limit |
+| Identify of an unused NSID | zeros for any but 0xFFFFFFFF | zeros up to 1024, `INVALID_NS \| DNR` above |
 | Multipath | CMIC = MULTI_PORT \| MULTI_CTRL \| ANA; NMIC shared | CMIC = MULTI_CTRL (bit 1); NMIC shared; no ANA |
 
 **Multipath without ANA.** CMIC bit 1 makes the Linux host build one

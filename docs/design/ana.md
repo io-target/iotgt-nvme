@@ -14,8 +14,8 @@ it, and how to test it.
   marked *(inferred)* is a conclusion, not a quoted line.
 - **Decided 2026-12-25:** the maintainer accepted every recommendation
   of §6.3 and §7. Two defects found on the way are fixed on `main`
-  since the trees were read (issue #39, issue #40); the rows that named
-  them say so. In section 5, the rows "Log pages" and "Namespace model"
+  since the trees were read (issue #39, issue #40), and step 1 of §8 is
+  done (issue #58); the rows that named them say so. In section 5, the rows "Log pages" and "Namespace model"
   give the line numbers of `main` at `c56a335`; all others are those of
   `c2d5485`.
 
@@ -40,8 +40,8 @@ notification, and one check per IO command. Five PRs build it (§8).
    admin thread second, so a host that reads the log because of the
    notification always sees the new state.
 4. Two things must be fixed first, or the Linux host refuses the
-   controller: **MNAN is 0 today**, and **NN moves** when a namespace is
-   added. Both become the constant 1024, as in nvmet.
+   controller: **MNAN was 0**, and **NN moved** when a namespace was
+   added. Both are the constant 1024 since issue #58, as in nvmet.
 5. Smallest scope: static groups from the nvmetcli file, run-time state
    changes, all five states, at most 32 groups. Coordinated failover
    between processes or machines stays with the operator (§11).
@@ -142,7 +142,7 @@ most 127 groups.
 
 | Area | Today | Where |
 |---|---|---|
-| Identify Controller | CMIC = MULTI_CTRL only; OAES = NS_ATTR; **MNAN never set (0)**; **NN = highest NSID, moves at run time**; ANACAP, ANATT, ANAGRPMAX, NANAGRPID 0 | N/admin.rs:176, 185, 224; N/identify.rs:23, 30, 70 |
+| Identify Controller | CMIC = MULTI_CTRL only; OAES = NS_ATTR; NN = MNAN = 1024 (issue #58; before, MNAN was 0 and NN the highest NSID); ANACAP, ANATT, ANAGRPMAX, NANAGRPID 0 | N/admin.rs:176, 185, 224; N/identify.rs:23, 30, 70 |
 | Identify Namespace | `anagrpid` 0, NUSE = NSZE | N/admin.rs:295, 305 |
 | Log pages | no 0x0C. Every page is as long as NUMD asks, zero-filled, or refused (issue #39) | `main`: N/admin.rs:386-434, 72; N/spec.rs:47-53 |
 | AEN | one kind (NS_ATTR), a queue of result words, no mask, RAE ignored | N/dispatch.rs:343-365, N/admin.rs:44-61, 405-419 |
@@ -154,7 +154,7 @@ most 127 groups.
 | Control ops | five ops; none for ANA. `list`/`LIST_NAMESPACE` show nsid and size | N/ctl.rs:101-107, 157-163; N/client.rs:371-400 |
 | Status codes | no `0x301`-`0x303` | N/status.rs |
 | Transports | TCP and RDMA both call `dispatch::execute`; nothing ANA-specific is needed in either | N/tcp/connection.rs:169, N/rdma/target.rs:1502 |
-| Tests | `tests/multipath_caps.rs` asserts the ANA bit is clear; `tests/namespaces.rs:97,163` assert NN = highest NSID; `tests/layering.rs:18-19` lists the codec modules | — |
+| Tests | `tests/multipath_caps.rs` asserts the ANA bit is clear; `tests/namespaces.rs` and `tests/control.rs` assert NN = MNAN = 1024 (issue #58); `tests/layering.rs:18-19` lists the codec modules | — |
 
 **One subsystem on two ports today** (docs/usage.md:200-208):
 

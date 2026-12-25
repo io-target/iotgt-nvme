@@ -567,7 +567,8 @@ iotgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
 | `SET_HOST_DHCHAP` | `hostnqn`, `key?`, `ctrl_key?`, `hash?`, `dhgroup?` |
 
 - `subsysnqn` is needed only with more than one subsystem.
-- `nsid` of `ADD_NAMESPACE` is 1..=1024, as in the config file.
+- `nsid` of `ADD_NAMESPACE` is 1..=1024, as in the config file. A host
+  sees that limit as `nn` and `mnan` in `nvme id-ctrl`.
 - `backend`: `{"type":"memory","size_mb":N}`, `{"type":"null","size_mb":N}`,
   or `{"type":"file","path":"…"}`. Runtime namespaces get the derived UUID.
 - `SET_HOST_DHCHAP` changes the DH-HMAC-CHAP settings of a host that is

@@ -16,7 +16,7 @@ use zerocopy::IntoBytes;
 
 use crate::auth_exec::host_buffer_len;
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
-use crate::subsystem::{PortConfig, TlsMode, TransportType};
+use crate::subsystem::{MAX_NSID, PortConfig, TlsMode, TransportType};
 use iotgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
@@ -108,7 +108,7 @@ fn identify<B: Backend>(
                     Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), len)
                 }
                 // Inactive NSID: all-zero structure, per spec.
-                None if sqe.nsid.get() <= subsys.max_nsid() => {
+                None if sqe.nsid.get() <= MAX_NSID => {
                     let id = IdentifyNamespace::zeroed();
                     let len = fill_slot(ctx, tag, id.as_bytes());
                     Outcome::with_data(ctx.cqe(0, cid, status::SUCCESS), len)
@@ -226,7 +226,10 @@ fn build_id_ctrl<B: Backend>(
         // Discovery controllers: no namespaces, no IO command set.
         id.nn.set(0);
     } else {
-        id.nn.set(subsys.as_ref().map_or(0, |s| s.max_nsid()));
+        // Constant, like nvmet: Linux sizes its ANA log buffer from MNAN, and
+        // refuses a controller with ANA whose MNAN is 0 or above NN.
+        id.nn.set(MAX_NSID);
+        id.mnan.set(MAX_NSID);
         id.oncs.set(oncs::DSM | oncs::WRITE_ZEROES);
         // VWC: always advertised, like nvmet (see `identify::vwc`).
         id.vwc = vwc::PRESENT;
